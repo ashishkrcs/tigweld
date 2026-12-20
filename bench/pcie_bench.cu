@@ -131,26 +131,36 @@ static void bench_compute() {
     auto run = [&](cudaDataType inT, cublasComputeType_t cmpT, const char *name, int iters) {
         void *A, *B, *C;
         size_t es = (inT == CUDA_R_8I) ? 1 : ((inT == CUDA_R_16F) ? 2 : 4);
+        // CUBLAS_COMPUTE_16F requires a half-precision output matrix
+        cudaDataType outT = (inT != CUDA_R_8I && cmpT == CUBLAS_COMPUTE_16F) ? CUDA_R_16F : CUDA_R_32F;
+        size_t ces = (outT == CUDA_R_16F) ? 2 : ((outT == CUDA_R_32I) ? 4 : 4);
         CK(cudaMalloc(&A, (size_t)M * K * es));
         CK(cudaMalloc(&B, (size_t)K * N * es));
-        CK(cudaMalloc(&C, (size_t)M * N * 4));
+        CK(cudaMalloc(&C, (size_t)M * N * ces));
         CK(cudaMemset(A, 1, (size_t)M * K * es));
         CK(cudaMemset(B, 1, (size_t)K * N * es));
 
         float alpha = 1.0f, beta = 0.0f;
+        cublasStatus_t st = CUBLAS_STATUS_SUCCESS;
         auto call = [&]() {
             if (inT == CUDA_R_8I) {
                 int32_t ialpha = 1, ibeta = 0;
-                CKC(cublasGemmEx(h, CUBLAS_OP_N, CUBLAS_OP_N, M, N, K, &ialpha,
+                st = cublasGemmEx(h, CUBLAS_OP_N, CUBLAS_OP_N, M, N, K, &ialpha,
                                  A, CUDA_R_8I, M, B, CUDA_R_8I, K, &ibeta,
-                                 C, CUDA_R_32I, N, CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT));
+                                 C, CUDA_R_32I, N, CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT);
             } else {
-                CKC(cublasGemmEx(h, CUBLAS_OP_N, CUBLAS_OP_N, M, N, K, &alpha,
+                st = cublasGemmEx(h, CUBLAS_OP_N, CUBLAS_OP_N, M, N, K, &alpha,
                                  A, inT, M, B, inT, K, &beta,
-                                 C, CUDA_R_32F, N, cmpT, CUBLAS_GEMM_DEFAULT));
+                                 C, outT, N, cmpT, CUBLAS_GEMM_DEFAULT);
             }
+            return st == CUBLAS_STATUS_SUCCESS;
         };
-        call();
+        if (!call()) {
+            CK(cudaDeviceSynchronize());
+            printf("%-18s SKIPPED (cuBLAS status %d)\n", name, (int) st);
+            CK(cudaFree(A)); CK(cudaFree(B)); CK(cudaFree(C));
+            return;
+        }
         CK(cudaDeviceSynchronize());
         double t0 = now_s();
         for (int i = 0; i < iters; i++) call();
