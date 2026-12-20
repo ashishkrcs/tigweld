@@ -1,0 +1,5 @@
+nvme_test.bin
+compute_bench
+mem_bench
+nvme_bench
+pcie_bench
