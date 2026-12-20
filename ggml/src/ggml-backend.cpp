@@ -2466,13 +2466,14 @@ static void ft_moe_dump(struct ggml_cgraph * graph) {
         struct ggml_tensor * ids = node->src[2];
         const int64_t k = ids->ne[0];
         const int64_t m = ids->ne[1];
-        if (ids->nb[1] != ids->nb[0] * k) {
-            fprintf(stderr, "[ftmoe] g=%ld node=%d: ids tensor not contiguous, skipped\n", ft_moe_n, i);
-            continue;
-        }
+        // ids is a strided view (row stride = full n_expert row), so read row by row
+        // at each row's byte offset instead of one contiguous get.
         const int64_t dump_m = m < FT_MOE_MAX_TOK ? m : FT_MOE_MAX_TOK;
         std::vector<int32_t> buf((size_t) k * dump_m);
-        ggml_backend_tensor_get(ids, buf.data(), 0, (size_t) k * dump_m * sizeof(int32_t));
+        for (int64_t t = 0; t < dump_m; t++) {
+            ggml_backend_tensor_get(ids, buf.data() + (size_t) t * k, (size_t) t * ids->nb[1],
+                                    (size_t) k * sizeof(int32_t));
+        }
         fprintf(stderr, "[ftmoe] g=%ld node=%d name=%s k=%ld m=%ld ids=", ft_moe_n, i,
                 ids->name[0] ? ids->name : "?", (long) k, (long) m);
         for (int64_t t = 0; t < dump_m; t++) {
