@@ -14,6 +14,7 @@
 #include <array>
 #include <atomic>
 #include <cerrno>
+#include <cinttypes>
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
@@ -1133,7 +1134,57 @@ struct llama_moe_cache::impl {
             ggml_cgraph * graph = nullptr;
             int64_t n_ids    = 0;
             int64_t n_result = 0;
+            int32_t il       = -1;
+            int64_t n_tokens = 0;
+            int64_t n_in     = 0;
+            size_t  expert_bytes = 0; // of one expert of the layer, all its matrices
+            const int32_t * host_ids = nullptr; // the arguments of the call in the host memory
+            const int32_t * selected = nullptr;
+            const float   * input    = nullptr;
         };
+
+        // TIGWELD_MOE_CACHE_PREFETCH=k: after the result of a layer is in the host memory, the part lets the device go on,
+        // predicts the next layer's experts as the top k of its router for the input of this layer, and loads the rows of these experts
+        // that each thread computes in the next layer into the caches of its CPU, until the device calls the host again
+        struct prefetch {
+            int32_t k = 0; // 0: off
+            void * (*release)(void)   = nullptr; // see ggml_backend_cuda_host_call_release
+            bool   (*waiting)(void *) = nullptr;
+            ggml_context_ptr           ctx;
+            ggml_backend_buffer_ptr    buf;
+            std::vector<ggml_tensor *> router; // [n_layer] Q8_0 copy of the router of the layers that are predicted, else nullptr
+            void *  handle    = nullptr;       // of the call that runs, if it was released and the thread may hold it
+            int64_t t_release = 0;
+            std::atomic<size_t> touched{0};
+            // the experts predicted for the next call, for the stats
+            int32_t il       = -1;
+            int64_t n_tokens = 0;
+            std::vector<int32_t> experts;
+        } pf;
+
+        // TIGWELD_MOE_CACHE_HOST_STATS=1: timing of the calls, printed every 4096 calls
+        struct timing {
+            int64_t n       = 0;
+            int64_t n_gap   = 0;
+            double  cpu_us  = 0.0; // from the start of serve() until the device goes on
+            double  gap_us  = 0.0; // from the previous call until this one
+            double  experts = 0.0;
+            double  bytes   = 0.0;
+            double  touched = 0.0;
+            int64_t n_pred  = 0;   // calls with a prediction
+            double  pred    = 0.0; // predicted experts
+            double  hit_cpu = 0.0; // predicted experts among the misses on the CPU
+            double  n_cpu   = 0.0;
+            double  hit_sel = 0.0; // predicted experts among the selected ones
+            double  n_sel   = 0.0;
+        };
+        bool    stats   = false;
+        int64_t n_calls = 0;
+        int64_t t_done  = 0; // when the device went on after the last call
+        std::array<timing, max_in_graph> timings; // by tokens
+
+        // TIGWELD_MOE_CACHE_HOST_DUMP=path: the selected experts, the misses on the CPU and the input of each call, for a study of predictors
+        FILE * dump = nullptr;
 
         bool    ok = false;
         int32_t id = -1; // device
@@ -1543,6 +1594,9 @@ struct llama_moe_cache::impl {
         // with a CPU share, the device leaves misses to the host part
         if (in_graph && n_zero > 0) {
             in_graph = init_host_part(no_alloc);
+            if (in_graph && !no_alloc) {
+                init_host_extras(model);
+            }
         }
 
         // Alias virtual loop layers to their canonical physical layer's slot maps
@@ -1716,6 +1770,12 @@ struct llama_moe_cache::impl {
         if (hp.threadpool != nullptr) {
             hp.threadpool_free(hp.threadpool);
         }
+        if (hp.stats) {
+            print_host_stats();
+        }
+        if (hp.dump != nullptr) {
+            fclose(hp.dump);
+        }
         log_stats();
         if (trace != nullptr) {
             fclose(trace);
@@ -1844,6 +1904,79 @@ struct llama_moe_cache::impl {
         return true;
     }
 
+    // the stats, the dump and the prefetch of the host part, see host_part::prefetch
+    void init_host_extras(const llama_model & model) {
+        const char * env_stats = getenv("TIGWELD_MOE_CACHE_HOST_STATS");
+        hp.stats = env_stats != nullptr && atoi(env_stats) != 0;
+        if (const char * path = getenv("TIGWELD_MOE_CACHE_HOST_DUMP"); path != nullptr && *path != '\0') {
+            hp.dump = fopen(path, "wb");
+            if (hp.dump == nullptr) {
+                LLAMA_LOG_WARN("%s: failed to open %s, no dump of the host part\n", __func__, path);
+            }
+        }
+
+        const char * env_pf = getenv("TIGWELD_MOE_CACHE_PREFETCH");
+        const int32_t k = env_pf != nullptr ? std::clamp(atoi(env_pf), 0, 32) : 0;
+        if (k == 0) {
+            return;
+        }
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(devices[hp.id].backend));
+        hp.pf.release = (void * (*)(void))   ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_host_call_release");
+        hp.pf.waiting = (bool   (*)(void *)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_host_call_waiting");
+        if (hp.pf.release == nullptr || hp.pf.waiting == nullptr) {
+            LLAMA_LOG_WARN("%s: the device backend cannot release a host call, no prefetch\n", __func__);
+            return;
+        }
+
+        // a layer is predicted if it and the layer before it have a host part
+        std::vector<int32_t> predicted;
+        for (int32_t il = 1; il < n_layer_main && il < (int32_t) layers.size(); ++il) {
+            const ggml_tensor * r = model.layers[il].ffn_gate_inp;
+            if (layers[il].ig >= 0 && layers[il - 1].ig >= 0 && r != nullptr && ggml_n_dims(r) == 2 && r->ne[0] % ggml_blck_size(GGML_TYPE_Q8_0) == 0 &&
+                    r->ne[0] == layers[il - 1].experts.front()->ne[0] && r->ne[1] == layers[il].experts.front()->ne[2] &&
+                    (r->type == GGML_TYPE_F32 || r->type == GGML_TYPE_F16 || r->type == GGML_TYPE_BF16)) {
+                predicted.push_back(il);
+            }
+        }
+        if (predicted.empty()) {
+            LLAMA_LOG_WARN("%s: no layer can be predicted, no prefetch\n", __func__);
+            return;
+        }
+
+        hp.pf.ctx = init_ctx(predicted.size());
+        hp.pf.router.assign(layers.size(), nullptr);
+        for (int32_t il : predicted) {
+            const ggml_tensor * r = model.layers[il].ffn_gate_inp;
+            hp.pf.router[il] = ggml_new_tensor_2d(hp.pf.ctx.get(), GGML_TYPE_Q8_0, r->ne[0], r->ne[1]);
+            ggml_format_name(hp.pf.router[il], "moe_cache.router.%d", il);
+        }
+        hp.pf.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(hp.pf.ctx.get(), ggml_backend_cpu_buffer_type()));
+        if (!hp.pf.buf) {
+            LLAMA_LOG_WARN("%s: failed to allocate the routers, no prefetch\n", __func__);
+            hp.pf.router.clear();
+            return;
+        }
+        std::vector<uint8_t> raw;
+        std::vector<float>   f32;
+        std::vector<uint8_t> q8;
+        for (int32_t il : predicted) {
+            const ggml_tensor * r = model.layers[il].ffn_gate_inp;
+            raw.resize(ggml_nbytes(r));
+            ggml_backend_tensor_get(r, raw.data(), 0, raw.size());
+            f32.resize(ggml_nelements(r));
+            if (r->type == GGML_TYPE_F32) {
+                memcpy(f32.data(), raw.data(), raw.size());
+            } else {
+                ggml_get_type_traits(r->type)->to_float(raw.data(), f32.data(), ggml_nelements(r));
+            }
+            q8.resize(ggml_nbytes(hp.pf.router[il]));
+            ggml_quantize_chunk(GGML_TYPE_Q8_0, f32.data(), q8.data(), 0, r->ne[1], r->ne[0], nullptr);
+            ggml_backend_tensor_set(hp.pf.router[il], q8.data(), 0, q8.size());
+        }
+        hp.pf.k = k;
+        LLAMA_LOG_INFO("%s: prefetch: %zu layers are predicted from the layer before them, top %d experts per token\n", __func__, predicted.size(), k);
+    }
+
     // the threads of the context for a graph of n_tokens tokens, as llama_context::graph_compute picks them
     static int32_t host_threads(const llama_cparams & cparams, int64_t n_tokens) {
         return std::max(1, n_tokens > 1 ? cparams.n_threads_batch : cparams.n_threads);
@@ -1886,7 +2019,8 @@ struct llama_moe_cache::impl {
             stack.push_back(t->view_src);
             stack.insert(stack.end(), std::begin(t->src), std::end(t->src));
         }
-        const size_t n_nodes = seen.size() + 4;
+        // with a prefetch, four more nodes
+        const size_t n_nodes = seen.size() + 4 + 4;
 
         ggml_init_params params = {
             /*.mem_size   =*/ n_nodes*ggml_tensor_overhead() + ggml_graph_overhead_custom(n_nodes, false),
@@ -1918,6 +2052,18 @@ struct llama_moe_cache::impl {
 
         ggml_cgraph * graph = ggml_new_graph_custom(ctx, n_nodes, false);
         ggml_build_forward_expand(graph, out);
+
+        // the prefetch of the next layer runs after the result, once the device goes on
+        // it uses a copy of the input: the device writes the arguments of the next call to the same memory
+        if (hp.pf.k > 0 && il + 1 < (int32_t) hp.pf.router.size() && hp.pf.router[il + 1] != nullptr) {
+            ggml_tensor * x = ggml_dup(ctx, map[t_input]);
+            ggml_tensor * deps[] = { out, x };
+            ggml_tensor * release = ggml_custom_4d(ctx, GGML_TYPE_I32, 1, 1, 1, 1, deps, 2, prefetch_release, 1, this);
+            ggml_build_forward_expand(graph, release);
+            ggml_tensor * logits = ggml_mul_mat(ctx, hp.pf.router[il + 1], x);
+            ggml_tensor * args[] = { logits, release };
+            ggml_build_forward_expand(graph, ggml_custom_4d(ctx, GGML_TYPE_I32, 1, 1, 1, 1, args, 2, prefetch_touch, GGML_N_TASKS_MAX, res.get()));
+        }
 
         // the other nodes share the scratch memory of the parts for this number of tokens
         ggml_backend_buffer_type_t buft = ggml_backend_cpu_buffer_type();
@@ -1960,8 +2106,109 @@ struct llama_moe_cache::impl {
         res->ctx      = std::move(ctx_ptr);
         res->n_ids    = ggml_nelements(selected);
         res->n_result = ggml_nelements(out);
+        res->il       = il;
+        res->n_tokens = n_tokens;
+        res->n_in     = input->ne[0];
+        for (const ggml_tensor * w : layers[il].experts) {
+            res->expert_bytes += w->nb[2];
+        }
+        res->host_ids = (const int32_t *) map[t_ids]->data;
+        res->selected = (const int32_t *) map[t_sel]->data;
+        res->input    = (const float *)   map[t_input]->data;
         res->graph    = graph;
         return res.get();
+    }
+
+    // the first node of a prefetch, on the first thread
+    static void prefetch_release(ggml_tensor * dst, int ith, int nth, void * user) {
+        GGML_UNUSED_VARS(dst, nth);
+        if (ith == 0) {
+            impl * cache = (impl *) user;
+            cache->hp.pf.handle    = cache->hp.pf.release();
+            cache->hp.pf.t_release = ggml_time_us();
+        }
+    }
+
+    // the last node of a prefetch, on all threads: logits of the next layer's router [n_expert, 1, n_tokens], then the release
+    static void prefetch_touch(ggml_tensor * dst, int ith, int nth, void * user) {
+        const host_part::part * p = (const host_part::part *) user;
+        p->cache->touch_next(*p, dst->src[0], ith, nth);
+    }
+
+    void touch_next(const host_part::part & p, const ggml_tensor * logits, int ith, int nth) {
+        auto & pf = hp.pf;
+        void * handle = pf.handle;
+        if (handle == nullptr) {
+            return;
+        }
+        // the next layer reads the host experts in this graph only if its part for these tokens is built
+        const int32_t nl = p.il + 1;
+        const auto & next = hp.parts[nl*max_in_graph + p.n_tokens - 1];
+        if (!next || next->graph == nullptr) {
+            return;
+        }
+
+        // the top k of each token, the first choices of all tokens first: each thread gets the same list
+        const int64_t n_expert = logits->ne[0];
+        const int64_t n_tok    = ggml_nrows(logits);
+        const int32_t k        = std::min<int32_t>(pf.k, (int32_t) n_expert);
+        GGML_ASSERT(n_tok <= max_in_graph && n_expert <= 1024);
+        int32_t top[max_in_graph][32];
+        for (int64_t t = 0; t < n_tok; ++t) {
+            const float * l = (const float *) ((const char *) logits->data + t*logits->nb[1]);
+            int32_t idx[1024];
+            for (int32_t e = 0; e < n_expert; ++e) {
+                idx[e] = e;
+            }
+            std::partial_sort(idx, idx + k, idx + n_expert, [l](int32_t a, int32_t b) { return l[a] > l[b] || (l[a] == l[b] && a < b); });
+            std::copy(idx, idx + k, top[t]);
+        }
+        int32_t list[max_in_graph*32];
+        int32_t n_list = 0;
+        for (int32_t r = 0; r < k; ++r) {
+            for (int64_t t = 0; t < n_tok; ++t) {
+                if (std::find(list, list + n_list, top[t][r]) == list + n_list) {
+                    list[n_list++] = top[t][r];
+                }
+            }
+        }
+        if (ith == 0 && hp.stats) {
+            pf.il       = nl;
+            pf.n_tokens = p.n_tokens;
+            pf.experts.assign(list, list + n_list);
+        }
+
+        // the rows of each matrix that this thread computes in the next layer, with the static split of the CPU MUL_MAT_ID
+        // one load per cache line, so that the TLB misses are taken now too, until the device waits for a call or after 2 ms
+        constexpr int64_t max_us = 2000;
+        size_t  done = 0;
+        uint8_t acc  = 0;
+        auto touch = [&](const ggml_tensor * w, int32_t e) {
+            const int64_t nr  = w->ne[1];
+            const int64_t dr  = (nr + nth - 1)/nth;
+            const int64_t ir0 = std::min<int64_t>(dr*ith, nr);
+            const int64_t ir1 = std::min<int64_t>(ir0 + dr, nr);
+            const uint8_t * data = (const uint8_t *) w->data + e*w->nb[2] + ir0*w->nb[1];
+            const size_t    n    = (ir1 - ir0)*w->nb[1];
+            for (size_t off = 0; off < n; off += 64) {
+                if (off % 4096 == 0 && (pf.waiting(handle) || (off % 65536 == 0 && ggml_time_us() - pf.t_release > max_us))) {
+                    return false;
+                }
+                acc += data[off];
+            }
+            done += n;
+            return true;
+        };
+        bool go = true;
+        for (int32_t i = 0; i < n_list && go; ++i) {
+            for (const ggml_tensor * w : layers[nl].experts) {
+                go = go && touch(w, list[i]);
+            }
+        }
+        pf.touched.fetch_add(done, std::memory_order_relaxed);
+        // keep the loads
+        volatile uint8_t sink = acc;
+        GGML_UNUSED(sink);
     }
 
     // called by the device backend for a build_host_call
@@ -1971,9 +2218,19 @@ struct llama_moe_cache::impl {
     }
 
     void serve(const host_part::part & p) {
+        const int64_t t0 = hp.stats ? ggml_time_us() : 0;
+        hp.pf.handle    = nullptr;
+        hp.pf.t_release = 0;
+        hp.pf.touched.store(0, std::memory_order_relaxed);
+
         int32_t count;
         memcpy(&count, hp.base, sizeof(count));
         if (count == 0) {
+            // the arguments are not in the host memory
+            hp.pf.il = -1;
+            if (hp.stats) {
+                host_stats_call(p, t0, 0);
+            }
             return;
         }
 
@@ -1984,6 +2241,18 @@ struct llama_moe_cache::impl {
             n_miss += host_ids[i] >= 0 && std::find(host_ids, host_ids + i, host_ids[i]) == host_ids + i;
         }
         hp.n_cpu.fetch_add(n_miss);
+
+        if (hp.dump != nullptr) {
+            const int32_t head[4] = { p.il, (int32_t) p.n_tokens, (int32_t) (p.n_ids/p.n_tokens), (int32_t) p.n_in };
+            fwrite(head, sizeof(int32_t), 4, hp.dump);
+            fwrite(p.selected, sizeof(int32_t), p.n_ids, hp.dump);
+            fwrite(p.host_ids, sizeof(int32_t), p.n_ids, hp.dump);
+            fwrite(p.input, sizeof(float), p.n_tokens*head[3], hp.dump);
+        }
+        if (hp.stats) {
+            host_stats_recall(p);
+        }
+        hp.pf.il = -1;
 
         const int32_t n_threads = hp.n_threads_next.load();
         if (n_threads != hp.n_threads) {
@@ -2008,6 +2277,69 @@ struct llama_moe_cache::impl {
             }
             float * result = (float *) (hp.base + hp.off_result);
             std::fill(result, result + p.n_result, NAN);
+        }
+
+        if (hp.stats) {
+            host_stats_call(p, t0, n_miss);
+        }
+    }
+
+    // the prediction for this call against its experts, before the call predicts the next one
+    void host_stats_recall(const host_part::part & p) {
+        const auto & pf = hp.pf;
+        if (pf.il != p.il || pf.n_tokens != p.n_tokens || pf.experts.empty()) {
+            return;
+        }
+        auto & st = hp.timings[p.n_tokens - 1];
+        auto count = [&](const int32_t * ids, double & hit, double & n) {
+            for (int64_t i = 0; i < p.n_ids; ++i) {
+                if (ids[i] >= 0 && std::find(ids, ids + i, ids[i]) == ids + i) {
+                    n   += 1.0;
+                    hit += std::find(pf.experts.begin(), pf.experts.end(), ids[i]) != pf.experts.end();
+                }
+            }
+        };
+        st.n_pred += 1;
+        st.pred   += pf.experts.size();
+        count(p.host_ids, st.hit_cpu, st.n_cpu);
+        count(p.selected, st.hit_sel, st.n_sel);
+    }
+
+    void host_stats_call(const host_part::part & p, int64_t t0, size_t n_miss) {
+        const int64_t t1 = hp.pf.t_release > 0 ? hp.pf.t_release : ggml_time_us();
+        auto & st = hp.timings[p.n_tokens - 1];
+        st.n       += 1;
+        st.cpu_us  += t1 - t0;
+        st.experts += n_miss;
+        st.bytes   += n_miss*p.expert_bytes;
+        st.touched += hp.pf.touched.load(std::memory_order_relaxed);
+        // the gap is the device's time between two calls of a graph
+        if (hp.t_done > 0 && t0 - hp.t_done < 5000) {
+            st.n_gap  += 1;
+            st.gap_us += t0 - hp.t_done;
+        }
+        hp.t_done = t1;
+        if (++hp.n_calls % 4096 == 0) {
+            print_host_stats();
+        }
+    }
+
+    void print_host_stats() {
+        for (size_t i = 0; i < hp.timings.size(); ++i) {
+            auto & st = hp.timings[i];
+            if (st.n == 0) {
+                continue;
+            }
+            fprintf(stderr, "[ft-moe] host rows=%zu calls=%" PRId64 " cpu=%.1f us gap=%.1f us experts=%.2f MB=%.2f GB/s=%.2f",
+                i + 1, st.n, st.cpu_us/st.n, st.n_gap > 0 ? st.gap_us/st.n_gap : 0.0, st.experts/st.n, st.bytes/st.n/1e6,
+                st.cpu_us > 0.0 ? st.bytes/st.cpu_us/1e3 : 0.0);
+            if (hp.pf.k > 0) {
+                fprintf(stderr, " | pf calls=%" PRId64 " pred=%.1f recall_cpu=%.3f recall_sel=%.3f touched_MB=%.2f",
+                    st.n_pred, st.n_pred > 0 ? st.pred/st.n_pred : 0.0, st.n_cpu > 0.0 ? st.hit_cpu/st.n_cpu : 0.0,
+                    st.n_sel > 0.0 ? st.hit_sel/st.n_sel : 0.0, st.touched/st.n/1e6);
+            }
+            fprintf(stderr, "\n");
+            st = {};
         }
     }
 
