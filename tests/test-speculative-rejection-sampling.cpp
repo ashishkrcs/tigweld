@@ -113,6 +113,36 @@ static int test_speculative_rejection_sampling(common_params & params, int n_tri
         token_counts[result[0]]++;
     }
 
+    // nothing is accepted after a drafted end-of-generation token. a tiny q makes sure that each draft token is accepted
+    llama_token eog = LLAMA_TOKEN_NULL;
+    for (llama_token id = 0; id < n_vocab && eog == LLAMA_TOKEN_NULL; ++id) {
+        eog = llama_vocab_is_eog(vocab, id) ? id : eog;
+    }
+    if (eog == LLAMA_TOKEN_NULL) {
+        LOG("no end-of-generation token in the vocab, skip that test\n");
+    } else {
+        std::vector<llama_token_data> q_tiny = q;
+        for (auto & td : q_tiny) {
+            td.p = 1e-30f;
+        }
+        const llama_token other = eog == 0 ? 1 : 0;
+        const auto accept = [&](const llama_tokens & draft) {
+            const std::vector<std::vector<llama_token_data>> draft_q(draft.size(), q_tiny);
+            const std::vector<int> idxs(draft.size() + 1, -1);
+            return common_sampler_sample_and_accept_n_rejection(smpl_verify.get(), ctx_tgt, idxs, draft, draft_q, false);
+        };
+        const auto mid  = accept({ other, eog, other });
+        const auto last = accept({ other, other, eog });
+        if (mid != llama_tokens { other, eog }) {
+            LOG_ERR("%zu tokens for a draft with an end-of-generation token in the middle, expected 2\n", mid.size());
+            return 1;
+        }
+        if (last.size() != 4 || last[2] != eog) {
+            LOG_ERR("%zu tokens for a draft with an end-of-generation token at the end, expected 4\n", last.size());
+            return 1;
+        }
+    }
+
     LOG("\n");
     LOG("Empirical vs target distribution after %d trials:\n", n_trials);
 
