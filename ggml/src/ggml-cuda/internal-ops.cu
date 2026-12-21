@@ -754,9 +754,20 @@ static __global__ void host_call_store(const host_call_args args, char * host_pt
     __threadfence_system();
 }
 
+// the request whose function runs on this thread, see ggml_backend_cuda_host_call_release
+static thread_local ggml_cuda_internal_async::host_request * host_call_current = nullptr;
+// true while this thread waits for a stream with all its work queued: a function that holds the thread then does not delay the device
+static thread_local bool host_call_queued_all = false;
+
 static void host_call_run(ggml_cuda_internal_async::host_request * req) {
+    ggml_cuda_internal_async::host_request * prev = host_call_current;
+    host_call_current = req;
+    req->released = false;
     req->fn(req->user);
-    req->n_served.fetch_add(1);
+    host_call_current = prev;
+    if (!req->released) {
+        req->n_served.fetch_add(1);
+    }
 }
 
 // call the function of the host call that waits for it, if any
@@ -1055,18 +1066,46 @@ void ggml_cuda_internal_async_join(ggml_backend_cuda_context & ctx, const ggml_t
 #endif
 }
 
-void ggml_cuda_internal_async_serve(ggml_backend_cuda_context & ctx) {
+void ggml_cuda_internal_async_serve(ggml_backend_cuda_context & ctx, bool queued_all) {
 #ifdef GGML_CUDA_INTERNAL_CACHE_OPS
     ggml_cuda_internal_async & as = *ctx.internal_async;
     if (as.requests.empty()) {
         return;
     }
+    const bool prev = host_call_queued_all;
+    host_call_queued_all = queued_all;
     while (cudaStreamQuery(ctx.stream()) == cudaErrorNotReady) {
         host_call_serve(as);
     }
+    host_call_queued_all = prev;
     (void) cudaGetLastError(); // not ready is no error
 #else
-    GGML_UNUSED(ctx);
+    GGML_UNUSED_VARS(ctx, queued_all);
+#endif
+}
+
+void * ggml_backend_cuda_host_call_release(void) {
+#ifdef GGML_CUDA_INTERNAL_CACHE_OPS
+    ggml_cuda_internal_async::host_request * req = host_call_current;
+    if (req == nullptr) {
+        return nullptr;
+    }
+    if (!req->released) {
+        req->released = true;
+        req->n_served.fetch_add(1);
+    }
+    return host_call_queued_all ? req->as : nullptr;
+#else
+    return nullptr;
+#endif
+}
+
+bool ggml_backend_cuda_host_call_waiting(void * handle) {
+#ifdef GGML_CUDA_INTERNAL_CACHE_OPS
+    return ((const ggml_cuda_internal_async *) handle)->pending.load(std::memory_order_relaxed) != nullptr;
+#else
+    GGML_UNUSED(handle);
+    return false;
 #endif
 }
 

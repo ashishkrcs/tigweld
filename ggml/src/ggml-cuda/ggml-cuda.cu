@@ -2452,7 +2452,7 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
 static void ggml_backend_cuda_synchronize(ggml_backend_t backend) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *)backend->context;
 
-    ggml_cuda_internal_async_serve(*cuda_ctx);
+    ggml_cuda_internal_async_serve(*cuda_ctx, true);
 
     CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
 
@@ -2653,7 +2653,7 @@ static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, g
     CUDA_CHECK(cudaGraphLaunch(graph->instances[idx], cuda_ctx->stream()));
 
     // the next chunk is instantiated after the host calls of this one: the runtime does not instantiate a graph while a host function waits
-    ggml_cuda_internal_async_serve(*cuda_ctx);
+    ggml_cuda_internal_async_serve(*cuda_ctx, false);
 }
 #endif // USE_CUDA_GRAPH
 
@@ -4296,6 +4296,12 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_get_features") == 0) {
         return (void *)ggml_backend_cuda_get_features;
+    }
+    if (strcmp(name, "ggml_backend_cuda_host_call_release") == 0) {
+        return (void *)ggml_backend_cuda_host_call_release;
+    }
+    if (strcmp(name, "ggml_backend_cuda_host_call_waiting") == 0) {
+        return (void *)ggml_backend_cuda_host_call_waiting;
     }
     return nullptr;
 }

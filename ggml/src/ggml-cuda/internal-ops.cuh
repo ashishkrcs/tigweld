@@ -29,6 +29,7 @@ struct ggml_cuda_internal_async {
         void (*fn)(void *);
         void * user;
         std::atomic<int64_t> n_served{0};
+        bool released = false; // the function let the device go on before it returned, only the thread that calls it reads this
     };
     std::vector<std::unique_ptr<host_request>>      requests; // of all the host calls of the context, the captured graphs keep them
     std::atomic<host_request *>                     pending{nullptr};
@@ -47,4 +48,14 @@ void ggml_cuda_internal_async_join(ggml_backend_cuda_context & ctx, const ggml_t
 bool ggml_cuda_internal_async_reads(const ggml_backend_cuda_context & ctx, const ggml_tensor * node);
 
 // before the backend waits for its stream: call the functions of the host calls of the stream, until it is idle
-void ggml_cuda_internal_async_serve(ggml_backend_cuda_context & ctx);
+// queued_all: the thread queues no more work before the stream is idle
+void ggml_cuda_internal_async_serve(ggml_backend_cuda_context & ctx, bool queued_all);
+
+// within the function of a host call, on the thread that calls it: the device goes on now, as if the function had returned
+// the function must not write to memory that the device reads after the call any more
+// returns a handle for ggml_backend_cuda_host_call_waiting, or NULL if no function of a host call runs on this thread
+// or if the thread still has to queue work for the device: the function should then return soon
+void * ggml_backend_cuda_host_call_release(void);
+
+// true if the device waits for the function of another host call of the backend of handle, on any thread
+bool ggml_backend_cuda_host_call_waiting(void * handle);
