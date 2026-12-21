@@ -2953,6 +2953,13 @@ bool ggml_backend_sched_get_graph_range(ggml_backend_sched_t sched, ggml_backend
     return ggml_gallocr_get_graph_range(sched->galloc, backend_index, range);
 }
 
+void ggml_backend_sched_reset_plan(ggml_backend_sched_t sched) {
+    GGML_ASSERT(sched);
+    ggml_gallocr_reset_plan(sched->galloc);
+    // the next allocation is not an unexpected one
+    sched->graph_size = 0;
+}
+
 void ggml_backend_sched_set_tensor_backend(ggml_backend_sched_t sched, struct ggml_tensor * node, ggml_backend_t backend) {
     GGML_ASSERT(sched);
     int backend_index = ggml_backend_sched_backend_id(sched, backend);

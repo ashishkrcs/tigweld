@@ -998,6 +998,13 @@ llama_moe_cache * llama_context::moe_cache_elastic() const {
     return res != nullptr && res->elastic() >= 2 ? res : nullptr;
 }
 
+void llama_context::moe_cache_elastic_drop() {
+    if (auto * cache = moe_cache_elastic()) {
+        cache->elastic_compute(nullptr, 0);
+        sched_plan_large = true;
+    }
+}
+
 void llama_context::sched_sync_family() {
     llama_context * root = sched_child ? ctx_parent : this;
     if (root != this) {
@@ -1345,9 +1352,7 @@ bool llama_context::memory_update(bool optimize) {
         if (moe_cache) {
             moe_cache->borrow_invalidate();
         }
-        if (auto * cache = moe_cache_elastic()) {
-            cache->elastic_compute(nullptr, 0);
-        }
+        moe_cache_elastic_drop();
 
         if (!mctx->apply()) {
             LLAMA_LOG_ERROR("%s: failed to apply memory update\n", __func__);
@@ -2240,15 +2245,23 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             return nullptr;
         }
 
+        if (moe_cache_elastic() != nullptr) {
+            // a small graph that fits in the plan of a large one would keep the experts out of the whole compute buffer
+            bool & plan_large = on_main ? sched_plan_large : arena.plan_large;
+            const bool large = !llama_moe_cache::elastic_small(ubatch.n_tokens);
+            if (plan_large && !large) {
+                ggml_backend_sched_reset_plan(sched_ub);
+            }
+            plan_large = large;
+        }
+
         if (!ggml_backend_sched_alloc_graph(sched_ub, gf)) {
             LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
             // a failed allocation can free the compute buffer, and a new one at the same address does not hold the MoE cache banks
             if (moe_cache) {
                 moe_cache->borrow_invalidate();
             }
-            if (auto * cache = moe_cache_elastic()) {
-                cache->elastic_compute(nullptr, 0);
-            }
+            moe_cache_elastic_drop();
             ret = GGML_STATUS_ALLOC_FAILED;
             return nullptr;
         }
@@ -2273,7 +2286,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
     // the experts of the MoE cache in the memory of this graph go before its inputs are written
     if (auto * cache = moe_cache_elastic()) {
-        cache->elastic_compute(arena.range.base != nullptr ? &arena.range : nullptr, ubatch.n_tokens);
+        // the training graphs use the compute buffer without this call
+        cache->elastic_compute(arena.range.base != nullptr && !cparams.training ? &arena.range : nullptr, ubatch.n_tokens);
     }
 
     // set the input data for the input tensors
@@ -3537,8 +3551,8 @@ ggml_cgraph * llama_context::graph_reserve(
     }
 
     // the reserve can allocate the compute buffer again
-    if (auto * cache = moe_cache_elastic(); cache != nullptr && !split_only) {
-        cache->elastic_compute(nullptr, 0);
+    if (!split_only) {
+        moe_cache_elastic_drop();
     }
 
     // initialize scheduler with the specified graph

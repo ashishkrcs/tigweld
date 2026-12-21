@@ -382,6 +382,8 @@ extern "C" {
 
     // The compute buffer of a backend and the part at its start that the graph allocated last uses, see ggml_gallocr_get_graph_range
     GGML_API bool                       ggml_backend_sched_get_graph_range(ggml_backend_sched_t sched, ggml_backend_t backend, struct ggml_gallocr_graph_range * range);
+    // Plan the next graph again, see ggml_gallocr_reset_plan
+    GGML_API void                       ggml_backend_sched_reset_plan(ggml_backend_sched_t sched);
 
     GGML_API void                 ggml_backend_sched_set_tensor_backend(ggml_backend_sched_t sched, struct ggml_tensor * node, ggml_backend_t backend);
     GGML_API ggml_backend_t       ggml_backend_sched_get_tensor_backend(ggml_backend_sched_t sched, struct ggml_tensor * node);

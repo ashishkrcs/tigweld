@@ -339,6 +339,8 @@ private:
 
     // the MoE cache that keeps experts in the compute buffer of this context, nullptr if none (see llama_moe_cache::elastic)
     llama_moe_cache * moe_cache_elastic() const;
+    // the main scheduler wrote or allocated the compute buffer without a call of llama_moe_cache::elastic_compute
+    void moe_cache_elastic_drop();
 
     // wait until the parent and the other children, which share the compute buffers, are done with them
     void sched_sync_family();
@@ -506,6 +508,7 @@ private:
         ggml_backend_sched_ptr sched;             // created on first use, kept when the arena takes a new topology
         bool                   on_main   = false; // the last graph of res was allocated in the main scheduler
         bool                   allocated = false; // res is allocated in that scheduler
+        bool                   plan_large = false; // the last plan of sched was for a graph too large for the MoE cache
         ggml_gallocr_graph_range range = {};      // the part of the compute buffer of the GPU that it uses, no base if unknown
         uint64_t               last_used = 0;
     };
@@ -519,6 +522,9 @@ private:
     // devices, or when its compute buffers cannot keep the graphs of several schedulers (-sm tensor: a reset of the meta
     // buffers frees the state of their tensors)
     bool gf_res_scheds = false;
+
+    // the last plan of the main scheduler was for a graph too large for the MoE cache
+    bool sched_plan_large = false;
 
     // the graph allocated in the main scheduler
     llm_graph_result * gf_res_prev_active = nullptr;

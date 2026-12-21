@@ -78,11 +78,14 @@ struct ggml_gallocr_graph_range {
     void *   base;
     size_t   size;
     size_t   used;
-    uint64_t gen;  // changes when a buffer is allocated again, also if it has the same address
+    uint64_t gen;  // changes when the buffer is allocated again, also if it has the same address
 };
 
 // returns false if there is no buffer or if it has several chunks
 GGML_API bool ggml_gallocr_get_graph_range(ggml_gallocr_t galloc, int buffer_id, struct ggml_gallocr_graph_range * range);
+
+// plan the next graph again, also if it fits in the plan of the last one: the plan of a larger graph uses more of the buffer
+GGML_API void ggml_gallocr_reset_plan(ggml_gallocr_t galloc);
 
 // create an allocator that allocates its graphs in the buffers of parent, the buffers grow to fit the graphs of the parent and of all its children
 // and are freed with the last of these allocators

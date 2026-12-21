@@ -400,6 +400,7 @@ static size_t ggml_dyn_tallocr_max_size(struct ggml_dyn_tallocr * alloc, int chu
 
 struct vbuffer {
     ggml_backend_buffer_t chunks[GGML_VBUFFER_MAX_CHUNKS];
+    uint64_t gen; // ggml_gallocr_buf_pool::gen when it was allocated
 };
 
 static void ggml_vbuffer_free(struct vbuffer * buf) {
@@ -1022,6 +1023,7 @@ static bool ggml_gallocr_reserve_n_impl(
                     GGML_LOG_ERROR("%s: failed to allocate %s buffer of size %zu\n", __func__, ggml_backend_buft_name(galloc->bufts[i]), new_size);
                     return false;
                 }
+                galloc->buffers[i]->gen = galloc->pool->gen;
             }
         }
     }
@@ -1238,8 +1240,13 @@ bool ggml_gallocr_get_graph_range(ggml_gallocr_t galloc, int buffer_id, struct g
     range->base = ggml_backend_buffer_get_base(buf->chunks[0]);
     range->size = ggml_backend_buffer_get_size(buf->chunks[0]);
     range->used = end;
-    range->gen  = galloc->pool->gen;
+    range->gen  = buf->gen;
     return true;
+}
+
+void ggml_gallocr_reset_plan(ggml_gallocr_t galloc) {
+    galloc->n_nodes = 0;
+    galloc->n_leafs = 0;
 }
 
 // utils
