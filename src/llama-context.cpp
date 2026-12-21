@@ -883,6 +883,12 @@ void llama_context::sched_new(const sched_params & params) {
 std::vector<std::pair<ggml_backend_t, size_t>> llama_context::moe_cache_borrow_reserve(const llama_memory_context_i * mctx) {
     std::vector<std::pair<ggml_backend_t, size_t>> res;
 
+    // a draft context (MTP) cannot share a compute buffer that holds banks, it then needs a buffer of its own
+    if (const char * env = getenv("TIGWELD_MOE_CACHE_BORROW"); env != nullptr && atoi(env) == 0) {
+        LLAMA_LOG_INFO("%s: the MoE cache does not use the compute buffer: TIGWELD_MOE_CACHE_BORROW=0\n", __func__);
+        return res;
+    }
+
     const std::vector<ggml_backend_t> backends = moe_cache->borrow_backends();
     if (backends.empty()) {
         return res;
