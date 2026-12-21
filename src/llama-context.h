@@ -337,6 +337,9 @@ private:
     // ctx_parent if the scheduler can allocate its graphs in the compute buffers of the parent, see ggml_backend_sched_new_child
     llama_context * sched_shared_parent() const;
 
+    // the MoE cache that keeps experts in the compute buffer of this context, nullptr if none (see llama_moe_cache::elastic)
+    llama_moe_cache * moe_cache_elastic() const;
+
     // wait until the parent and the other children, which share the compute buffers, are done with them
     void sched_sync_family();
 
@@ -503,6 +506,7 @@ private:
         ggml_backend_sched_ptr sched;             // created on first use, kept when the arena takes a new topology
         bool                   on_main   = false; // the last graph of res was allocated in the main scheduler
         bool                   allocated = false; // res is allocated in that scheduler
+        ggml_gallocr_graph_range range = {};      // the part of the compute buffer of the GPU that it uses, no base if unknown
         uint64_t               last_used = 0;
     };
     std::vector<gf_res_arena> gf_res_prev;

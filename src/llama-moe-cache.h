@@ -130,6 +130,20 @@ public:
 
     llama_test_moe_cache_borrow_info borrow_info(ggml_backend_dev_t dev) const;
 
+    // elastic (TIGWELD_MOE_CACHE_ELASTIC): the cache also keeps experts in device memory that its owner does not use now
+    // an owner tells how much it is about to use before it writes there, the experts in that part are dropped
+
+    int32_t elastic() const; // 0: off, 1: only the own memory, 2: also the compute buffer, 3: also the KV cache
+
+    // a tensor of the owner with one row per cell, the owner uses all of it until the first elastic_use
+    void elastic_add(const void * owner, ggml_tensor * t);
+
+    // the owner uses the first n_rows rows of its tensors, shrink: it does not need the data of the rows after them
+    void elastic_use(const void * owner, uint32_t n_rows, bool shrink);
+
+    // the compute buffer for a graph of n_tokens tokens that is about to run, nullptr before the buffer can be allocated again
+    void elastic_compute(const ggml_gallocr_graph_range * range, uint32_t n_tokens);
+
 private:
     struct impl;
     std::unique_ptr<impl> pimpl;

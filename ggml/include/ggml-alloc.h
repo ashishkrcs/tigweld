@@ -73,6 +73,17 @@ GGML_API bool ggml_gallocr_alloc_graph(ggml_gallocr_t galloc, struct ggml_cgraph
 
 GGML_API size_t ggml_gallocr_get_buffer_size(ggml_gallocr_t galloc, int buffer_id);
 
+// the compute buffer and the part at its start that the graph allocated last uses
+struct ggml_gallocr_graph_range {
+    void *   base;
+    size_t   size;
+    size_t   used;
+    uint64_t gen;  // changes when a buffer is allocated again, also if it has the same address
+};
+
+// returns false if there is no buffer or if it has several chunks
+GGML_API bool ggml_gallocr_get_graph_range(ggml_gallocr_t galloc, int buffer_id, struct ggml_gallocr_graph_range * range);
+
 // create an allocator that allocates its graphs in the buffers of parent, the buffers grow to fit the graphs of the parent and of all its children
 // and are freed with the last of these allocators
 // graphs of allocators that share buffers must not be computed at the same time, the caller orders them

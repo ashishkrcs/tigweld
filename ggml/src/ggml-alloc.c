@@ -1208,6 +1208,40 @@ size_t ggml_gallocr_get_buffer_size(ggml_gallocr_t galloc, int buffer_id) {
     return ggml_vbuffer_size(galloc->buffers[buffer_id]);
 }
 
+bool ggml_gallocr_get_graph_range(ggml_gallocr_t galloc, int buffer_id, struct ggml_gallocr_graph_range * range) {
+    GGML_ASSERT(buffer_id >= 0 && buffer_id < galloc->n_buffers);
+
+    struct vbuffer * buf = galloc->buffers[buffer_id];
+    if (buf == NULL || buf->chunks[0] == NULL || buf->chunks[1] != NULL) {
+        return false;
+    }
+
+    size_t end = 0;
+    for (int i = 0; i < galloc->n_leafs; i++) {
+        const struct tensor_alloc * t = &galloc->leaf_allocs[i].leaf;
+        if (t->size_max > 0 && galloc->buffers[t->buffer_id] == buf) {
+            end = MAX(end, t->addr.offset + t->size_max);
+        }
+    }
+    for (int i = 0; i < galloc->n_nodes; i++) {
+        const struct node_alloc * node = &galloc->node_allocs[i];
+        if (node->dst.size_max > 0 && galloc->buffers[node->dst.buffer_id] == buf) {
+            end = MAX(end, node->dst.addr.offset + node->dst.size_max);
+        }
+        for (int j = 0; j < GGML_MAX_SRC; j++) {
+            if (node->src[j].size_max > 0 && galloc->buffers[node->src[j].buffer_id] == buf) {
+                end = MAX(end, node->src[j].addr.offset + node->src[j].size_max);
+            }
+        }
+    }
+
+    range->base = ggml_backend_buffer_get_base(buf->chunks[0]);
+    range->size = ggml_backend_buffer_get_size(buf->chunks[0]);
+    range->used = end;
+    range->gen  = galloc->pool->gen;
+    return true;
+}
+
 // utils
 
 static struct ggml_tensor ** ggml_backend_alloc_ctx_tensors_from_buft_collect(

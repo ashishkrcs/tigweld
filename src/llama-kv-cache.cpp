@@ -428,6 +428,7 @@ void llama_kv_cache::clear(bool data) {
     }
 
     if (data) {
+        use_cells(get_size(), false);
         for (auto & [_, buf] : ctxs_bufs) {
             ggml_backend_buffer_clear(buf.get(), 0);
         }
@@ -855,6 +856,11 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
     }
 
     bool updated = false;
+
+    // a shift and a copy write all the cells
+    if (do_shift || !sc_info.empty()) {
+        use_cells(get_size(), false);
+    }
 
     auto * sched = lctx->get_sched();
 
@@ -1311,6 +1317,32 @@ uint32_t llama_kv_cache::get_stream(llama_seq_id seq_id) const {
     GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < seq_to_stream.size());
 
     return seq_to_stream[seq_id];
+}
+
+std::vector<ggml_tensor *> llama_kv_cache::lend_cells(use_cells_cb use) {
+    std::vector<ggml_tensor *> res;
+    if (other || n_stream != 1 || v_trans) {
+        return res;
+    }
+    for (const auto & layer : layers) {
+        for (ggml_tensor * t : { layer.k, layer.v }) {
+            if (t != nullptr) {
+                GGML_ASSERT(t->ne[1] == (int64_t) get_size() && t->ne[2] == 1);
+                res.push_back(t);
+            }
+        }
+    }
+    use_cells_fn = std::move(use);
+    return res;
+}
+
+void llama_kv_cache::use_cells(uint32_t n, bool shrink) {
+    if (other) {
+        // the cells of the other cache, which knows if more of them are in use
+        other->use_cells(n, false);
+    } else if (use_cells_fn) {
+        use_cells_fn(n, shrink);
+    }
 }
 
 uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {
@@ -2873,6 +2905,7 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
             runs.push_back({idxs[i0], idxs[i1 - 1] + 1});
             i0 = i1;
         }
+        use_cells(*std::max_element(idxs.begin(), idxs.end()) + 1, false);
     }
 
     uint32_t v_trans;
@@ -3072,6 +3105,8 @@ void llama_kv_cache::state_clear(llama_seq_id seq_id, uint32_t strm, const slot_
 
     const bool is_contiguous = sinfo.is_contiguous();
 
+    use_cells(*std::max_element(sinfo.idxs[0].begin(), sinfo.idxs[0].end()) + 1, false);
+
     for (const auto & layer : layers) {
         const uint32_t il = layer.il;
 
@@ -3197,6 +3232,7 @@ bool llama_kv_cache_context::apply() {
     kv->apply_ubatch(sinfos[i_cur], ubatches[i_cur]);
     n_kv      = kv->get_n_kv(sinfos[i_cur]);
     n_kv_rows = kv->get_n_kv_rows(ubatches[i_cur]);
+    kv->use_cells(n_kv, true);
 
     return true;
 }

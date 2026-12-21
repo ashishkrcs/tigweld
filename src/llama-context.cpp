@@ -3,6 +3,7 @@
 #include "ggml.h"
 #include "llama-arch.h"
 #include "llama-graph.h"
+#include "llama-memory-hybrid.h"
 #include "llama-impl.h"
 #include "llama-batch.h"
 #include "llama-io.h"
@@ -992,6 +993,11 @@ llama_context * llama_context::sched_shared_parent() const {
     return parent;
 }
 
+llama_moe_cache * llama_context::moe_cache_elastic() const {
+    llama_moe_cache * res = sched_child ? ctx_parent->moe_cache.get() : moe_cache.get();
+    return res != nullptr && res->elastic() >= 2 ? res : nullptr;
+}
+
 void llama_context::sched_sync_family() {
     llama_context * root = sched_child ? ctx_parent : this;
     if (root != this) {
@@ -1078,6 +1084,18 @@ void llama_context::sched_reserve() {
 
     // only the recreate above uses the memory parameters
     params_mem.mem_other = nullptr;
+
+    // the MoE cache keeps experts in the free cells
+    if (sched_created && moe_cache && moe_cache->elastic() >= 3 && memory && !model.no_alloc() && !cparams.training) {
+        auto * hybrid = dynamic_cast<llama_memory_hybrid *>(memory.get());
+        auto * kv     = hybrid ? hybrid->get_mem_attn() : dynamic_cast<llama_kv_cache *>(memory.get());
+        if (kv != nullptr) {
+            llama_moe_cache * cache = moe_cache.get();
+            for (ggml_tensor * t : kv->lend_cells([cache, kv](uint32_t n, bool shrink) { cache->elastic_use(kv, n, shrink); })) {
+                cache->elastic_add(kv, t);
+            }
+        }
+    }
 
     // the MoE cache borrows the part of the compute buffer that only the large ubatches use
     // only the main decoder uses the borrowed layers
@@ -1326,6 +1344,9 @@ bool llama_context::memory_update(bool optimize) {
         // the memory update graphs use the compute buffer without the MoE cache banks
         if (moe_cache) {
             moe_cache->borrow_invalidate();
+        }
+        if (auto * cache = moe_cache_elastic()) {
+            cache->elastic_compute(nullptr, 0);
         }
 
         if (!mctx->apply()) {
@@ -2225,8 +2246,21 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             if (moe_cache) {
                 moe_cache->borrow_invalidate();
             }
+            if (auto * cache = moe_cache_elastic()) {
+                cache->elastic_compute(nullptr, 0);
+            }
             ret = GGML_STATUS_ALLOC_FAILED;
             return nullptr;
+        }
+
+        arena.range = {};
+        if (moe_cache_elastic() != nullptr) {
+            const auto it = std::find_if(backend_ptrs.begin(), backend_ptrs.end(), [](ggml_backend_t backend) {
+                return ggml_backend_dev_type(ggml_backend_get_device(backend)) == GGML_BACKEND_DEVICE_TYPE_GPU;
+            });
+            if (it == backend_ptrs.end() || !ggml_backend_sched_get_graph_range(sched_ub, *it, &arena.range)) {
+                arena.range = {};
+            }
         }
 
         arena.allocated = true;
@@ -2235,6 +2269,11 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             gf_res_prev_active = res;
         }
         gf_res_last_built = res;
+    }
+
+    // the experts of the MoE cache in the memory of this graph go before its inputs are written
+    if (auto * cache = moe_cache_elastic()) {
+        cache->elastic_compute(arena.range.base != nullptr ? &arena.range : nullptr, ubatch.n_tokens);
     }
 
     // set the input data for the input tensors
@@ -3495,6 +3534,11 @@ ggml_cgraph * llama_context::graph_reserve(
         if (graph_preprocess_fn) {
             graph_preprocess_fn(dev, gf);
         }
+    }
+
+    // the reserve can allocate the compute buffer again
+    if (auto * cache = moe_cache_elastic(); cache != nullptr && !split_only) {
+        cache->elastic_compute(nullptr, 0);
     }
 
     // initialize scheduler with the specified graph

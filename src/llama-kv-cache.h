@@ -5,6 +5,7 @@
 #include "llama-kv-cells.h"
 #include "llama-memory.h"
 
+#include <functional>
 #include <unordered_map>
 #include <vector>
 
@@ -169,6 +170,12 @@ public:
     std::vector<uint32_t> get_layer_ids() const;
     ggml_tensor * get_k_storage(int32_t il) const;
 
+    // lend the memory of the free cells at the end to another user (see llama_moe_cache::elastic)
+    // use(n, shrink) is called before the first n cells are used, shrink: the data of the other cells is not needed
+    // returns the tensors with one row per cell, none if the cache cannot lend them
+    using use_cells_cb = std::function<void(uint32_t n, bool shrink)>;
+    std::vector<ggml_tensor *> lend_cells(use_cells_cb use);
+
     const llama_kv_cells & get_cells(llama_seq_id seq_id) const;
 
     // The stream holding seq_id's cells.
@@ -221,6 +228,9 @@ public:
     // find places for the provided ubatches in the cache, returns the slot infos
     // return empty vector on failure
     slot_info_vec_t prepare(const std::vector<llama_ubatch> & ubatches);
+
+    // before the first n cells are read or written, see lend_cells
+    void use_cells(uint32_t n, bool shrink);
 
     bool update(llama_context * lctx, bool do_shift, const stream_copy_info & sc_info);
 
@@ -338,6 +348,9 @@ private:
 
     // TODO: temporary until we refactor to be able to share the same cells between 2 kv caches [TAG_KV_CACHE_SHARE_CELLS]
     llama_kv_cache * other;
+
+    // see lend_cells
+    use_cells_cb use_cells_fn;
 
     std::shared_ptr<llama_kv_cells_vec> v_cells_impl;
 
