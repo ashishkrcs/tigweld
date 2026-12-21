@@ -2861,6 +2861,8 @@ enum ggml_status ggml_backend_sched_graph_compute_async(ggml_backend_sched_t sch
     auto ft_t0 = FT_TRACE ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     enum ggml_status st = ggml_backend_sched_compute_splits(sched);
     if (FT_TRACE_MOE) {
+        // ids may come from async GPU splits; wait so the dump sees this graph's ids
+        ggml_backend_sched_synchronize(sched);
         ft_moe_dump(graph);
     }
     if (FT_TRACE) {
