@@ -33,6 +33,7 @@ struct ggml_cuda_internal_async {
     };
     std::vector<std::unique_ptr<host_request>>      requests; // of all the host calls of the context, the captured graphs keep them
     std::atomic<host_request *>                     pending{nullptr};
+    std::atomic<bool>                               serving{false}; // a thread of the application is in a function, also after it has released the device
     std::vector<std::pair<host_request *, int64_t>> waits;    // of calls: n_served of the request after the call, -1 if the call is captured
 
     ~ggml_cuda_internal_async();

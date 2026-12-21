@@ -774,7 +774,9 @@ static void host_call_run(ggml_cuda_internal_async::host_request * req) {
 static void host_call_serve(ggml_cuda_internal_async & as) {
     ggml_cuda_internal_async::host_request * req = as.pending.exchange(nullptr);
     if (req != nullptr) {
+        const bool prev = as.serving.exchange(true);
         host_call_run(req);
+        as.serving.store(prev);
     }
 }
 
@@ -806,8 +808,9 @@ static void CUDART_CB host_call_gate(void * data) {
         }
         std::this_thread::yield();
         if (std::chrono::steady_clock::now() - t0 > std::chrono::milliseconds(CUDA_HOST_CALL_TIMEOUT_MS)) {
+            // the thread that released the device early can still be in its function: two functions must not run at the same time
             ggml_cuda_internal_async::host_request * expected = req;
-            if (req->as->pending.compare_exchange_strong(expected, nullptr)) {
+            if (!req->as->serving.load() && req->as->pending.compare_exchange_strong(expected, nullptr)) {
                 host_call_run(req);
             }
         }
