@@ -60,6 +60,8 @@ struct ft_spec_trace {
 
     int64_t (*tp_n_new)(void) = nullptr; // threadpools created by the CPU backend
 
+    const common_speculative * spec = nullptr;
+
     // the current pass
     bool    gen = false;
     double  cur[N_PART] = {};
@@ -69,6 +71,8 @@ struct ft_spec_trace {
     int64_t tp0 = 0;
     int32_t n_reuse_t0 = 0;
     int32_t n_reuse_d0 = 0;
+    int64_t n_graph_d0 = 0;
+    int64_t n_row_d0   = 0;
 
     int64_t t_last = -1; // end of the last step, -1 if the last pass was not a step
 
@@ -83,8 +87,12 @@ struct ft_spec_trace {
     int64_t n_tp       = 0;
     int64_t n_reuse_t  = 0;
     int64_t n_reuse_d  = 0;
+    int64_t n_graph_d  = 0; // graphs decoded in the draft context
+    int64_t n_row_d    = 0; // rows of those graphs
 
-    void init() {
+    void init(const common_speculative * spec_ctx) {
+        spec = spec_ctx;
+
         const char * e_on = getenv("TIGWELD_SPEC_TRACE");
         on   = e_on && atoi(e_on) != 0;
         sync = e_on && atoi(e_on) >= 2;
@@ -111,6 +119,7 @@ struct ft_spec_trace {
         tp0 = tp_n_new ? tp_n_new() : 0;
         n_reuse_t0 = llama_perf_context(ctx_tgt).n_reused;
         n_reuse_d0 = ctx_dft ? llama_perf_context(ctx_dft).n_reused : 0;
+        common_speculative_get_n_decode(spec, &n_graph_d0, &n_row_d0);
     }
 
     void idle() {
@@ -153,6 +162,12 @@ struct ft_spec_trace {
             n_reuse_d += std::max(0, llama_perf_context(ctx_dft).n_reused - n_reuse_d0);
         }
 
+        int64_t n_graph = 0;
+        int64_t n_row   = 0;
+        common_speculative_get_n_decode(spec, &n_graph, &n_row);
+        n_graph_d += n_graph - n_graph_d0;
+        n_row_d   += n_row   - n_row_d0;
+
         if (t_last >= 0) {
             sum_step += (t_now - t_last) / 1000.0;
             n_step_t++;
@@ -170,16 +185,16 @@ struct ft_spec_trace {
         fprintf(stderr, "[ft-spec] window(%s) steps=%" PRId64 " spec=%" PRId64 " tok/step=%.2f draft/step=%.2f acc/step=%.2f"
                 " | ms/step step=%.2f loop=%.2f pre=%.2f (draft=%.2f ckpt=%.2f) decode=%.2f (tgt=%.2f proc=%.2f)"
                 " post=%.2f (clone=%.2f sample=%.2f accept=%.2f)"
-                " | per step: graphs reused tgt=%.2f dft=%.2f, threadpools created=%.2f\n",
+                " | per step: graphs reused tgt=%.2f dft=%.2f, threadpools created=%.2f, dft graphs=%.2f rows=%.2f\n",
                 reason, n_step, n_spec, (n_step + n_acc) / n, n_draft / n, n_acc / n,
                 step, n_step_t > 0 ? step - (sum[PRE] + sum[DECODE] + sum[POST]) / n : 0.0,
                 sum[PRE] / n, sum[DRAFT] / n, sum[CKPT] / n, sum[DECODE] / n, sum[TGT] / n, sum[PROC] / n,
                 sum[POST] / n, sum[CLONE] / n, sum[SAMPLE] / n, sum[ACCEPT] / n,
-                n_reuse_t / n, n_reuse_d / n, n_tp / n);
+                n_reuse_t / n, n_reuse_d / n, n_tp / n, n_graph_d / n, n_row_d / n);
         fflush(stderr);
         std::fill(sum, sum + N_PART, 0.0);
         sum_step = 0.0;
-        n_step = n_step_t = n_spec = n_draft = n_acc = n_tp = n_reuse_t = n_reuse_d = 0;
+        n_step = n_step_t = n_spec = n_draft = n_acc = n_tp = n_reuse_t = n_reuse_d = n_graph_d = n_row_d = 0;
     }
 };
 
@@ -891,6 +906,9 @@ struct server_slot {
                 prompt_clear();
             }
 
+            // the draft memory must hold the whole sequence before a prompt cache saves it
+            common_speculative_flush(spec, id);
+
             callback_on_reset(*this);
 
             reset();
@@ -1064,6 +1082,8 @@ struct server_slot {
 
     // the other slot continues from the tokens processed so far
     void copy_prompt_to(server_slot & other) const {
+        common_speculative_flush(spec, id);
+
         mem.seq_rm(other.id,     -1, -1);
         mem.seq_cp(id, other.id, -1, -1);
 
@@ -1073,6 +1093,8 @@ struct server_slot {
     // the other slot continues from the first n_tokens tokens, no data is copied: the cells are shared
     // only for a unified KV cache, see can_share_prompt
     void copy_prefix_to(server_slot & other, int32_t n_tokens, bool exact) {
+        common_speculative_flush(spec, id);
+
         mem.seq_rm(other.id, -1, -1);
 
         other.prompt.tokens = prompt.tokens.clone();
@@ -1092,6 +1114,8 @@ struct server_slot {
 
     void copy_state_to(server_slot & other) const {
         GGML_ASSERT(state == SLOT_STATE_DONE_PROMPT);
+
+        common_speculative_flush(spec, id);
 
         mem.seq_rm(other.id,     -1, -1);
         mem.seq_cp(id, other.id, -1, -1);
@@ -1909,7 +1933,7 @@ private:
                 SRV_WRN("LLAMA_TRACE = %d\n", trace);
             }
 
-            ft.init();
+            ft.init(spec.get());
 
             // clone the sampler before a verify only if a rejected draft restores it from a checkpoint
             const char * lazy_clone = getenv("TIGWELD_SPEC_LAZY_CLONE");
@@ -3221,6 +3245,8 @@ private:
         //       this is not true for SWA models: https://github.com/ggml-org/llama.cpp/pull/24411#issuecomment-4677983225
         cur.update_pos(slot.prompt.n_tokens() - n_tokens_cur, pos_min, pos_max);
 
+        common_speculative_flush(spec.get(), slot.id);
+
         cur.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
         cur.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
         // stash the draft's speculative state with the checkpoint
@@ -3378,6 +3404,7 @@ private:
         n_written = 0;
         std::vector<uint8_t> data_dft;
         std::vector<uint8_t> data_spec;
+        common_speculative_flush(spec.get(), slot.id);
         if (ctx_dft != nullptr) {
             data_dft.resize(llama_state_seq_get_size_ext(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_NONE));
             llama_state_seq_get_data_ext(ctx_dft, data_dft.data(), data_dft.size(), slot.id, LLAMA_STATE_SEQ_FLAGS_NONE);
@@ -4292,6 +4319,8 @@ private:
                 }
 
                 // Shift context
+                common_speculative_flush(spec.get(), slot.id);
+
                 int n_keep = slot.task->params.n_keep < 0 ? slot.task->n_tokens() : slot.task->params.n_keep;
 
                 if (add_bos_token) {
@@ -4387,6 +4416,8 @@ private:
                                 llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id));
 
                         if (use_ckpt_dft) {
+                            // the checkpoint is restored after the draft, so held-back rows cannot wait for it
+                            common_speculative_flush(spec.get(), slot.id);
                             slot.spec_ckpt.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
                         }
 

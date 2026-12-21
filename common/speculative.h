@@ -95,6 +95,13 @@ void common_speculative_draft(common_speculative * spec);
 // informs the speculative context that n_accepted tokens were accepted by the target model
 void common_speculative_accept(common_speculative * spec, llama_seq_id, uint16_t n_accepted);
 
+// decode the draft work held back for seq_id (see TIGWELD_SPEC_MERGE), so that the draft memory holds every
+// position the target memory holds. call it before the draft memory of seq_id is saved, copied or shifted
+bool common_speculative_flush(common_speculative * spec, llama_seq_id seq_id);
+
+// number of graphs and rows decoded in the draft context so far
+void common_speculative_get_n_decode(const common_speculative * spec, int64_t * n_graph, int64_t * n_row);
+
 // (optional) get/set internal state
 bool common_speculative_get_state(common_speculative * spec, llama_seq_id seq_id, std::vector<uint8_t> & data);
 void common_speculative_set_state(common_speculative * spec, llama_seq_id seq_id, const std::vector<uint8_t> & data);
