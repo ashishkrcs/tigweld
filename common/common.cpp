@@ -1886,6 +1886,10 @@ void common_init_result::reset_samplers() {
     }
 }
 
+bool common_init_result::attach_threadpools(llama_context * ctx) {
+    return pimpl->threadpools.attach(ctx);
+}
+
 std::vector<llama_adapter_lora_ptr> & common_init_result::lora() {
     return pimpl->lora;
 }
@@ -2316,6 +2320,14 @@ void common_threadpools::init(llama_context * ctx, const common_params & params)
     }
 
     llama_attach_threadpool(ctx, threadpool, threadpool_batch);
+}
+
+bool common_threadpools::attach(llama_context * ctx) const {
+    if (!threadpool) {
+        return false;
+    }
+    llama_attach_threadpool(ctx, threadpool, threadpool_batch);
+    return true;
 }
 
 //

@@ -15,6 +15,9 @@
 extern "C" {
 #endif
 
+// number of threadpools created since start
+int64_t ggml_cpu_threadpool_n_new(void);
+
 struct ggml_compute_params {
     // ith = thread index, nth = number of threads
     int ith, nth;

@@ -3514,10 +3514,18 @@ static void ggml_graph_compute_kickoff(struct ggml_threadpool * threadpool, int 
 
 #endif // GGML_USE_OPENMP
 
+// threadpools created since start, incl. the disposable ones of ggml_graph_compute (read by traces)
+static atomic_int g_threadpool_n_new = 0;
+
+int64_t ggml_cpu_threadpool_n_new(void) {
+    return atomic_load(&g_threadpool_n_new);
+}
+
 static struct ggml_threadpool * ggml_threadpool_new_impl(
     struct ggml_threadpool_params * tpp,
                struct ggml_cgraph * cgraph,
                 struct ggml_cplan * cplan) {
+    atomic_fetch_add(&g_threadpool_n_new, 1);
 
     struct ggml_threadpool * threadpool =
         ggml_aligned_malloc(sizeof(struct ggml_threadpool));

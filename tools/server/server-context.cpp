@@ -47,6 +47,156 @@
 
 constexpr int HTTP_POLLING_SECONDS = 1;
 
+// TIGWELD_SPEC_TRACE=1: time the parts of each generation step and print the mean per step to stderr,
+// every TIGWELD_SPEC_TRACE_EVERY (default 64) steps and when the slots go idle. Off by default.
+// A step is one update_slots() pass whose batch holds only generating slots (no prompt tokens).
+// =2 also waits for the MTP catch-up at its end, so that its device time does not show in the next draft.
+struct ft_spec_trace {
+    enum part { PRE, DRAFT, CKPT, DECODE, TGT, PROC, POST, CLONE, SAMPLE, ACCEPT, N_PART };
+
+    bool    on    = false;
+    bool    sync  = false;
+    int64_t every = 64;
+
+    int64_t (*tp_n_new)(void) = nullptr; // threadpools created by the CPU backend
+
+    // the current pass
+    bool    gen = false;
+    double  cur[N_PART] = {};
+    int64_t cur_spec  = 0;
+    int64_t cur_draft = 0;
+    int64_t cur_acc   = 0;
+    int64_t tp0 = 0;
+    int32_t n_reuse_t0 = 0;
+    int32_t n_reuse_d0 = 0;
+
+    int64_t t_last = -1; // end of the last step, -1 if the last pass was not a step
+
+    // the current window
+    double  sum[N_PART] = {};
+    double  sum_step   = 0.0; // wall time from the end of a step to the end of the next one
+    int64_t n_step     = 0;
+    int64_t n_step_t   = 0;
+    int64_t n_spec     = 0;
+    int64_t n_draft    = 0;
+    int64_t n_acc      = 0;
+    int64_t n_tp       = 0;
+    int64_t n_reuse_t  = 0;
+    int64_t n_reuse_d  = 0;
+
+    void init() {
+        const char * e_on = getenv("TIGWELD_SPEC_TRACE");
+        on   = e_on && atoi(e_on) != 0;
+        sync = e_on && atoi(e_on) >= 2;
+        if (!on) {
+            return;
+        }
+        if (const char * e = getenv("TIGWELD_SPEC_TRACE_EVERY")) {
+            every = std::max<int64_t>(1, atoll(e));
+        }
+        ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+        if (cpu_dev) {
+            tp_n_new = (int64_t (*)(void)) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(cpu_dev), "ggml_cpu_threadpool_n_new");
+        }
+        fprintf(stderr, "[ft-spec] trace on, every %" PRId64 " steps, sync after the catch-up: %d\n", every, (int) sync);
+    }
+
+    void begin(const llama_context * ctx_tgt, const llama_context * ctx_dft) {
+        if (!on) {
+            return;
+        }
+        gen = false;
+        std::fill(cur, cur + N_PART, 0.0);
+        cur_spec = cur_draft = cur_acc = 0;
+        tp0 = tp_n_new ? tp_n_new() : 0;
+        n_reuse_t0 = llama_perf_context(ctx_tgt).n_reused;
+        n_reuse_d0 = ctx_dft ? llama_perf_context(ctx_dft).n_reused : 0;
+    }
+
+    void idle() {
+        t_last = -1;
+        if (on && n_step > 0) {
+            print("idle");
+        }
+    }
+
+    int64_t now() const {
+        return on ? ggml_time_us() : 0;
+    }
+
+    void add(int part, int64_t t0) {
+        if (on) {
+            cur[part] += (ggml_time_us() - t0) / 1000.0;
+        }
+    }
+
+    void end(const llama_context * ctx_tgt, const llama_context * ctx_dft) {
+        if (!on) {
+            return;
+        }
+        const int64_t t_now = ggml_time_us();
+        if (!gen) {
+            t_last = -1;
+            return;
+        }
+        for (int i = 0; i < N_PART; ++i) {
+            sum[i] += cur[i];
+        }
+        n_step++;
+        n_spec  += cur_spec;
+        n_draft += cur_draft;
+        n_acc   += cur_acc;
+        n_tp    += tp_n_new ? tp_n_new() - tp0 : 0;
+
+        n_reuse_t += std::max(0, llama_perf_context(ctx_tgt).n_reused - n_reuse_t0);
+        if (ctx_dft) {
+            n_reuse_d += std::max(0, llama_perf_context(ctx_dft).n_reused - n_reuse_d0);
+        }
+
+        if (t_last >= 0) {
+            sum_step += (t_now - t_last) / 1000.0;
+            n_step_t++;
+        }
+        t_last = t_now;
+
+        if (n_step >= every) {
+            print("full");
+        }
+    }
+
+    void print(const char * reason) {
+        const double n = (double) n_step;
+        const double step = n_step_t > 0 ? sum_step / n_step_t : 0.0;
+        fprintf(stderr, "[ft-spec] window(%s) steps=%" PRId64 " spec=%" PRId64 " tok/step=%.2f draft/step=%.2f acc/step=%.2f"
+                " | ms/step step=%.2f loop=%.2f pre=%.2f (draft=%.2f ckpt=%.2f) decode=%.2f (tgt=%.2f proc=%.2f)"
+                " post=%.2f (clone=%.2f sample=%.2f accept=%.2f)"
+                " | per step: graphs reused tgt=%.2f dft=%.2f, threadpools created=%.2f\n",
+                reason, n_step, n_spec, (n_step + n_acc) / n, n_draft / n, n_acc / n,
+                step, n_step_t > 0 ? step - (sum[PRE] + sum[DECODE] + sum[POST]) / n : 0.0,
+                sum[PRE] / n, sum[DRAFT] / n, sum[CKPT] / n, sum[DECODE] / n, sum[TGT] / n, sum[PROC] / n,
+                sum[POST] / n, sum[CLONE] / n, sum[SAMPLE] / n, sum[ACCEPT] / n,
+                n_reuse_t / n, n_reuse_d / n, n_tp / n);
+        fflush(stderr);
+        std::fill(sum, sum + N_PART, 0.0);
+        sum_step = 0.0;
+        n_step = n_step_t = n_spec = n_draft = n_acc = n_tp = n_reuse_t = n_reuse_d = 0;
+    }
+};
+
+// adds the time of its scope to a part of the current pass
+struct ft_spec_timer {
+    ft_spec_trace & tr;
+    const int part;
+    const int64_t t0;
+
+    ft_spec_timer(ft_spec_trace & tr, int part) : tr(tr), part(part), t0(tr.on ? ggml_time_us() : 0) {}
+    ~ft_spec_timer() {
+        if (tr.on) {
+            tr.cur[part] += (ggml_time_us() - t0) / 1000.0;
+        }
+    }
+};
+
 static common_speculative_output_limits server_output_limits(const common_params & params) {
     if (!params.mmproj.path.empty()) {
         const auto mcaps = mtmd_get_cap_from_file(params.mmproj.path.c_str());
@@ -1208,6 +1358,9 @@ private:
     std::vector<server_slot> slots;
 
     int trace = 0;        // env: LLAMA_TRACE
+
+    ft_spec_trace ft;              // env: TIGWELD_SPEC_TRACE
+    bool spec_lazy_clone = false;  // env: TIGWELD_SPEC_LAZY_CLONE
     int slots_debug = 0;  // env: LLAMA_SERVER_SLOTS_DEBUG
     int slots_n_diff = 0; // env: LLAMA_SERVER_SLOTS_N_DIFF
 
@@ -1491,6 +1644,21 @@ private:
 
                 params_base.speculative.draft.ctx_tgt = ctx_tgt;
                 params_base.speculative.draft.ctx_dft = ctx_dft;
+
+                // the draft context computes on this thread, only between the decodes of the target context
+                const char * share_tp = getenv("TIGWELD_SPEC_SHARE_TP");
+                if (share_tp && atoi(share_tp) != 0) {
+                    // the pools have exactly the threads of the target context
+                    const bool same_threads =
+                        llama_n_threads(ctx_dft)       == llama_n_threads(ctx_tgt) &&
+                        llama_n_threads_batch(ctx_dft) == llama_n_threads_batch(ctx_tgt);
+                    if (same_threads && llama_init->attach_threadpools(ctx_dft)) {
+                        SRV_WRN("%s", "TIGWELD_SPEC_SHARE_TP = 1: the draft context uses the threadpools of the target context\n");
+                    } else {
+                        SRV_WRN("TIGWELD_SPEC_SHARE_TP = 1 ignored: %s\n",
+                                same_threads ? "the target context has no threadpool" : "the draft context uses other thread counts");
+                    }
+                }
             }
 
             load_progress_callback(1.0f, &load_progress_spec);
@@ -1739,6 +1907,15 @@ private:
 
             if (trace) {
                 SRV_WRN("LLAMA_TRACE = %d\n", trace);
+            }
+
+            ft.init();
+
+            // clone the sampler before a verify only if a rejected draft restores it from a checkpoint
+            const char * lazy_clone = getenv("TIGWELD_SPEC_LAZY_CLONE");
+            spec_lazy_clone = lazy_clone && atoi(lazy_clone) != 0;
+            if (spec_lazy_clone) {
+                SRV_WRN("%s", "TIGWELD_SPEC_LAZY_CLONE = 1\n");
             }
         }
 
@@ -3865,6 +4042,7 @@ private:
                 SRV_TRC("%s", "all slots are idle\n");
 
                 metrics_flush_idle();
+                ft.idle();
 
                 return; // skip further processing
 
@@ -3877,8 +4055,11 @@ private:
             }
         }
 
+        ft.begin(ctx_tgt, ctx_dft);
+
         try {
             scoped_timer t(t_pre_decode, n_pre_decode);
+            ft_spec_timer ft_t(ft, ft_spec_trace::PRE);
             pre_decode();
         } catch (const std::exception & e) {
             SRV_ERR("pre_decode() failed: %s\n", e.what());
@@ -3934,7 +4115,11 @@ private:
                 // TODO @ngxson : maybe handle n_batch == 1 here instead of inside decode()
 
                 batch.render(off, n_tokens);
-                bool ok = decode(n_batch, off);
+                bool ok;
+                {
+                    ft_spec_timer ft_t(ft, ft_spec_trace::DECODE);
+                    ok = decode(n_batch, off);
+                }
 #ifdef DEBUG_TIMINGS
                 llama_synchronize(ctx_tgt);
 #endif
@@ -3957,6 +4142,7 @@ private:
 
             try {
                 scoped_timer t(t_post_decode, n_post_decode);
+                ft_spec_timer ft_t(ft, ft_spec_trace::POST);
                 post_decode(n_tokens, off);
             } catch (const std::exception & e) {
                 SRV_ERR("post_decode() failed: %s\n", e.what());
@@ -3964,6 +4150,8 @@ private:
                 break; // stop any further processing
             }
         }
+
+        ft.end(ctx_tgt, ctx_dft);
     }
 
     // realtime conversations (SERVER_TASK_TYPE_REALTIME) drive their own decode loop, see server_realtime_slot
@@ -4226,12 +4414,14 @@ private:
 
         // generate the actual drafts (if any)
         if (!drafting.empty()) {
+            ft_spec_timer ft_t(ft, ft_spec_trace::DRAFT);
             queue_tasks.yield_to_queue([&]() {
                 common_speculative_draft(spec.get());
             });
         }
 
         // make checkpoints if needed
+        const int64_t ft_t_ckpt = ft.now();
         iterate(drafting, [&](server_slot & slot) {
             auto & draft = slot.spec_draft;
             auto & ckpt  = slot.spec_ckpt;
@@ -4279,10 +4469,15 @@ private:
             }
         });
 
+        ft.add(ft_spec_trace::CKPT, ft_t_ckpt);
+
         // update the batch with the sampled/drafted tokens
         iterate(generating, [&](server_slot & slot) {
             slot.handle_last_sampled_token(batch);
         });
+
+        // a step of the trace has no prompt tokens in its batch
+        const int32_t n_gen_tokens = batch.size();
 
         // process in chunks of params.n_batch
         int32_t n_batch  = llama_n_batch(ctx_tgt);
@@ -4925,6 +5120,8 @@ private:
                 }
             });
         }
+
+        ft.gen = !generating.empty() && batch.size() == n_gen_tokens;
     }
 
     // see https://github.com/ggml-org/llama.cpp/pull/29969
@@ -5095,12 +5292,15 @@ private:
         // yield to the queue, so we can still handle metrics tasks while decoding
         // note: the sync is done here too, so that the wait is also covered by the yield
         int ret = 0;
-        queue_tasks.yield_to_queue([&]() {
-            ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
-            if (ret == 0 && has_output) {
-                llama_synchronize(ctx_tgt);
-            }
-        });
+        {
+            ft_spec_timer ft_t(ft, ft_spec_trace::TGT);
+            queue_tasks.yield_to_queue([&]() {
+                ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
+                if (ret == 0 && has_output) {
+                    llama_synchronize(ctx_tgt);
+                }
+            });
+        }
 
         if (ret != 0) {
             // a failing batch is retried in halves, so with a single token the one at `off` is the one that cannot
@@ -5171,9 +5371,13 @@ private:
         //       for now, always re-evaluate for simplicity
         //       ref: https://github.com/ggml-org/llama.cpp/pull/22728#issuecomment-4400925384
         if (spec) {
+            ft_spec_timer ft_t(ft, ft_spec_trace::PROC);
             bool ok = true;
             queue_tasks.yield_to_queue([&]() {
                 ok = common_speculative_process(spec.get(), batch.view);
+                if (ok && ft.sync && ctx_dft) {
+                    llama_synchronize(ctx_dft);
+                }
             });
 
             if (!ok) {
@@ -5291,6 +5495,7 @@ private:
             llama_token id;
             {
                 scoped_timer timer(t_sampl, n_sampl);
+                ft_spec_timer ft_t(ft, ft_spec_trace::SAMPLE);
                 id = common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, tok_idx);
             }
 
@@ -5347,9 +5552,19 @@ private:
             // batch indices of the draft tokens, used to get the token probabilities below
             auto spec_i_batch = std::move(slot.spec_i_batch);
 
+            // the recurrent snapshots are only guaranteed for batches of up to n_rs_seq + 1 tokens, so a longer draft uses its checkpoint
+            const bool use_ckpt_tgt =
+                ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
+                (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx_tgt));
+
             // verify and try to accept the draft
             {
-                common_sampler_ptr smpl_save(common_sampler_clone(slot.smpl.get()));
+                // only the checkpoint restore below reads the copy
+                common_sampler_ptr smpl_save;
+                if (!spec_lazy_clone || use_ckpt_tgt) {
+                    ft_spec_timer ft_t(ft, ft_spec_trace::CLONE);
+                    smpl_save.reset(common_sampler_clone(slot.smpl.get()));
+                }
 
                 GGML_ASSERT(spec_i_batch.size() == n_draft + 1);
                 GGML_ASSERT(slot.spec_draft_q.empty() || (slot.spec_draft_q.size() == slot.spec_draft.size()));
@@ -5358,6 +5573,7 @@ private:
                 // drafters that fill no distribution fall back here
                 const bool use_rejection = slot.use_spec_rejection() && !slot.spec_draft_q.empty();
 
+                const int64_t ft_t_sample = ft.now();
                 std::vector<llama_token> accepted;
                 if (!synth_probs.empty()) {
                     // synthetic acceptance replaces verification entirely, so it comes first
@@ -5371,15 +5587,11 @@ private:
                 } else {
                     accepted = common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
                 }
+                ft.add(ft_spec_trace::SAMPLE, ft_t_sample);
 
                 GGML_ASSERT(accepted.size() >= 1);
 
                 const uint32_t n_rollback = slot.spec_draft.size() + 1 - accepted.size();
-
-                // the recurrent snapshots are only guaranteed for batches of up to n_rs_seq + 1 tokens, so a longer draft uses its checkpoint
-                const bool use_ckpt_tgt =
-                    ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
-                    (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx_tgt));
 
                 // check for partial draft acceptance
                 if (n_rollback > 0) {
@@ -5405,6 +5617,7 @@ private:
                         slot.mem.seq_rm(slot.id, ckpt.pos_max + 1, -1);
 
                         slot.prompt.tokens.keep_first(ckpt.n_tokens);
+                        GGML_ASSERT(smpl_save);
                         common_sampler_copy(smpl_save.get(), slot.smpl.get());
 
                         return;
@@ -5415,7 +5628,10 @@ private:
                     SLT_INF(slot, "accepted %2zu/%2zu draft tokens\n", accepted.size() - 1, n_draft);
                 }
 
-                common_speculative_accept(spec.get(), slot.id, accepted.size() - 1);
+                {
+                    ft_spec_timer ft_t(ft, ft_spec_trace::ACCEPT);
+                    common_speculative_accept(spec.get(), slot.id, accepted.size() - 1);
+                }
 
                 slot.spec_draft = std::move(accepted);
             }
@@ -5427,6 +5643,10 @@ private:
                 n_accepted--;
             }
             slot.spec_is_replay = false;
+
+            ft.cur_spec  += 1;
+            ft.cur_draft += n_draft;
+            ft.cur_acc   += n_accepted;
 
             slot.stats.update_gen_last();
 

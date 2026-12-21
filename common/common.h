@@ -1061,6 +1061,9 @@ struct common_init_result {
     common_sampler * sampler(llama_seq_id seq_id);
     void reset_samplers();
 
+    // share the threadpools of the context with ctx (see common_threadpools::attach)
+    bool attach_threadpools(llama_context * ctx);
+
     std::vector<llama_adapter_lora_ptr> & lora();
 
 private:
@@ -1107,6 +1110,9 @@ struct common_threadpools {
     common_threadpools & operator=(const common_threadpools &) = delete;
 
     void init(llama_context * ctx, const common_params & params);
+
+    // attach these pools to another context that computes on the same thread, never at the same time
+    bool attach(llama_context * ctx) const;
 
 private:
     ggml_threadpool * threadpool       = nullptr;
