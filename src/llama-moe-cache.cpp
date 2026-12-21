@@ -1440,12 +1440,38 @@ struct llama_moe_cache::impl {
         const char * env_in_graph = getenv("LLAMA_MOE_CACHE_IN_GRAPH");
         bool in_graph = trace == nullptr && model.hdmd.rot.empty() && (env_in_graph == nullptr || atoi(env_in_graph) != 0);
 
+        // TIGWELD_MOE_CACHE_MIN_SLOTS=1: a host group whose share is less than n_expert_used slots gets that many first,
+        // the rest of the device budget is split among the other groups, so no host layer is left out of the cache
+        const char * env_min_slots = getenv("TIGWELD_MOE_CACHE_MIN_SLOTS");
+        const bool min_slots = env_min_slots != nullptr && atoi(env_min_slots) != 0;
+        std::vector<double> dev_budget(devices.size(), 0.0);
+        std::vector<size_t> dev_host(devices.size(), 0);
+        std::vector<char>   forced(groups.size(), 0);
+        for (size_t id = 0; id < devices.size(); ++id) {
+            dev_budget[id] = split_sum > 0.0 ? (double) size*devices[id].split/split_sum : 0.0;
+            dev_host[id]   = devices[id].host_bytes;
+        }
+        if (min_slots) {
+            const std::vector<double> share = dev_budget;
+            for (size_t ig = 0; ig < groups.size(); ++ig) {
+                const group & g = groups[ig];
+                const size_t  need = alloc_size(g, n_expert_used);
+                if (g.host && g.host_bytes > 0 && (double) need > share[g.id]*g.host_bytes/devices[g.id].host_bytes) {
+                    forced[ig] = 1;
+                    LLAMA_LOG_INFO("%s: MoE cache min slots for %zu layers, %.2f MiB\n", __func__, g.layers.size(), need/1024.0/1024.0);
+                    dev_budget[g.id] = std::max(0.0, dev_budget[g.id] - (double) need);
+                    dev_host[g.id]  -= g.host_bytes;
+                }
+            }
+        }
+
         std::vector<size_t> n_tensors(devices.size(), 0);
         size_t n_tensors_host = 0;
-        for (group & g : groups) {
-            const device & d = devices[g.id];
+        for (size_t ig = 0; ig < groups.size(); ++ig) {
+            group & g = groups[ig];
             const int32_t n_expert  = g.ref[0]->ne[2];
-            const size_t  budget    = (size_t) ((double) size*d.split/split_sum*g.host_bytes/d.host_bytes);
+            const size_t  budget    = forced[ig] ? alloc_size(g, n_expert_used) :
+                dev_host[g.id] > 0 ? (size_t) (dev_budget[g.id]*g.host_bytes/dev_host[g.id]) : 0;
             const int32_t max_slots = g.layers.size()*n_expert;
             while (g.n_slots < max_slots && alloc_size(g, g.n_slots + 1) <= budget) {
                 g.n_slots++;
