@@ -1438,6 +1438,8 @@ struct llama_moe_cache::impl {
         // and the trace needs the selected experts on the host
         // LLAMA_MOE_CACHE_IN_GRAPH=0 keeps the lookup of the host for all ubatches
         const char * env_in_graph = getenv("LLAMA_MOE_CACHE_IN_GRAPH");
+        const char * env_verify   = getenv("TIGWELD_MOE_CACHE_VERIFY");
+        vf.every = env_verify != nullptr ? atoi(env_verify) : 0;
         bool in_graph = trace == nullptr && model.hdmd.rot.empty() && (env_in_graph == nullptr || atoi(env_in_graph) != 0);
 
         // TIGWELD_MOE_CACHE_MIN_SLOTS=1: a host group whose share is less than n_expert_used slots gets that many first,
@@ -2852,6 +2854,9 @@ struct llama_moe_cache::impl {
         if (trace != nullptr) {
             write_trace(il, n_used);
         }
+        if (vf.every > 0 && g.host && ++vf.n_lookup % vf.every == 0) {
+            verify(g);
+        }
 
         // part of the misses is computed on the CPU once the cache is full, the carry keeps the share right on average
         const uint32_t share_q = has_cpu && g.lru.n_filled == g.lru.n_slots ? cpu_share_q : 0;
@@ -3223,7 +3228,49 @@ struct llama_moe_cache::impl {
         }
     }
 
+    // TIGWELD_MOE_CACHE_VERIFY=n: every n lookups of the host in a group, compare all its slots on the device with the host experts
+    // the slots of the experts computed on the CPU must be zero
+    struct {
+        int64_t every = 0;
+        int64_t n_lookup = 0;
+        int64_t n_slot   = 0;
+        int64_t n_zero   = 0;
+        int64_t n_bad    = 0;
+        std::vector<uint8_t> data;
+    } vf;
+
+    // the backend must be synchronized, after the uploads of the last lookup
+    void verify(const group & g) {
+        for (size_t ip = 0; ip < g.banks.size(); ++ip) {
+            const ggml_tensor * bank = g.banks[ip];
+            const size_t size = bank->nb[2];
+            vf.data.resize(ggml_nbytes(bank));
+            ggml_backend_tensor_get(bank, vf.data.data(), 0, vf.data.size());
+            for (int32_t slot = 0; slot < bank->ne[2]; ++slot) {
+                const uint8_t * p = vf.data.data() + slot*size;
+                const int32_t key = slot < g.n_slots ? g.lru.key_of[slot] : -1;
+                bool ok = true;
+                if (key >= 0) {
+                    const int32_t il = g.lru.key_layer(key);
+                    const int32_t e  = g.lru.key_expert(key);
+                    const ggml_tensor * w = layers[il].experts[ip];
+                    ok = g.lru.slot_map[il][e] == slot && memcmp(p, (const uint8_t *) w->data + e*w->nb[2], size) == 0;
+                    vf.n_slot++;
+                } else if (slot >= g.n_slots) {
+                    ok = std::all_of(p, p + size, [](uint8_t x) { return x == 0; });
+                    vf.n_zero++;
+                }
+                if (!ok && vf.n_bad++ < 20) {
+                    LLAMA_LOG_ERROR("%s: slot %d of %d, tensor %zu, key %d differs from the host\n", __func__, slot, g.n_slots, ip, key);
+                }
+            }
+        }
+    }
+
     void log_stats() const {
+        if (vf.every > 0) {
+            LLAMA_LOG_WARN("llama_moe_cache: verify: %lld slots compared, %lld zero slots, %lld bad\n", (long long) vf.n_slot, (long long) vf.n_zero, (long long) vf.n_bad);
+        }
         auto log = [](const char * name, const stats & st) {
             const size_t n = st.hits + st.misses;
             if (n == 0) {
