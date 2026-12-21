@@ -945,6 +945,12 @@ struct mtmd_context {
         ggml_backend_buffer_type_t buft = device
             ? ggml_backend_dev_buffer_type(device)
             : ggml_backend_dev_buffer_type(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU));
+        const bool on_host = device && mtmd_weights_on_host();
+        if (on_host) {
+            // pinned memory if the device has it, the uploads are faster
+            ggml_backend_buffer_type_t buft_host = ggml_backend_dev_host_buffer_type(device);
+            buft = buft_host ? buft_host : ggml_backend_dev_buffer_type(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU));
+        }
         models = mtmd_model_load(mmproj_fname, model_params, buft);
 
         // soprano and pocket-tts without voice cloning have no encoder
@@ -998,6 +1004,10 @@ struct mtmd_context {
                 LOG_INF("%s: %10s compute buffer size = %8.2f MiB\n", __func__,
                         ggml_backend_buft_name(backends->bufts[i]), size / 1024.0 / 1024.0);
             }
+        }
+
+        if (on_host) {
+            LOG_INF("%s: mmproj weights in host memory, device memory is only used while an image is encoded\n", __func__);
         }
 
         // if both vision and audio mmproj are present, we need to validate their n_embd

@@ -1,4 +1,5 @@
 #include "models.h"
+#include "mtmd-subcontext.h"
 
 ggml_cgraph * mtmd_graph_qwen3vl::build() {
     GGML_ASSERT(model.patch_bias != nullptr);
@@ -78,23 +79,34 @@ ggml_cgraph * mtmd_graph_qwen3vl::build() {
 
         // self-attention
         {
-            cur = build_mm(layer.qkv_w, cur);
-            cur = ggml_add(ctx0, cur, layer.qkv_b);
+            ggml_tensor * Qcur;
+            ggml_tensor * Kcur;
+            ggml_tensor * Vcur;
 
-            ggml_tensor * Qcur = ggml_view_3d(ctx0, cur, d_head, n_head, n_pos,
-                    /* nb1    */ ggml_row_size(cur->type, d_head),
-                    /* nb2    */ cur->nb[1],
-                    /* offset */ 0);
+            if (layer.qkv_w) {
+                cur = build_mm(layer.qkv_w, cur);
+                cur = ggml_add(ctx0, cur, layer.qkv_b);
 
-            ggml_tensor * Kcur = ggml_view_3d(ctx0, cur, d_head, n_head, n_pos,
-                    /* nb1    */ ggml_row_size(cur->type, d_head),
-                    /* nb2    */ cur->nb[1],
-                    /* offset */ ggml_row_size(cur->type, n_embd));
+                Qcur = ggml_view_3d(ctx0, cur, d_head, n_head, n_pos,
+                        /* nb1    */ ggml_row_size(cur->type, d_head),
+                        /* nb2    */ cur->nb[1],
+                        /* offset */ 0);
 
-            ggml_tensor * Vcur = ggml_view_3d(ctx0, cur, d_head, n_head, n_pos,
-                    /* nb1    */ ggml_row_size(cur->type, d_head),
-                    /* nb2    */ cur->nb[1],
-                    /* offset */ ggml_row_size(cur->type, 2 * n_embd));
+                Kcur = ggml_view_3d(ctx0, cur, d_head, n_head, n_pos,
+                        /* nb1    */ ggml_row_size(cur->type, d_head),
+                        /* nb2    */ cur->nb[1],
+                        /* offset */ ggml_row_size(cur->type, n_embd));
+
+                Vcur = ggml_view_3d(ctx0, cur, d_head, n_head, n_pos,
+                        /* nb1    */ ggml_row_size(cur->type, d_head),
+                        /* nb2    */ cur->nb[1],
+                        /* offset */ ggml_row_size(cur->type, 2 * n_embd));
+            } else {
+                // needs less memory: the joined output does not stay alive during the attention
+                Qcur = ggml_reshape_3d(ctx0, ggml_add(ctx0, build_mm(layer.q_w, cur), layer.q_b), d_head, n_head, n_pos);
+                Kcur = ggml_reshape_3d(ctx0, ggml_add(ctx0, build_mm(layer.k_w, cur), layer.k_b), d_head, n_head, n_pos);
+                Vcur = ggml_reshape_3d(ctx0, ggml_add(ctx0, build_mm(layer.v_w, cur), layer.v_b), d_head, n_head, n_pos);
+            }
 
             cb(Qcur, "Qcur", il);
             cb(Kcur, "Kcur", il);
@@ -128,11 +140,23 @@ ggml_cgraph * mtmd_graph_qwen3vl::build() {
         cb(cur, "ffn_inp_normed", il);
 
         // ffn
-        cur = build_ffn(cur,
-            layer.ff_up_w, layer.ff_up_b,
-            layer.ff_gate_w, layer.ff_gate_b,
-            layer.ff_down_w, layer.ff_down_b,
-            hparams.ffn_op, il);
+        auto ffn = [&](ggml_tensor * x) {
+            return build_ffn(x,
+                layer.ff_up_w, layer.ff_up_b,
+                layer.ff_gate_w, layer.ff_gate_b,
+                layer.ff_down_w, layer.ff_down_b,
+                hparams.ffn_op, il);
+        };
+        if (mtmd_weights_on_host() && n_pos >= 4096) {
+            // two halves, one after the other, need less memory
+            const int64_t n_half = n_pos/2;
+            ggml_tensor * a = ffn(ggml_view_2d(ctx0, cur, n_embd, n_half,         cur->nb[1], 0));
+            ggml_build_forward_expand(gf, a);
+            ggml_tensor * b = ffn(ggml_view_2d(ctx0, cur, n_embd, n_pos - n_half, cur->nb[1], n_half*cur->nb[1]));
+            cur = ggml_concat(ctx0, a, b, 1);
+        } else {
+            cur = ffn(cur);
+        }
 
         cb(cur, "ffn_out", il);
 

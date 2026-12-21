@@ -33,6 +33,10 @@ struct mtmd_subctx_params {
 // the device the weights and the graphs are placed on, nullptr means CPU
 ggml_backend_dev_t mtmd_select_device(bool use_gpu, ggml_backend_dev_t device);
 
+// TIGWELD_MMPROJ_HOST=1: the weights stay in host memory and the scheduler copies them to the device split by split.
+// Device memory is only used during an encode. If too little is free, the encode runs on the CPU.
+bool mtmd_weights_on_host();
+
 // shared by the subcontexts, not thread-safe
 struct mtmd_backends {
     ggml_backend_t backend     = nullptr; // backend_cpu if no accelerator
@@ -58,6 +62,15 @@ struct mtmd_backends {
     // in that case its layout is planned first, the buffers only grow if the graph is bigger than the warmup graphs
     // the reserve splits the graph in place, so the graph to allocate is built again after it
     ggml_cgraph * alloc_graph(const std::function<ggml_cgraph * ()> & build);
+
+    void new_sched(bool cpu_only = false);
+
+    // free the compute buffers and the memory pool of the device
+    void release_device();
+
+    int max_nodes = 0;
+    ggml_backend_sched_eval_callback cb_eval = nullptr;
+    void * cb_eval_user_data = nullptr;
 
     // device nullptr means CPU
     mtmd_backends(ggml_backend_dev_t device, int n_threads, int max_nodes,
