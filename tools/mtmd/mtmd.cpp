@@ -1007,6 +1007,10 @@ struct mtmd_context {
         }
 
         if (on_host) {
+            // audio keeps pointers to the scheduler, and other image models were not tested
+            if (!models.v || models.a || models.gen_a || models.v->proj_type != PROJECTOR_TYPE_QWEN3VL) {
+                throw std::runtime_error("TIGWELD_MMPROJ_HOST only works with Qwen3-VL image files");
+            }
             LOG_INF("%s: mmproj weights in host memory, device memory is only used while an image is encoded\n", __func__);
         }
 

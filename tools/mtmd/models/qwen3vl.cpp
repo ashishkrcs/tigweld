@@ -14,6 +14,15 @@ ggml_cgraph * mtmd_graph_qwen3vl::build() {
 
     int mrope_sections[4] = {d_head/4, d_head/4, d_head/4, d_head/4};
 
+    ggml_tensor * positions = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, num_position_ids);
+    ggml_set_name(positions, "positions");
+    ggml_set_input(positions);
+    if (mtmd_weights_on_host()) {
+        // lives until the last layer: make it the first tensor of the device buffer, else it splits a gap that a large tensor needs
+        positions = ggml_cont(ctx0, positions);
+        ggml_build_forward_expand(gf, positions);
+    }
+
     ggml_tensor * inp = build_inp_temporal_merge();
 
     // spatial merge
@@ -53,10 +62,6 @@ ggml_cgraph * mtmd_graph_qwen3vl::build() {
     cb(inp, "inp_pos_emb", -1);
 
     ggml_tensor * inpL = inp;
-
-    ggml_tensor * positions = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, num_position_ids);
-    ggml_set_name(positions, "positions");
-    ggml_set_input(positions);
 
     // pre-layernorm
     if (model.pre_ln_w) {
@@ -102,7 +107,6 @@ ggml_cgraph * mtmd_graph_qwen3vl::build() {
                         /* nb2    */ cur->nb[1],
                         /* offset */ ggml_row_size(cur->type, 2 * n_embd));
             } else {
-                // needs less memory: the joined output does not stay alive during the attention
                 Qcur = ggml_reshape_3d(ctx0, ggml_add(ctx0, build_mm(layer.q_w, cur), layer.q_b), d_head, n_head, n_pos);
                 Kcur = ggml_reshape_3d(ctx0, ggml_add(ctx0, build_mm(layer.k_w, cur), layer.k_b), d_head, n_head, n_pos);
                 Vcur = ggml_reshape_3d(ctx0, ggml_add(ctx0, build_mm(layer.v_w, cur), layer.v_b), d_head, n_head, n_pos);
@@ -119,6 +123,14 @@ ggml_cgraph * mtmd_graph_qwen3vl::build() {
             Kcur = ggml_rope_multi(
                 ctx0, Kcur, positions, nullptr,
                 d_head/2, mrope_sections, GGML_ROPE_TYPE_VISION, 32768, 10000, 1, 0, 1, 32, 1);
+
+            if (!layer.qkv_w && flash_attn_type == MTMD_FLASH_ATTN_TYPE_ENABLED) {
+                // finish K and V as F16 one after the other, before Q: less is alive at once
+                Kcur = ggml_cast(ctx0, Kcur, GGML_TYPE_F16);
+                ggml_build_forward_expand(gf, Kcur);
+                Vcur = ggml_cast(ctx0, Vcur, GGML_TYPE_F16);
+                ggml_build_forward_expand(gf, Vcur);
+            }
 
             cb(Qcur, "Qcur_rope", il);
             cb(Kcur, "Kcur_rope", il);
@@ -147,21 +159,22 @@ ggml_cgraph * mtmd_graph_qwen3vl::build() {
                 layer.ff_down_w, layer.ff_down_b,
                 hparams.ffn_op, il);
         };
-        if (mtmd_weights_on_host() && n_pos >= 4096) {
-            // two halves, one after the other, need less memory
-            const int64_t n_half = n_pos/2;
-            ggml_tensor * a = ffn(ggml_view_2d(ctx0, cur, n_embd, n_half,         cur->nb[1], 0));
-            ggml_build_forward_expand(gf, a);
-            ggml_tensor * b = ffn(ggml_view_2d(ctx0, cur, n_embd, n_pos - n_half, cur->nb[1], n_half*cur->nb[1]));
-            cur = ggml_concat(ctx0, a, b, 1);
+        if (mtmd_weights_on_host() && n_pos > 2048) {
+            // in parts, each added to the residual in place: the wide tensors are the largest of the graph
+            const int64_t n_part = 1024;
+            for (int64_t i = 0; i < n_pos; i += n_part) {
+                ggml_tensor * part = ffn(ggml_view_2d(ctx0, cur, n_embd, std::min<int64_t>(n_part, n_pos - i), cur->nb[1], i*cur->nb[1]));
+                inpL = ggml_acc_inplace(ctx0, inpL, part, inpL->nb[1], inpL->nb[2], inpL->nb[3], i*inpL->nb[1]);
+                ggml_build_forward_expand(gf, inpL);
+            }
+            cur = inpL;
         } else {
             cur = ffn(cur);
+            cb(cur, "ffn_out", il);
+
+            // residual 2
+            cur = ggml_add(ctx0, inpL, cur);
         }
-
-        cb(cur, "ffn_out", il);
-
-        // residual 2
-        cur = ggml_add(ctx0, inpL, cur);
         cb(cur, "layer_out", il);
 
         if (layer.has_deepstack()) {

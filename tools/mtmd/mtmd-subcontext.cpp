@@ -832,30 +832,48 @@ bool mtmd_subcontext::encode_batch(int n_threads, const mtmd_image_f32_batch * i
         return encode(&params);
     }
 
-    if (!is_allocated) {
-        warmup(*imgs_c_ptr); // picks the attention type
-    }
+    struct release_guard {
+        mtmd_backends & backends;
+        ~release_guard() { backends.release_device(); } // the output is copied
+    } guard { backends };
 
     // a failed allocation within a device op aborts, so check first
-    std::vector<size_t> sizes(backends.ptrs.size());
-    ggml_backend_sched_reserve_size(backends.sched.get(), mtmd_get_graph_builder(this, *imgs_c_ptr, &params)->build(), sizes.data());
-    size_t weight_max = 0;
-    for (ggml_tensor * t = ggml_get_first_tensor(model.ctx_data.get()); t; t = ggml_get_next_tensor(model.ctx_data.get(), t)) {
-        weight_max = std::max(weight_max, ggml_nelements(t)*(t->type == GGML_TYPE_F16 ? sizeof(ggml_fp16_t) : sizeof(float)));
-    }
+    const size_t reserve = 96*1024*1024; // for the input of the ops and for other programs
     size_t free = 0;
+    size_t need = reserve;
     size_t total = 0;
     ggml_backend_dev_memory(ggml_backend_get_device(backends.backend), &free, &total);
-    const size_t need = sizes[0] + weight_max + 96*1024*1024; // the ops convert a weight, the rest is for the input and other programs
-    const bool on_cpu = free < need;
+    if (free >= need) {
+        if (!is_allocated) {
+            warmup(*imgs_c_ptr); // picks the attention type
+        }
+        std::vector<size_t> sizes(backends.ptrs.size());
+        ggml_backend_sched_reserve_size(backends.sched.get(), mtmd_get_graph_builder(this, *imgs_c_ptr, &params)->build(), sizes.data());
+        size_t weight_max = 0; // the ops convert a weight
+        for (ggml_tensor * t = ggml_get_first_tensor(model.ctx_data.get()); t; t = ggml_get_next_tensor(model.ctx_data.get(), t)) {
+            if (t->type != GGML_TYPE_F16 && t->type != GGML_TYPE_F32) {
+                weight_max = std::max(weight_max, ggml_nelements(t)*sizeof(float));
+            }
+        }
+        need += sizes[0] + weight_max;
+        // the first query is from before the plan, which can make a stream
+        ggml_backend_dev_memory(ggml_backend_get_device(backends.backend), &free, &total);
+    }
+
+    const int64_t t_start = ggml_time_ms();
+    bool on_cpu = free < need;
+    bool ok = false;
+    if (!on_cpu) {
+        backends.new_sched();
+        ok = encode(&params);
+        on_cpu = !ok; // another program took the memory
+    }
     if (on_cpu) {
         LOG_WRN("%s: %zu MiB of device memory free, %zu MiB needed: this image is encoded on the CPU\n", __func__, free >> 20, need >> 20);
+        backends.new_sched(true);
+        ok = encode(&params);
     }
-    backends.new_sched(on_cpu);
-    const int64_t t_start = ggml_time_ms();
-    const bool ok = encode(&params);
-    LOG_INF("%s: %s, %zu MiB compute buffer, %" PRId64 " ms\n", __func__, on_cpu ? "CPU" : "device, weights in host memory", sizes[0] >> 20, ggml_time_ms() - t_start);
-    backends.release_device(); // the output is copied
+    LOG_INF("%s: %s, %zu MiB free, %zu MiB needed, %" PRId64 " ms\n", __func__, on_cpu ? "CPU" : "device, weights in host memory", free >> 20, need >> 20, ggml_time_ms() - t_start);
     return ok;
 }
 
