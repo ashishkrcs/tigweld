@@ -54,6 +54,7 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
         ggml-cpu/simd-mappings.h
         ggml-cpu/vec.h
         ggml-cpu/vec.cpp
+        ggml-cpu/moe-host.cpp
         ggml-cpu/ops.h
         ggml-cpu/ops.cpp
         )

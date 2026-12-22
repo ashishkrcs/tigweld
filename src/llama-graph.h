@@ -1189,6 +1189,10 @@ struct llm_graph_context {
     const llama_cross            * cross;
     const llama_moe_cache        * moe_cache;
 
+    // built with the experts that a MoE layer reads from its cache, so that the device computes it while the host computes the others
+    // set before build_moe_ffn, nullptr if none
+    ggml_tensor * moe_side = nullptr;
+
     const llama_hadamard * hdmd;
 
     ggml_tensor * layer_inp_dev;

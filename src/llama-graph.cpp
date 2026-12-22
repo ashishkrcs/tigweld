@@ -2625,8 +2625,19 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     ggml_build_forward_expand(gf, cur);
 
     // the experts of host-resident layers may be read from the MoE cache (see llama_moe_cache::build_lookup)
-    const llama_moe_cache_lookup cache = moe_cache == nullptr ? llama_moe_cache_lookup{} :
+    llama_moe_cache_lookup cache = moe_cache == nullptr ? llama_moe_cache_lookup{} :
         moe_cache->build_lookup(*this, { il, up_exps, gate_exps, down_exps, gate_up_exps, weight_before_ffn, up_exps_b || gate_exps_b || gate_up_exps_b }, selected_experts);
+
+    // the misses computed on the host, already weighted and summed, so that the device sums its experts while the host computes
+    ggml_tensor * host_sum = nullptr;
+    if (cache.cpu_ids != nullptr && type_op == LLM_FFN_SILU && gate_exps && up_exps && down_exps && !gate_up_exps &&
+            !up_exps_b && !gate_exps_b && !down_exps_b && !weight_before_ffn && !post_exp_norm && !llm_arch_mmid_down_bf16(arch) &&
+            n_expert_used == hparams.n_expert_used(il) && hparams.swiglu_clamp_exp[il] <= 1e-6f) {
+        host_sum = moe_cache->build_host_sum(*this, cache, cur, weights, gate_exps, up_exps, down_exps);
+        if (host_sum != nullptr) {
+            cache.cpu_ids = nullptr;
+        }
+    }
 
     cur = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
 
@@ -2851,6 +2862,15 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     if (n_expert_used_il == 1) {
         // avoid returning a non-contiguous tensor
         moe_out = ggml_cont(ctx0, moe_out);
+    }
+
+    if (host_sum != nullptr) {
+        cb(moe_out, "ffn_moe_out_cached", il);
+        ggml_build_forward_expand(gf, moe_out);
+        if (moe_side != nullptr) {
+            ggml_build_forward_expand(gf, moe_side);
+        }
+        moe_out = ggml_add(ctx0, moe_out, host_sum);
     }
 
     cb(moe_out, "ffn_moe_out", il);

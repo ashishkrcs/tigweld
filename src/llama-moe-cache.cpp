@@ -1197,6 +1197,9 @@ struct llama_moe_cache::impl {
     std::unordered_map<const ggml_tensor *, std::vector<binding>> bindings;
     std::unordered_map<const ggml_tensor *, std::pair<int32_t, bool>> layer_of; // slot map -> layer, and if the graph that looks it up has a CPU part
 
+    // of the host sums of all layers, which never run at the same time (see build_host_sum)
+    std::unique_ptr<ggml_cpu_moe_state, void (*)(ggml_cpu_moe_state *)> host_sum_state{ ggml_cpu_moe_state_new(), ggml_cpu_moe_state_free };
+
     std::vector<int32_t> ids;
     std::vector<moe_cache_lru::fill> fills;
     std::vector<moe_cache_lru::fill> cpu;
@@ -4001,7 +4004,45 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
         cpu_ids = ggml_reshape_2d(ctx0, cpu_ids, selected_experts->ne[0], selected_experts->ne[1]);
     }
 
-    return { il, ggml_reshape_2d(ctx0, slots, selected_experts->ne[0], selected_experts->ne[1]), cpu_ids };
+    llama_moe_cache_lookup res;
+    res.il      = il;
+    res.slots   = ggml_reshape_2d(ctx0, slots, selected_experts->ne[0], selected_experts->ne[1]);
+    res.cpu_ids = cpu_ids;
+    res.cpu_map = cpu_map;
+    res.sel     = ggml_reshape_2d(ctx0, ids, selected_experts->ne[0], selected_experts->ne[1]);
+
+    return res;
+}
+
+ggml_tensor * llama_moe_cache::build_host_sum(const llm_graph_context & g, const llama_moe_cache_lookup & lookup,
+        ggml_tensor * cur, ggml_tensor * weights, ggml_tensor * gate, ggml_tensor * up, ggml_tensor * down) const {
+    static const bool enabled = [] {
+        const char * env = getenv("TIGWELD_HOST_SUM");
+        return env != nullptr && atoi(env) != 0;
+    }();
+    if (!enabled || lookup.cpu_map == nullptr || !g.loras->empty()) {
+        return nullptr;
+    }
+    for (const ggml_tensor * w : { gate, up, down }) {
+        if (g.get_weight_scale(w) != nullptr || g.get_input_scale(w) != nullptr || g.hdmd != nullptr) {
+            return nullptr;
+        }
+    }
+    if (!ggml_cpu_moe_experts_supported(gate, up, down)) {
+        return nullptr;
+    }
+    if (!ggml_is_contiguous(cur)) {
+        cur = ggml_cont(g.ctx0, cur);
+    }
+    if (!ggml_is_contiguous(weights)) {
+        weights = ggml_cont(g.ctx0, weights);
+    }
+
+    ggml_tensor * args[] = { cur, lookup.sel, lookup.cpu_map, weights, gate, up, down };
+    ggml_tensor * res = ggml_custom_4d(g.ctx0, GGML_TYPE_F32, cur->ne[0], lookup.sel->ne[1], 1, 1, args, 7, ggml_cpu_moe_experts, GGML_N_TASKS_MAX, pimpl->host_sum_state.get());
+    g.cb(res, "ffn_moe_host_sum", lookup.il);
+
+    return res;
 }
 
 ggml_tensor * llama_moe_cache::build_experts(const llm_graph_context & g, const llama_moe_cache_lookup & lookup,
@@ -4048,6 +4089,9 @@ ggml_tensor * llama_moe_cache::build_experts(const llm_graph_context & g, const 
         // the cached experts and the misses computed from the host experts, each reads the others as zero
         // the cached experts come first in the graph, so that they are computed while the misses are
         ggml_build_forward_expand(g.gf, experts);
+        if (g.moe_side != nullptr) {
+            ggml_build_forward_expand(g.gf, g.moe_side);
+        }
         experts = ggml_add(g.ctx0, experts, build(cur, selected_experts, lookup.cpu_ids, false, user_data));
         g.cb(experts, "ffn_moe_down_merged", lookup.il);
     }

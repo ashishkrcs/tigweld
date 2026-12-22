@@ -27,6 +27,10 @@ struct llama_moe_cache_lookup {
     ggml_tensor * slots   = nullptr; // [n_expert_used, n_tokens] slots of the selected experts in the MoE cache, nullptr if the layer does not read the cache
     ggml_tensor * cpu_ids = nullptr; // [n_expert_used, n_tokens] misses computed from the host experts, -1 for the other experts, or nullptr
 
+    // the map that cpu_ids is read from and the selected experts [n_expert_used, n_tokens], for build_host_sum
+    ggml_tensor * cpu_map = nullptr;
+    ggml_tensor * sel     = nullptr;
+
     // two passes: slots has -1 for the experts that are copied to the cache within the graph, slots_miss has their slots and -1 for the others
     // the first pass reads the cache while the experts are copied, the second pass follows the copies
     ggml_tensor * slots_miss = nullptr;
@@ -82,6 +86,12 @@ public:
     // calls build synchronously; does not retain user_data
     ggml_tensor * build_experts(const llm_graph_context & g, const llama_moe_cache_lookup & lookup,
             ggml_tensor * cur, ggml_tensor * selected_experts, llama_moe_cache_build_experts_t build, void * user_data) const;
+
+    // the weighted sum of the misses computed from the host experts, in one op: [n_embd, n_tokens]
+    // the caller then builds the other experts without cpu_ids and adds it to their sum
+    // nullptr if the lookup has no such misses or if the op does not support the experts
+    ggml_tensor * build_host_sum(const llm_graph_context & g, const llama_moe_cache_lookup & lookup,
+            ggml_tensor * cur, ggml_tensor * weights, ggml_tensor * gate, ggml_tensor * up, ggml_tensor * down) const;
 
     // weight or input scales of w on the cache device: in cache-slot order, or a copy of the per-tensor scale
     ggml_tensor * get_scales(const ggml_tensor * w, llama_moe_cache_scale kind, int32_t il) const;

@@ -125,6 +125,16 @@ extern "C" {
 
     GGML_BACKEND_API void ggml_cpu_init(void);
 
+    // the weighted sum of the experts of a MoE layer that the CPU computes, as a ggml_custom_4d op with GGML_N_TASKS_MAX and a state of its own
+    // dst: F32 [n_embd, n_tokens]
+    // src: input F32 [n_embd, n_tokens], selected experts I32 [n_used, n_tokens], map I32 [1, n_expert] with -1 for the experts to skip,
+    //      weights F32 [1, n_used, n_tokens], gate, up and down projections of all experts (SwiGLU)
+    struct ggml_cpu_moe_state;
+    GGML_BACKEND_API struct ggml_cpu_moe_state * ggml_cpu_moe_state_new (void);
+    GGML_BACKEND_API void                        ggml_cpu_moe_state_free(struct ggml_cpu_moe_state * state);
+    GGML_BACKEND_API bool ggml_cpu_moe_experts_supported(const struct ggml_tensor * gate, const struct ggml_tensor * up, const struct ggml_tensor * down);
+    GGML_BACKEND_API void ggml_cpu_moe_experts(struct ggml_tensor * dst, int ith, int nth, void * userdata);
+
     //
     // CPU backend
     //
