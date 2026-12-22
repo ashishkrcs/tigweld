@@ -7,6 +7,7 @@
 #include "ggml-cuda/common-context.cuh"
 #include "ggml-cuda/common-launch.cuh"
 #include "ggml-cuda/graph.cuh"
+#include "ggml-cuda/graph-dag.cuh"
 #include "ggml-cuda/acc.cuh"
 #include "ggml-cuda/add-id.cuh"
 #include "ggml-cuda/arange.cuh"
@@ -550,6 +551,9 @@ const ggml_cuda_device_info & ggml_cuda_info() {
     return info;
 }
 
+// TIGWELD_GRAPH_DAG: the graph that is captured now
+static thread_local ggml_cuda_dag * ggml_cuda_dag_current = nullptr;
+
 // #define DEBUG_CUDA_MALLOC
 
 // buffer pool for cuda (legacy)
@@ -826,6 +830,10 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
         void * ptr = (void *) ((CUdeviceptr)((char *)(pool_addr) + pool_used));
         *actual_size = size;
         pool_used += size;
+
+        if (ggml_cuda_dag_current != nullptr) {
+            ggml_cuda_dag_current->pool_alloc(ptr, size);
+        }
 
 #ifdef DEBUG_CUDA_MALLOC
         printf("cuda pool[%d]: allocated %llu bytes at %llx\n", device, (unsigned long long) size, ptr);
@@ -2741,16 +2749,22 @@ static int ggml_cuda_graph_chunk_size() {
 }
 
 // end the capture of chunk `idx`, update or create its executable and launch it
-static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, ggml_cuda_graph * graph, size_t idx) {
+static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, ggml_cuda_graph * graph, size_t idx, ggml_cuda_dag * dag) {
     cudaGraph_t cuda_graph = nullptr;
     CUDA_CHECK(cudaStreamEndCapture(cuda_ctx->stream(), &cuda_graph));
+
+    unsigned int flags = 0;
+    if (dag != nullptr) {
+        flags = dag->apply(cuda_graph);
+        dag->clear();
+    }
 
     if (idx < graph->instances.size()) {
         ggml_cuda_graph_update_executable(graph->instances[idx], cuda_graph, cuda_ctx->device);
     } else {
         GGML_ASSERT(idx == graph->instances.size());
         graph->instances.emplace_back();
-        CUDA_CHECK(cudaGraphInstantiate(&graph->instances[idx].handle, cuda_graph, nullptr, nullptr, 0));
+        CUDA_CHECK(cudaGraphInstantiate(&graph->instances[idx].handle, cuda_graph, nullptr, nullptr, flags));
 #ifdef USE_CUDA_GRAPH_CLUSTER_CHECK
         graph->instances[idx].clusters = ggml_cuda_graph_get_clusters(cuda_graph, cuda_ctx->device);
 #endif // USE_CUDA_GRAPH_CLUSTER_CHECK
@@ -2780,6 +2794,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
     const int         chunk_size = ggml_cuda_graph_chunk_size();
     int               chunk_end  = chunk_size;
     size_t            n_chunks   = 0;
+
+    ggml_cuda_dag   dag_steps;
+    ggml_cuda_dag * dag = use_cuda_graph && cuda_graph_update_required && stream_ctx.concurrent_events.empty() && ggml_cuda_dag_wanted(cgraph) ? &dag_steps : nullptr;
 #endif // USE_CUDA_GRAPH
 
     const auto try_launch_concurrent_event = [&](const ggml_tensor * node) {
@@ -2879,7 +2896,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 // fused nodes are skipped together, so a cut never splits a fusion
                 // a concurrent region must join before its capture can end
                 if (use_cuda_graph && chunk_size > 0 && i >= chunk_end && !is_concurrent_event_active && !ggml_cuda_internal_async_open(*cuda_ctx)) {
-                    ggml_cuda_graph_launch_chunk(cuda_ctx, graph, n_chunks++);
+                    ggml_cuda_graph_launch_chunk(cuda_ctx, graph, n_chunks++, dag);
                     CUDA_CHECK(cudaStreamBeginCapture(cuda_ctx->stream(), cudaStreamCaptureModeRelaxed));
                     chunk_end = i + chunk_size;
                 }
@@ -2926,6 +2943,23 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 
                 ggml_cuda_internal_async_join(*cuda_ctx, node);
 
+#ifdef USE_CUDA_GRAPH
+                ggml_cuda_pool_alloc<char> dag_pad;
+                if (dag != nullptr) {
+                    if (dag->pool_used > 0) {
+                        dag_pad.alloc(cuda_ctx->pool(), dag->pool_used);
+                    }
+                    dag->begin_step(*cuda_ctx);
+                    ggml_cuda_dag_current = dag;
+                }
+                const auto dag_end_step = [&](const int last) {
+                    ggml_cuda_dag_current = nullptr;
+                    if (dag != nullptr) {
+                        dag->end_step(*cuda_ctx, cgraph, i, last, cuda_ctx->stream());
+                    }
+                };
+#endif // USE_CUDA_GRAPH
+
                 int nodes_to_skip = ggml_cuda_fusion_disabled() ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
 
                 // only the first node of a fused group can join
@@ -2940,6 +2974,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                             nodes_to_skip + 1, ggml_op_name(node->op), node->name,
                             ggml_op_name(cgraph->nodes[last_fused]->op), cgraph->nodes[last_fused]->name);
 #endif
+#ifdef USE_CUDA_GRAPH
+                    dag_end_step(i + nodes_to_skip);
+#endif // USE_CUDA_GRAPH
                     i += nodes_to_skip;
                     continue;
                 }
@@ -2965,6 +3002,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     GGML_LOG_ERROR("%s: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
                 }
                 GGML_ASSERT(ok);
+#ifdef USE_CUDA_GRAPH
+                dag_end_step(i);
+#endif // USE_CUDA_GRAPH
 
                 if (!is_concurrent_event_active) {
                     try_launch_concurrent_event(node);
@@ -2976,7 +3016,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 
 #ifdef USE_CUDA_GRAPH
         if (use_cuda_graph && cuda_graph_update_required) { // End CUDA graph capture
-            ggml_cuda_graph_launch_chunk(cuda_ctx, graph, n_chunks++);
+            ggml_cuda_graph_launch_chunk(cuda_ctx, graph, n_chunks++, dag);
 
             // drop the chunks left over from a longer graph
             for (size_t i = n_chunks; i < graph->instances.size(); ++i) {
@@ -3215,6 +3255,8 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
             ggml_cuda_convert_add_scratch(cgraph, params);
         }
     }
+
+    ggml_cuda_dag_add_alloc_deps(cgraph, params);
 
 #ifdef USE_CUDA_GRAPH
     const void * graph_key = ggml_cuda_graph_get_key(cgraph);
