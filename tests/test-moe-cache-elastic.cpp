@@ -246,6 +246,28 @@ int main(int argc, char ** argv) {
         return 1;
     }
 
+    // LLAMA_TEST_LOGITS=<file>: compare the reference with that of another run, or write the file if it does not exist
+    if (const char * path = getenv("LLAMA_TEST_LOGITS")) {
+        std::vector<float> other(ref.size());
+        if (FILE * f = fopen(path, "rb")) {
+            const size_t n = fread(other.data(), sizeof(float), other.size(), f);
+            fclose(f);
+            GGML_ASSERT(n == other.size());
+            size_t n_diff = 0;
+            double err    = 0.0;
+            double norm   = 0.0;
+            for (size_t i = 0; i < ref.size(); ++i) {
+                n_diff += memcmp(&other[i], &ref[i], sizeof(float)) != 0;
+                err    += (double) (ref[i] - other[i])*(ref[i] - other[i]);
+                norm   += (double) other[i]*other[i];
+            }
+            printf("%s: %zu logits, %zu differ, NMSE %.3e\n", path, ref.size(), n_diff, err/norm);
+        } else if (FILE * f = fopen(path, "wb")) {
+            fwrite(ref.data(), sizeof(float), ref.size(), f);
+            fclose(f);
+        }
+    }
+
     // mode 0 is the reference again: it must be reproducible
     int n_fail = 0;
     const char * modes_env = getenv("LLAMA_TEST_MODES");

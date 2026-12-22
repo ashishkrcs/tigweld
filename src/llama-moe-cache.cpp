@@ -2156,7 +2156,7 @@ struct llama_moe_cache::impl {
         gguf_context_ptr gguf(gguf_init_from_file(path, gp));
         ggml_context_ptr file(ctx_file);
         if (!gguf) {
-            LLAMA_LOG_WARN("llama_moe_cache: cannot read %s, no uploads ahead\n", path);
+            LLAMA_LOG_WARN("llama_moe_cache: cannot read %s, TIGWELD_LATE_FILL and TIGWELD_L3_READ are off too\n", path);
             return;
         }
         const ggml_init_params ip = { ggml_tensor_overhead()*(layers.size() + 1), nullptr, true };
@@ -2173,7 +2173,7 @@ struct llama_moe_cache::impl {
             const int64_t n_embd   = layers[il].experts[0]->ne[0];
             const int64_t n_expert = layers[il + 1].slots.size();
             if (w->ne[0] != n_embd || w->ne[1] != n_expert || b->type != GGML_TYPE_F32 || ggml_nelements(b) != n_expert) {
-                LLAMA_LOG_WARN("llama_moe_cache: %s does not fit the model, no uploads ahead\n", path);
+                LLAMA_LOG_WARN("llama_moe_cache: %s does not fit the model, no uploads ahead, TIGWELD_LATE_FILL and TIGWELD_L3_READ are off too\n", path);
                 ahead.map.clear();
                 return;
             }
@@ -2218,6 +2218,15 @@ struct llama_moe_cache::impl {
 
     // the uploads ahead write slots next to the graph: wait for them before a slot loses its memory
     void ahead_finish() {
+        // a graph failed before its fills: their slots do not have the experts
+        for (const auto & f : late.todo) {
+            auto & lru = groups[layers[late.il].ig].lru;
+            if (lru.list_of[f.slot] >= 0) {
+                lru.drop(f.slot);
+                lru.add(f.slot);
+            }
+        }
+        late.todo.clear();
         if (ahead.pending || late.pending) {
             ggml_backend_synchronize(ahead.backend.get());
             ahead.pending = false;
@@ -2228,9 +2237,9 @@ struct llama_moe_cache::impl {
     }
 
     // the experts that are not cached among the top ahead.k of each token, best first, by the margin to the last expert that the token would select
-    void predict(const float * pred, const float * bias, int32_t n_tokens, const int32_t * slots, int32_t n_slots,
+    void predict(const float * pred, const std::vector<float> & bias, int32_t n_tokens, const int32_t * slots, int32_t n_slots,
             std::vector<guess> & top, std::vector<guess> & todo, std::vector<uint8_t> & likely) const {
-        const int32_t n_expert = (int32_t) layers[0].slots.size(); // of all cached layers with a map
+        const int32_t n_expert = (int32_t) bias.size();
         const int32_t n_used   = n_expert_used;
         const int32_t k        = std::min(n_expert, std::max(ahead.k, n_used + 1));
         top.resize(n_expert);
@@ -2326,7 +2335,7 @@ struct llama_moe_cache::impl {
         const ggml_cpu_moe_read_job job = { { l.host[0], l.host[1], l.host[2] }, [](void * data, int32_t * experts, int n_max) {
             auto & self = *(impl *) data;
             auto & r    = self.reading;
-            self.predict(r.pred.data(), self.ahead.bias[r.il].data(), r.n_tokens, r.slots.data(), r.n_slots, r.top, r.todo, r.likely);
+            self.predict(r.pred.data(), self.ahead.bias[r.il], r.n_tokens, r.slots.data(), r.n_slots, r.top, r.todo, r.likely);
             const int n = std::min((int) r.todo.size(), n_max);
             for (int i = 0; i < n; ++i) {
                 experts[i] = r.todo[i].e;
@@ -2344,10 +2353,13 @@ struct llama_moe_cache::impl {
             return;
         }
         ahead.il = -1;
+        if (ahead.budget == 0) {
+            return;
+        }
         const int32_t in = il + 1;
         layer & l = layers[in];
         group & g = groups[l.ig];
-        predict(ahead.pred.data(), ahead.bias[il].data(), ahead.n_tokens, l.slots.data(), g.n_slots, ahead.top, ahead.todo, ahead.likely);
+        predict(ahead.pred.data(), ahead.bias[il], ahead.n_tokens, l.slots.data(), g.n_slots, ahead.top, ahead.todo, ahead.likely);
         const auto & todo = ahead.todo;
 
         ahead.next = in;
@@ -3637,6 +3649,8 @@ struct llama_moe_cache::impl {
             return 0;
         }
 
+        ahead_finish();
+
         // large batches only read the cache, so the experts used in generation stay in it
         const int32_t pil = layers[b.il].phys_il >= 0 ? layers[b.il].phys_il : b.il;
         const int32_t * slots = g.lru.slot_map[pil];
@@ -4510,6 +4524,9 @@ ggml_tensor * llama_moe_cache::build_host_sum(const llm_graph_context & g, const
         return env != nullptr && atoi(env) != 0;
     }();
     if (!enabled || lookup.cpu_map == nullptr || !g.loras->empty()) {
+        return nullptr;
+    }
+    if (ggml_nelements(lookup.sel) > GGML_CPU_MOE_MAX_PAIRS) {
         return nullptr;
     }
     for (const ggml_tensor * w : { gate, up, down }) {

@@ -330,7 +330,7 @@ struct ggml_cpu_moe_state {
     }
 };
 
-static constexpr int ggml_cpu_moe_max_pairs = 256;
+static constexpr int ggml_cpu_moe_max_pairs = GGML_CPU_MOE_MAX_PAIRS;
 
 ggml_cpu_moe_state * ggml_cpu_moe_state_new(int64_t n_embd, int64_t n_ff) {
     auto * st = new ggml_cpu_moe_state;

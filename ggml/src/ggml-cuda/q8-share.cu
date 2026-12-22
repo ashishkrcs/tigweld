@@ -552,6 +552,16 @@ void ggml_cuda_q8_share_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opt
         for (const int j : g.readers) {
             last = std::max(last, q8_reader_end(cgraph, j));
         }
+        // an op in place changes the tensor, the rows are then old
+        const ggml_tensor * root = g.t->view_src != nullptr ? g.t->view_src : g.t;
+        bool changed = false;
+        for (int k = idx != index.end() ? idx->second + 1 : 0; k < g.readers.back() && !changed; ++k) {
+            const ggml_tensor * node = cgraph->nodes[k];
+            changed = node->view_src == root && !ggml_op_is_empty(node->op);
+        }
+        if (changed) {
+            continue;
+        }
 
         // sized for the largest MMVQ batch, so the size does not depend on the batch size
         const size_t nbytes = (size_t) MMVQ_MAX_BATCH_SIZE*GGML_PAD(g.ne0, MATRIX_ROW_PADDING)/QK8_1*sizeof(block_q8_1);

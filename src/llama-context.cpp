@@ -1112,7 +1112,7 @@ void llama_context::sched_reserve() {
         auto * kv     = hybrid ? hybrid->get_mem_attn() : dynamic_cast<llama_kv_cache *>(memory.get());
         if (kv != nullptr) {
             llama_moe_cache * cache = moe_cache.get();
-            for (ggml_tensor * t : kv->lend_cells([cache, kv](uint32_t n, bool shrink) { cache->elastic_use(kv, n, shrink); })) {
+            for (ggml_tensor * t : kv->lend_cells([this, cache, kv](uint32_t n, bool shrink) { sched_sync_family(); cache->elastic_use(kv, n, shrink); })) {
                 cache->elastic_add(kv, t);
             }
         }
@@ -1481,6 +1481,9 @@ const llama_token_logit * llama_context::get_logits_top_ith(int32_t i, int32_t k
     const auto * res = (const llama_token_logit *) ggml_backend_buffer_get_base(lt.buf.get()) + row*lt.CAP;
     n = 0;
     while (n < (size_t) lt.CAP && res[n].id >= 0) {
+        if (std::isnan(res[n].logit)) {
+            return nullptr;
+        }
         ++n;
     }
     // too many values at the threshold, or NaN
@@ -2804,6 +2807,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     output_swaps.clear();
     embd_batch_idxs.clear();
 
+    // the graphs of the memory update use the same buffer
+    logits_top_release();
+
     sched_reserve();
 
     bool did_optimize = false;
@@ -2991,7 +2997,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             float * logits_out = logits.data + n_outputs_prev*n_vocab;
 
             // only if this is the whole batch, the memory of t_logits is used again by the next ubatch
-            const bool top = (int64_t) n_outputs == (int64_t) n_outputs_all && n_tokens_all <= logits_top.MAX_ROWS && logits_top_start(backend_res, t_logits, n_outputs);
+            const bool top = (int64_t) n_outputs == (int64_t) n_outputs_all && ubatch.n_tokens == n_tokens_all && n_tokens_all <= logits_top.MAX_ROWS && logits_top_start(backend_res, t_logits, n_outputs);
 
             if (n_outputs && !top) {
                 GGML_ASSERT( n_outputs_prev + n_outputs <= n_outputs_all);
@@ -3393,6 +3399,7 @@ bool llama_context::extract_layer_inputs(const llm_graph_result * res, size_t to
 void llama_context::output_reorder() {
     if (!output_swaps.empty()) {
         logits_top_fetch();
+        logits_top.n_rows = 0; // its rows are in the old order
     }
 
     const uint64_t n_vocab     = model.vocab.n_tokens();

@@ -129,6 +129,8 @@ extern "C" {
     // dst: F32 [n_embd, n_tokens]
     // src: input F32 [n_embd, n_tokens], selected experts I32 [n_used, n_tokens], map I32 [1, n_expert] with -1 for the experts to skip,
     //      weights F32 [1, n_used, n_tokens], gate, up and down projections of all experts (SwiGLU)
+    // n_used*n_tokens is at most GGML_CPU_MOE_MAX_PAIRS
+    #define GGML_CPU_MOE_MAX_PAIRS 256
     struct ggml_cpu_moe_state;
     typedef void (*ggml_cpu_moe_side_t)(void * data);
     GGML_BACKEND_API struct ggml_cpu_moe_state * ggml_cpu_moe_state_new (int64_t n_embd, int64_t n_ff);

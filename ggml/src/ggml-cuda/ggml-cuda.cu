@@ -2388,6 +2388,7 @@ void ggml_backend_cuda_context::copies_flush() {
     for (int k = 0; k < c.n; ++k) {
         n += GGML_PAD(c.size[k], WARP_SIZE);
     }
+    ggml_cuda_set_device(device);
     ggml_cuda_kernel_copy_n<<<std::min(64, (n + 255)/256), 256, 0, stream(device, curr_stream_no)>>>(c, n);
     CUDA_CHECK(cudaGetLastError());
 }
@@ -2430,6 +2431,7 @@ static bool ggml_cuda_try_kernel_copy(ggml_backend_cuda_context * ctx, void * ds
         return true;
     }
 
+    ggml_cuda_set_device(ctx->device);
     ggml_cuda_kernel_copy<<<std::min(64, (n + 255)/256), 256, 0, ctx->stream()>>>((uint32_t *) dst, (const uint32_t *) src, n);
     CUDA_CHECK(cudaGetLastError());
     return true;

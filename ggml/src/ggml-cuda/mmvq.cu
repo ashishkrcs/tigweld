@@ -1348,23 +1348,24 @@ static void mul_mat_vec_q_moe_launch_rows(
 
 template <ggml_type type, typename... Args>
 static void mul_mat_vec_q_moe_launch(const void * vx, const void * vy, const int32_t * ids, const ggml_cuda_mm_fusion_args_device fusion, void * dst,
-        const ggml_type type_dst, const uint32_t ncols_x, Args... args) {
+        const ggml_type type_dst, const uint32_t ncols_x, const uint3 nchannels_y, const uint32_t nrows_x, Args... args) {
     // rows of few blocks leave a warp little work next to its setup
+    // a block reads all its rows, so only without a part of a block at the end
     if constexpr (ggml_cuda_type_traits<type>::qk == 256) {
         static const int rows_narrow = [] {
             const char * env = getenv("TIGWELD_MOE_ROWS");
             return env != nullptr ? atoi(env) : 0;
         }();
-        if (ncols_x <= 512 && rows_narrow == 4) {
-            mul_mat_vec_q_moe_launch_rows<type, 4>(vx, vy, ids, fusion, dst, type_dst, ncols_x, args...);
+        if (ncols_x <= 512 && rows_narrow == 4 && nrows_x % 4 == 0) {
+            mul_mat_vec_q_moe_launch_rows<type, 4>(vx, vy, ids, fusion, dst, type_dst, ncols_x, nchannels_y, nrows_x, args...);
             return;
         }
-        if (ncols_x <= 512 && rows_narrow == 8) {
-            mul_mat_vec_q_moe_launch_rows<type, 8>(vx, vy, ids, fusion, dst, type_dst, ncols_x, args...);
+        if (ncols_x <= 512 && rows_narrow == 8 && nrows_x % 8 == 0) {
+            mul_mat_vec_q_moe_launch_rows<type, 8>(vx, vy, ids, fusion, dst, type_dst, ncols_x, nchannels_y, nrows_x, args...);
             return;
         }
-        if (ncols_x <= 512 && rows_narrow == 16) {
-            mul_mat_vec_q_moe_launch_rows<type, 16>(vx, vy, ids, fusion, dst, type_dst, ncols_x, args...);
+        if (ncols_x <= 512 && rows_narrow == 16 && nrows_x % 16 == 0) {
+            mul_mat_vec_q_moe_launch_rows<type, 16>(vx, vy, ids, fusion, dst, type_dst, ncols_x, nchannels_y, nrows_x, args...);
             return;
         }
     }
@@ -1373,16 +1374,16 @@ static void mul_mat_vec_q_moe_launch(const void * vx, const void * vy, const int
             const char * env = getenv("TIGWELD_MOE_ROWS_WIDE");
             return env != nullptr ? atoi(env) : 0;
         }();
-        if (ncols_x > 512 && rows_wide == 4) {
-            mul_mat_vec_q_moe_launch_rows<type, 4>(vx, vy, ids, fusion, dst, type_dst, ncols_x, args...);
+        if (ncols_x > 512 && rows_wide == 4 && nrows_x % 4 == 0) {
+            mul_mat_vec_q_moe_launch_rows<type, 4>(vx, vy, ids, fusion, dst, type_dst, ncols_x, nchannels_y, nrows_x, args...);
             return;
         }
-        if (ncols_x > 512 && rows_wide == 8) {
-            mul_mat_vec_q_moe_launch_rows<type, 8>(vx, vy, ids, fusion, dst, type_dst, ncols_x, args...);
+        if (ncols_x > 512 && rows_wide == 8 && nrows_x % 8 == 0) {
+            mul_mat_vec_q_moe_launch_rows<type, 8>(vx, vy, ids, fusion, dst, type_dst, ncols_x, nchannels_y, nrows_x, args...);
             return;
         }
     }
-    mul_mat_vec_q_moe_launch_rows<type, 2>(vx, vy, ids, fusion, dst, type_dst, ncols_x, args...); // 2 gives best perf based on tuning
+    mul_mat_vec_q_moe_launch_rows<type, 2>(vx, vy, ids, fusion, dst, type_dst, ncols_x, nchannels_y, nrows_x, args...); // 2 gives best perf based on tuning
 }
 
 template <ggml_type type>

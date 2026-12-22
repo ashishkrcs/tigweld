@@ -56,7 +56,7 @@ static __global__ void logits_top_select(const float * x, const float * threshol
     const float low = threshold[row];
     for (int i = part*size + threadIdx.x%WARP_SIZE; i < end; i += WARP_SIZE) {
         const float v = x[i];
-        if (v >= low) {
+        if (!(v < low)) { // also NaN, the caller looks for it
             const int j = atomicAdd(count + row, 1);
             if (j < cap) {
                 out[(int64_t) row*cap + j] = make_int2(i, __float_as_int(v));
