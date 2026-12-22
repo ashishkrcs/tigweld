@@ -1251,6 +1251,9 @@ struct ggml_backend_sched {
     ggml_backend_sched_eval_callback callback_eval;
     void * callback_eval_user_data;
 
+    // the backend with queued copies that read host memory, -1 if none (see ggml_backend_sched_late_sync)
+    int host_read_backend_id;
+
     ggml_backend_sched_copy_callback callback_copy;
     void * callback_copy_user_data;
 
@@ -2249,6 +2252,15 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
     return true;
 }
 
+// wait for the copies that read host memory only before the memory can be written again
+static bool ggml_backend_sched_late_sync(void) {
+    static const bool res = [] {
+        const char * env = getenv("TIGWELD_LATE_SYNC");
+        return env != NULL && atoi(env) != 0;
+    }();
+    return res;
+}
+
 // returns true if the copy is reading asynchronously from host memory, to safely write to the memory a synchronization on the split backend is then needed
 static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggml_backend_sched_split * split, int input_id) {
     const int split_backend_id = split->backend_id;
@@ -2262,6 +2274,10 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
         for (int i = 0; i < sched->n_prefetched; i++) {
             if (sched->prefetched[i] == input) {
                 ggml_backend_event_synchronize(sched->prefetch_events[sched->prefetch_backend_id]);
+                // the event was recorded after the copies that read host memory
+                if (sched->host_read_backend_id == sched->prefetch_backend_id) {
+                    sched->host_read_backend_id = -1;
+                }
                 return false;
             }
         }
@@ -2287,6 +2303,13 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
         return false;
     }
 
+    // the callback queues what it reads before it waits, so that it waits once
+    const bool callback_first = sched->callback_copy != NULL && ggml_backend_sched_is_host_weight(input) && ggml_backend_sched_late_sync();
+    if (callback_first && sched->callback_copy(split_backend, input, input_cpy, &split->graph, sched->callback_copy_user_data)) {
+        sched->host_read_backend_id = sched->host_read_backend_id == split_backend_id ? -1 : sched->host_read_backend_id;
+        return false;
+    }
+
     // wait for the split backend to finish using the input before overwriting it
     if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
         ggml_backend_event_wait(split_backend, sched->events[split_backend_id][sched->cur_copy]);
@@ -2294,7 +2317,7 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
         ggml_backend_synchronize(split_backend);
     }
 
-    if (sched->callback_copy != NULL && ggml_backend_sched_is_host_weight(input) &&
+    if (!callback_first && sched->callback_copy != NULL && ggml_backend_sched_is_host_weight(input) &&
         sched->callback_copy(split_backend, input, input_cpy, &split->graph, sched->callback_copy_user_data)) {
         return false;
     }
@@ -2492,6 +2515,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
     struct ggml_backend_sched_split * splits = sched->splits;
 
     int prev_backend_id = -1;
+    sched->host_read_backend_id = -1;
 
     for (int split_id = 0; split_id < sched->n_splits; split_id++) {
         struct ggml_backend_sched_split * split = &splits[split_id];
@@ -2524,7 +2548,14 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         }
         // the host data of async copies can be overwritten by later splits or by the user after this function returns
         if (host_read_pending) {
-            ggml_backend_synchronize(split_backend);
+            if (ggml_backend_sched_late_sync()) {
+                if (sched->host_read_backend_id >= 0 && sched->host_read_backend_id != split_backend_id) {
+                    ggml_backend_synchronize(sched->backends[sched->host_read_backend_id]);
+                }
+                sched->host_read_backend_id = split_backend_id;
+            } else {
+                ggml_backend_synchronize(split_backend);
+            }
         }
         // after the copies above, which may read host memory reused by the copies of the next split
         // before the weights, whose copy callback may queue large uploads
@@ -2536,6 +2567,12 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             }
         }
         if (FT_TRACE) ftw_copy += ft_ms(ft_t_copy);
+
+        // this split can write the host memory that the other backend reads
+        if (sched->host_read_backend_id >= 0 && sched->host_read_backend_id != split_backend_id) {
+            ggml_backend_synchronize(sched->backends[sched->host_read_backend_id]);
+            sched->host_read_backend_id = -1;
+        }
 
         if (!sched->callback_eval) {
             auto ft_t_comp = FT_TRACE ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -2586,6 +2623,12 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         }
 
         prev_backend_id = split_backend_id;
+    }
+
+    // the user can write the host memory after this function returns
+    if (sched->host_read_backend_id >= 0) {
+        ggml_backend_synchronize(sched->backends[sched->host_read_backend_id]);
+        sched->host_read_backend_id = -1;
     }
 
     return GGML_STATUS_SUCCESS;

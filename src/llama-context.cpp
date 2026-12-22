@@ -3676,6 +3676,12 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         return true;
     }
 
+    // the scheduler may call this before it waits for the last use of dst
+    static const bool late_sync = getenv("TIGWELD_LATE_SYNC") && atoi(getenv("TIGWELD_LATE_SYNC"));
+    if (late_sync) {
+        ggml_backend_synchronize(backend);
+    }
+
     auto & st = lctx->copy_experts;
 
     // the ids must be computed before the split starts, so only the first node of the split is considered

@@ -2342,11 +2342,46 @@ static void ggml_backend_cuda_free(ggml_backend_t backend) {
     delete backend;
 }
 
+// the largest copy between pinned host memory and the device that runs as a kernel, 0: none
+static size_t ggml_cuda_kernel_copy_max() {
+    static const size_t res = [] {
+        const char * env = getenv("TIGWELD_KERNEL_COPY");
+        return env ? (size_t) std::max(0, atoi(env)) : (size_t) 0;
+    }();
+    return res;
+}
+
+static __global__ void ggml_cuda_kernel_copy(uint32_t * __restrict__ dst, const uint32_t * __restrict__ src, int n) {
+    for (int i = blockIdx.x*blockDim.x + threadIdx.x; i < n; i += gridDim.x*blockDim.x) {
+        dst[i] = src[i];
+    }
+}
+
+// the copy engine runs the copies of all streams in order, so a small copy waits for the large uploads queued before it
+// a kernel reads or writes the pinned host memory itself
+static bool ggml_cuda_try_kernel_copy(void * dst, const void * src, const void * host, size_t size, cudaStream_t stream) {
+    if (size == 0 || size > ggml_cuda_kernel_copy_max() || (size | (uintptr_t) dst | (uintptr_t) src) % sizeof(uint32_t) != 0) {
+        return false;
+    }
+    cudaPointerAttributes attr;
+    if (cudaPointerGetAttributes(&attr, host) != cudaSuccess || attr.type != cudaMemoryTypeHost || attr.devicePointer != host) {
+        return false;
+    }
+    const int n = (int) (size/sizeof(uint32_t));
+    ggml_cuda_kernel_copy<<<std::min(64, (n + 255)/256), 256, 0, stream>>>((uint32_t *) dst, (const uint32_t *) src, n);
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+
 static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
 
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
+
+    if (ggml_cuda_try_kernel_copy((char *) tensor->data + offset, data, data, size, cuda_ctx->stream())) {
+        return;
+    }
 
     CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cuda_ctx->stream()));
 }
@@ -2356,6 +2391,10 @@ static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggm
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
 
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
+
+    if (ggml_cuda_try_kernel_copy(data, (const char *) tensor->data + offset, data, size, cuda_ctx->stream())) {
+        return;
+    }
 
     CUDA_CHECK(cudaMemcpyAsync(data, (const char *) tensor->data + offset, size, cudaMemcpyDeviceToHost, cuda_ctx->stream()));
 }

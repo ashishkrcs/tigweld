@@ -18,31 +18,30 @@ static inline void relax() {}
 #endif
 
 struct ggml_cpu_moe_state {
-    alignas(64) std::atomic<int> n_wait{0};
-    alignas(64) std::atomic<int> gen{0};
-    alignas(64) std::atomic<int64_t> next{0};  // the next row of the current step
-    alignas(64) std::atomic<int> next_x{0};    // the next input row to convert
-    std::vector<std::atomic<int64_t>> left;    // [n_expert_used*n_tokens] rows of the expert that are not computed yet
-    std::vector<char>  x;                      // the input rows in the type of the dot product
-    std::vector<float> gate, up;               // [n_ff] per pair of expert and token
-    std::vector<char>  mid;                    // the inputs of the down projection in the type of the dot product
+    // the steps wait for their work, not for all the threads, so a thread can come late
+    alignas(64) std::atomic<int64_t> next_x{0}; // the next input row to convert
+    alignas(64) std::atomic<int64_t> done_x{0};
+    alignas(64) std::atomic<int64_t> next_e{0}; // the next row of the gate and up projections of all experts
+    alignas(64) std::atomic<int64_t> done_e{0}; // experts that have the input of their down projection
+    alignas(64) std::atomic<int64_t> next_d{0}; // the next row of the down projections
+    alignas(64) std::atomic<int>     n_exit{0};
 
-    // the last thread to arrive calls f before the others go on
-    template <typename F> void barrier(int nth, F && f) {
-        const int g = gen.load(std::memory_order_acquire);
-        if (n_wait.fetch_add(1, std::memory_order_acq_rel) + 1 == nth) {
-            f();
-            n_wait.store(0, std::memory_order_relaxed);
-            gen.store(g + 1, std::memory_order_release);
-        } else {
-            while (gen.load(std::memory_order_acquire) == g) {
-                relax();
-            }
+    std::vector<std::atomic<int64_t>> done_rows; // [max_pairs] rows done of each expert
+    std::vector<char>  x;                        // the input rows in the type of the dot product
+    std::vector<float> gate, up;                 // [n_ff] per pair of expert and token
+    std::vector<char>  mid;                      // the inputs of the down projection in the type of the dot product
+
+    ggml_cpu_moe_side_t side = nullptr;          // called by the first thread before it takes work
+    void * side_data = nullptr;
+
+    static void wait(const std::atomic<int64_t> & done, int64_t n) {
+        while (done.load(std::memory_order_acquire) < n) {
+            relax();
         }
     }
 
     // takes rows [i0, i1) of n, large parts first, that do not cross a multiple of align
-    bool take(int64_t n, int64_t align, int64_t n_min, int nth, int64_t & i0, int64_t & i1) {
+    static bool take(std::atomic<int64_t> & next, int64_t n, int64_t align, int64_t n_min, int nth, int64_t & i0, int64_t & i1) {
         i0 = next.load(std::memory_order_relaxed);
         do {
             if (i0 >= n) {
@@ -53,11 +52,41 @@ struct ggml_cpu_moe_state {
         } while (!next.compare_exchange_weak(i0, i1, std::memory_order_relaxed));
         return true;
     }
+
+    // the last thread that leaves resets the counters
+    void leave(int nth) {
+        if (n_exit.fetch_add(1, std::memory_order_acq_rel) + 1 == nth) {
+            next_x = 0;
+            done_x = 0;
+            next_e = 0;
+            done_e = 0;
+            next_d = 0;
+            for (auto & d : done_rows) {
+                d.store(0, std::memory_order_relaxed);
+            }
+            n_exit.store(0, std::memory_order_release);
+        }
+    }
 };
 
-ggml_cpu_moe_state * ggml_cpu_moe_state_new(void) {
-    return new ggml_cpu_moe_state;
+static constexpr int ggml_cpu_moe_max_pairs = 256;
+
+ggml_cpu_moe_state * ggml_cpu_moe_state_new(int64_t n_embd, int64_t n_ff) {
+    auto * st = new ggml_cpu_moe_state;
+    // the types of the dot products are not larger than F32
+    st->done_rows = std::vector<std::atomic<int64_t>>(ggml_cpu_moe_max_pairs);
+    st->x   .resize(ggml_cpu_moe_max_pairs*(n_embd*sizeof(float) + 64) + 64);
+    st->mid .resize(ggml_cpu_moe_max_pairs*(n_ff*sizeof(float)   + 64) + 64);
+    st->gate.resize(ggml_cpu_moe_max_pairs*n_ff);
+    st->up  .resize(ggml_cpu_moe_max_pairs*n_ff);
+    return st;
 }
+
+void ggml_cpu_moe_state_set_side(ggml_cpu_moe_state * state, ggml_cpu_moe_side_t side, void * data) {
+    state->side      = side;
+    state->side_data = data;
+}
+
 
 void ggml_cpu_moe_state_free(ggml_cpu_moe_state * state) {
     delete state;
@@ -81,6 +110,10 @@ bool ggml_cpu_moe_experts_supported(const ggml_tensor * gate, const ggml_tensor 
 void ggml_cpu_moe_experts(ggml_tensor * dst, int ith, int nth, void * userdata) {
     auto & st = *(ggml_cpu_moe_state *) userdata;
 
+    if (ith == 0 && st.side != nullptr) {
+        st.side(st.side_data);
+    }
+
     const ggml_tensor * x       = dst->src[0]; // F32 [n_embd, n_tokens]
     const ggml_tensor * ids     = dst->src[1]; // I32 [n_used, n_tokens]
     const ggml_tensor * map     = dst->src[2]; // I32 [1, n_expert]
@@ -98,7 +131,7 @@ void ggml_cpu_moe_experts(ggml_tensor * dst, int ith, int nth, void * userdata) 
     GGML_ASSERT(x->type == GGML_TYPE_F32 && weights->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
 
     // the tokens of each expert, every thread makes the same list
-    static constexpr int max_pairs = 256;
+    static constexpr int max_pairs = ggml_cpu_moe_max_pairs;
     GGML_ASSERT(n_used*n_tokens <= max_pairs);
     struct pair { int32_t e; int32_t t; float w; };
     pair    pairs[max_pairs];
@@ -115,6 +148,7 @@ void ggml_cpu_moe_experts(ggml_tensor * dst, int ith, int nth, void * userdata) 
         if (ith == 0) {
             memset(dst->data, 0, ggml_nbytes(dst));
         }
+        st.leave(nth);
         return;
     }
     std::sort(pairs, pairs + n_pairs, [](const pair & a, const pair & b) { return a.e != b.e ? a.e < b.e : a.t < b.t; });
@@ -134,35 +168,17 @@ void ggml_cpu_moe_experts(ggml_tensor * dst, int ith, int nth, void * userdata) 
     const size_t size_x   = GGML_PAD(ggml_row_size(tg->vec_dot_type, n_embd), 64);
     const size_t size_mid = GGML_PAD(ggml_row_size(td->vec_dot_type, n_ff),   64);
 
-    st.barrier(nth, [&] {
-        if (st.x.size() < n_tokens*size_x + 64) {
-            st.x.resize(n_tokens*size_x + 64);
-        }
-        if (st.mid.size() < n_pairs*size_mid + 64) {
-            st.mid.resize(n_pairs*size_mid + 64);
-            st.gate.resize(n_pairs*n_ff);
-            st.up.resize(n_pairs*n_ff);
-        }
-        if (st.left.size() < (size_t) n_exp) {
-            st.left = std::vector<std::atomic<int64_t>>(n_used*n_tokens);
-        }
-        for (int i = 0; i < n_exp; ++i) {
-            st.left[i].store(n_ff, std::memory_order_relaxed);
-        }
-        st.next.store(0, std::memory_order_relaxed);
-        st.next_x.store(0, std::memory_order_relaxed);
-    });
-
     char * xq   = (char *) GGML_PAD((uintptr_t) st.x.data(),   64);
     char * midq = (char *) GGML_PAD((uintptr_t) st.mid.data(), 64);
 
-    for (int t; (t = st.next_x.fetch_add(1, std::memory_order_relaxed)) < n_tokens; ) {
+    for (int64_t t; (t = st.next_x.fetch_add(1, std::memory_order_relaxed)) < n_tokens; ) {
         to_x((const float *) ((const char *) x->data + t*n_embd*sizeof(float)), xq + t*size_x, n_embd);
+        st.done_x.fetch_add(1, std::memory_order_release);
     }
-    st.barrier(nth, [] {});
+    st.wait(st.done_x, n_tokens);
 
     // the rows of the gate and up projections of all experts
-    for (int64_t i0, i1; st.take(n_exp*n_ff, n_ff, 8, nth, i0, i1); ) {
+    for (int64_t i0, i1; st.take(st.next_e, n_exp*n_ff, n_ff, 8, nth, i0, i1); ) {
         const int     ie = (int) (i0/n_ff);
         const int64_t r0 = i0 - ie*n_ff;
         const int64_t r1 = i1 - ie*n_ff;
@@ -176,18 +192,19 @@ void ggml_cpu_moe_experts(ggml_tensor * dst, int ith, int nth, void * userdata) 
             }
         }
         // the last part of an expert: its activation
-        if (st.left[ie].fetch_sub(r1 - r0, std::memory_order_acq_rel) == r1 - r0) {
+        if (st.done_rows[ie].fetch_add(r1 - r0, std::memory_order_acq_rel) + r1 - r0 == n_ff) {
             for (int p = first[ie]; p < first[ie + 1]; ++p) {
                 float * g = &st.gate[p*n_ff];
                 ggml_vec_swiglu_f32(n_ff, g, g, &st.up[p*n_ff]);
                 to_mid(g, midq + p*size_mid, n_ff);
             }
+            st.done_e.fetch_add(1, std::memory_order_release);
         }
     }
-    st.barrier(nth, [&] { st.next.store(0, std::memory_order_relaxed); });
+    st.wait(st.done_e, n_exp);
 
     // the rows of the down projections, all experts together
-    for (int64_t i0, i1; st.take(n_embd, n_embd, 16, nth, i0, i1); ) {
+    for (int64_t i0, i1; st.take(st.next_d, n_embd, n_embd, 16, nth, i0, i1); ) {
         for (int64_t t = 0; t < n_tokens; ++t) {
             memset((float *) dst->data + t*n_embd + i0, 0, (i1 - i0)*sizeof(float));
         }
@@ -202,4 +219,5 @@ void ggml_cpu_moe_experts(ggml_tensor * dst, int ith, int nth, void * userdata) 
             }
         }
     }
+    st.leave(nth);
 }

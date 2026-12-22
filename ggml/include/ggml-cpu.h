@@ -130,8 +130,11 @@ extern "C" {
     // src: input F32 [n_embd, n_tokens], selected experts I32 [n_used, n_tokens], map I32 [1, n_expert] with -1 for the experts to skip,
     //      weights F32 [1, n_used, n_tokens], gate, up and down projections of all experts (SwiGLU)
     struct ggml_cpu_moe_state;
-    GGML_BACKEND_API struct ggml_cpu_moe_state * ggml_cpu_moe_state_new (void);
+    typedef void (*ggml_cpu_moe_side_t)(void * data);
+    GGML_BACKEND_API struct ggml_cpu_moe_state * ggml_cpu_moe_state_new (int64_t n_embd, int64_t n_ff);
     GGML_BACKEND_API void                        ggml_cpu_moe_state_free(struct ggml_cpu_moe_state * state);
+    // the first thread calls side in each op before it takes part, while the other threads compute
+    GGML_BACKEND_API void                        ggml_cpu_moe_state_set_side(struct ggml_cpu_moe_state * state, ggml_cpu_moe_side_t side, void * data);
     GGML_BACKEND_API bool ggml_cpu_moe_experts_supported(const struct ggml_tensor * gate, const struct ggml_tensor * up, const struct ggml_tensor * down);
     GGML_BACKEND_API void ggml_cpu_moe_experts(struct ggml_tensor * dst, int ith, int nth, void * userdata);
 
