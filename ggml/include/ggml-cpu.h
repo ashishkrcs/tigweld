@@ -135,6 +135,20 @@ extern "C" {
     GGML_BACKEND_API void                        ggml_cpu_moe_state_free(struct ggml_cpu_moe_state * state);
     // the first thread calls side in each op before it takes part, while the other threads compute
     GGML_BACKEND_API void                        ggml_cpu_moe_state_set_side(struct ggml_cpu_moe_state * state, ggml_cpu_moe_side_t side, void * data);
+    // threads that read the experts of the next op into the L3 caches of the cores that will compute them, n_per_domain for each L3 cache
+    // one of them calls choose, which returns the number of experts; they read once an op has ended (or start_read), until stop_read
+    typedef int  (*ggml_cpu_moe_choose_t)(void * data, int32_t * experts, int n_max);
+    struct ggml_cpu_moe_read_job {
+        struct ggml_tensor experts[3]; // gate, up and down projections of all experts
+        ggml_cpu_moe_choose_t choose;
+        void * data;
+    };
+    GGML_BACKEND_API bool    ggml_cpu_moe_state_init_read (struct ggml_cpu_moe_state * state, int n_per_domain);
+    GGML_BACKEND_API bool    ggml_cpu_moe_state_read      (struct ggml_cpu_moe_state * state, const struct ggml_cpu_moe_read_job * job);
+    GGML_BACKEND_API bool    ggml_cpu_moe_state_can_read  (const struct ggml_cpu_moe_state * state); // no thread uses the last job
+    GGML_BACKEND_API void    ggml_cpu_moe_state_start_read(struct ggml_cpu_moe_state * state);
+    GGML_BACKEND_API void    ggml_cpu_moe_state_stop_read (struct ggml_cpu_moe_state * state);
+    GGML_BACKEND_API int64_t ggml_cpu_moe_state_bytes_read(const struct ggml_cpu_moe_state * state);
     GGML_BACKEND_API bool ggml_cpu_moe_experts_supported(const struct ggml_tensor * gate, const struct ggml_tensor * up, const struct ggml_tensor * down);
     GGML_BACKEND_API void ggml_cpu_moe_experts(struct ggml_tensor * dst, int ith, int nth, void * userdata);
 

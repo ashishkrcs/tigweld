@@ -1175,6 +1175,7 @@ struct llama_moe_cache::impl {
         uint32_t cpu_acc = 0;               // fraction of a miss carried over to the next plan, in 1/65536
         int32_t n_used = 0;                 // experts selected per token by the graph, set by build_lookup
         bool host_sum = false;              // the graphs with a CPU part compute it with build_host_sum
+        ggml_tensor host[3] = {};           // gate, up and down experts of the host sum, copies because the graph can be freed
         std::vector<ggml_tensor *> experts; // host expert tensors, in the order of the banks
         std::vector<std::array<std::vector<float>, LLAMA_MOE_CACHE_SCALE_COUNT>> scales;
 
@@ -1217,6 +1218,11 @@ struct llama_moe_cache::impl {
         size_t used_small() const { return std::max(used_prev, used_cur); }
     } el;
 
+    struct guess {
+        float   score;
+        int32_t e;
+    };
+
     // TIGWELD_MOE_CACHE_NEXT=<gguf>: a linear map from the expert input of a layer predicts the router of the next layer
     // the predicted experts that are not cached are uploaded on a stream of their own while the device goes on, see ahead_upload
     struct {
@@ -1233,6 +1239,7 @@ struct llama_moe_cache::impl {
         int32_t il       = -1;            // the layer of pred, -1 if none
         int32_t n_tokens = 0;
         int32_t next     = -1;            // the layer that experts are for
+        std::vector<guess>   top, todo;   // of predict
         std::vector<int32_t> experts;
         std::vector<uint8_t> likely;      // [n_expert]
         bool pending = false;             // the device may not have finished the uploads
@@ -1240,6 +1247,37 @@ struct llama_moe_cache::impl {
         size_t n_up   = 0;
         size_t n_used = 0;
     } ahead;
+
+    // TIGWELD_LATE_FILL=1: the CPU computes all misses of a small ubatch, those that enter the cache are uploaded on the second stream next to it
+    struct late_fills {
+        static constexpr int n_events = 16;
+        bool    enabled = false;
+        bool    pending = false;          // the device may not have finished the uploads
+        int32_t il      = -1;             // the layer of todo
+        std::vector<moe_cache_lru::fill> todo;
+        uint64_t n      = 0;              // batches of uploads
+        uint64_t waited = 0;              // the stream of the graphs waits for the batches up to this one
+        std::vector<std::vector<uint64_t>> batch; // [n_group][n_slots] the batch that wrote the slot
+        ggml_backend_event_ptr events[n_events];  // of the last batches, the older ones are done
+    } late;
+
+    // TIGWELD_L3_READ: the predicted experts that are not cached are read into the L3 cache while the device computes the next layer up to its experts
+    // the members are used by a thread of the host sum until the job is done
+    struct {
+        int32_t n_per_domain = 0;         // threads per L3 cache
+        int32_t il_job = -1;              // the layer of the job, only for the main thread, -1 if none
+        int32_t il = 0;                   // the layer whose input made the prediction
+        int32_t n_tokens = 0;
+        int32_t n_slots  = 0;
+        std::vector<float>   pred;
+        std::vector<int32_t> slots;
+        std::vector<guess>   top, todo;
+        std::vector<uint8_t> likely;
+
+        size_t n_cpu  = 0;                // experts computed on the CPU after a prediction
+        size_t n_seen = 0;                // of these, predicted
+        size_t n_job  = 0;
+    } reading;
 
     struct binding {
         int32_t id;           // device
@@ -2153,17 +2191,139 @@ struct llama_moe_cache::impl {
         if (const char * env = getenv("TIGWELD_MOE_CACHE_NEXT_N")) {
             ahead.budget = std::max(0, std::min(32, atoi(env)));
         }
+        if (const char * env = getenv("TIGWELD_LATE_FILL")) {
+            late.enabled = atoi(env) != 0;
+            for (auto & e : late.events) {
+                e.reset(late.enabled ? ggml_backend_event_new(dev) : nullptr);
+                late.enabled = late.enabled && e != nullptr;
+            }
+            late.batch.resize(groups.size());
+        }
+        if (const char * env = getenv("TIGWELD_L3_READ")) {
+            reading.n_per_domain = std::max(0, std::min(4, atoi(env)));
+        }
         LLAMA_LOG_INFO("llama_moe_cache: the experts of %zu layers are uploaded ahead, up to %d per layer from the top %d of each token, %.1f MiB of maps\n",
             todo.size(), ahead.budget, ahead.k, ggml_backend_buffer_get_size(ahead.buf.get())/1024.0/1024.0);
     }
 
     // the uploads ahead write slots next to the graph: wait for them before a slot loses its memory
     void ahead_finish() {
-        if (ahead.pending) {
+        if (ahead.pending || late.pending) {
             ggml_backend_synchronize(ahead.backend.get());
             ahead.pending = false;
+            late.pending  = false;
+            late.waited   = late.n;
         }
         ahead.il = -1;
+    }
+
+    // the experts that are not cached among the top ahead.k of each token, best first, by the margin to the last expert that the token would select
+    void predict(const float * pred, const float * bias, int32_t n_tokens, const int32_t * slots, int32_t n_slots,
+            std::vector<guess> & top, std::vector<guess> & todo, std::vector<uint8_t> & likely) const {
+        const int32_t n_expert = (int32_t) layers[0].slots.size(); // of all cached layers with a map
+        const int32_t n_used   = n_expert_used;
+        const int32_t k        = std::min(n_expert, std::max(ahead.k, n_used + 1));
+        top.resize(n_expert);
+        todo.clear();
+        likely.assign(n_expert, 0);
+        for (int32_t it = 0; it < n_tokens; ++it) {
+            const float * y = pred + (size_t) it*n_expert;
+            for (int32_t e = 0; e < n_expert; ++e) {
+                top[e] = { y[e] + bias[e], e };
+            }
+            std::partial_sort(top.begin(), top.begin() + k, top.end(), [](const guess & a, const guess & b) { return a.score > b.score; });
+            const float cut = 0.5f*(top[n_used - 1].score + top[n_used].score);
+            for (int32_t i = 0; i < ahead.k && i < k; ++i) {
+                const int32_t e = top[i].e;
+                likely[e] = 1;
+                if (slots[e] < n_slots) {
+                    continue;
+                }
+                const auto it_e = std::find_if(todo.begin(), todo.end(), [&](const guess & c) { return c.e == e; });
+                if (it_e == todo.end()) {
+                    todo.push_back({ top[i].score - cut, e });
+                } else {
+                    it_e->score = std::max(it_e->score, top[i].score - cut);
+                }
+            }
+        }
+        std::sort(todo.begin(), todo.end(), [](const guess & a, const guess & b) { return a.score != b.score ? a.score > b.score : a.e < b.e; });
+    }
+
+    // the uploads of the last plan
+    void late_upload() {
+        if (late.todo.empty()) {
+            return;
+        }
+        const layer & l = layers[late.il];
+        const group & g = groups[l.ig];
+        auto & batch = late.batch[l.ig];
+        batch.resize(g.n_slots, 0);
+        late.n++;
+        for (const auto & f : late.todo) {
+            for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+                const ggml_tensor * w = l.experts[ip];
+                ggml_backend_tensor_set_async(ahead.backend.get(), l.cached[ip], (const uint8_t *) w->data + f.expert*w->nb[2], g.pos[f.slot]*g.stride, w->nb[2]);
+            }
+            batch[f.slot] = late.n;
+        }
+        ggml_backend_event_t event = late.events[late.n % late.n_events].get();
+        if (late.n > (uint64_t) late.n_events) {
+            ggml_backend_event_synchronize(event);
+        }
+        ggml_backend_event_record(event, ahead.backend.get());
+        late.pending = true;
+        late.todo.clear();
+    }
+
+    // the graph waits for the uploads to the slots that it reads or that fills write
+    void late_wait(ggml_backend_t backend, const layer & l, bool has_fills) {
+        if (!late.pending) {
+            return;
+        }
+        const group & g = groups[l.ig];
+        const auto & batch = late.batch[l.ig];
+        uint64_t last = has_fills ? late.n : 0;
+        for (int32_t e : g.lru.uniq) {
+            const int32_t s = l.slots[e];
+            if (s < (int32_t) batch.size()) {
+                last = std::max(last, batch[s]);
+            }
+        }
+        if (last > late.waited) {
+            if (last + late.n_events > late.n) {
+                ggml_backend_event_wait(backend, late.events[last % late.n_events].get());
+            }
+            late.waited = last;
+        }
+    }
+
+    // the threads of the host sum read the predicted experts of the next layer into the L3 cache
+    void read_ahead(int32_t il) {
+        auto & r = reading;
+        const int32_t in = il + 1;
+        if (r.n_per_domain == 0 || in >= (int32_t) layers.size() || !layers[in].host_sum || !ggml_cpu_moe_state_can_read(host_sum_state.get())) {
+            return;
+        }
+        const layer & l = layers[in];
+        r.pred     = ahead.pred;
+        r.slots    = l.slots;
+        r.n_slots  = groups[l.ig].n_slots;
+        r.n_tokens = ahead.n_tokens;
+        r.il       = il;
+        r.il_job   = il;
+        r.n_job++;
+        const ggml_cpu_moe_read_job job = { { l.host[0], l.host[1], l.host[2] }, [](void * data, int32_t * experts, int n_max) {
+            auto & self = *(impl *) data;
+            auto & r    = self.reading;
+            self.predict(r.pred.data(), self.ahead.bias[r.il].data(), r.n_tokens, r.slots.data(), r.n_slots, r.top, r.todo, r.likely);
+            const int n = std::min((int) r.todo.size(), n_max);
+            for (int i = 0; i < n; ++i) {
+                experts[i] = r.todo[i].e;
+            }
+            return n;
+        }, this };
+        ggml_cpu_moe_state_read(host_sum_state.get(), &job);
     }
 
     // uploads the experts that ahead.pred predicts for the next layer
@@ -2177,40 +2337,8 @@ struct llama_moe_cache::impl {
         const int32_t in = il + 1;
         layer & l = layers[in];
         group & g = groups[l.ig];
-        const int32_t n_expert = (int32_t) l.slots.size();
-        const int32_t n_used   = n_expert_used;
-        const int32_t k        = std::min(n_expert, std::max(ahead.k, n_used + 1));
-
-        struct cand {
-            float   score;
-            int32_t e;
-        };
-        std::vector<cand> top(n_expert);
-        std::vector<cand> todo;
-        ahead.likely.assign(n_expert, 0);
-        for (int32_t it = 0; it < ahead.n_tokens; ++it) {
-            const float * y = ahead.pred.data() + (size_t) it*n_expert;
-            for (int32_t e = 0; e < n_expert; ++e) {
-                top[e] = { y[e] + ahead.bias[il][e], e };
-            }
-            std::partial_sort(top.begin(), top.begin() + k, top.end(), [](const cand & a, const cand & b) { return a.score > b.score; });
-            // the margin to the last expert that the token would select
-            const float cut = 0.5f*(top[n_used - 1].score + top[n_used].score);
-            for (int32_t i = 0; i < ahead.k && i < k; ++i) {
-                const int32_t e = top[i].e;
-                ahead.likely[e] = 1;
-                if (l.slots[e] < g.n_slots) {
-                    continue;
-                }
-                const auto it_e = std::find_if(todo.begin(), todo.end(), [&](const cand & c) { return c.e == e; });
-                if (it_e == todo.end()) {
-                    todo.push_back({ top[i].score - cut, e });
-                } else {
-                    it_e->score = std::max(it_e->score, top[i].score - cut);
-                }
-            }
-        }
-        std::sort(todo.begin(), todo.end(), [](const cand & a, const cand & b) { return a.score != b.score ? a.score > b.score : a.e < b.e; });
+        predict(ahead.pred.data(), ahead.bias[il].data(), ahead.n_tokens, l.slots.data(), g.n_slots, ahead.top, ahead.todo, ahead.likely);
+        const auto & todo = ahead.todo;
 
         ahead.next = in;
         ahead.experts.clear();
@@ -2485,6 +2613,11 @@ struct llama_moe_cache::impl {
     }
 
     ~impl() {
+        if (reading.n_job > 0) {
+            LLAMA_LOG_INFO("llama_moe_cache: %zu reads of predicted experts into the L3 cache, %.2f MiB each, %.1f%% of the experts of the CPU were predicted\n", reading.n_job,
+                ggml_cpu_moe_state_bytes_read(host_sum_state.get())/1024.0/1024.0/reading.n_job, 100.0*reading.n_seen/std::max<size_t>(1, reading.n_cpu));
+        }
+        host_sum_state.reset(); // its threads use this
         ahead_finish();
         // the device is done after the downloads, also with the calls of serve()
         for (group & g : groups) {
@@ -3571,6 +3704,9 @@ struct llama_moe_cache::impl {
             ahead.n_tokens = (int32_t) pred->ne[1];
         }
         ggml_backend_synchronize(backend);
+        if (host_sum_state) {
+            ggml_cpu_moe_state_stop_read(host_sum_state.get());
+        }
         if (pinned != nullptr) {
             memcpy(ids.data(), pinned, size_sel);
             if (pred != nullptr) {
@@ -3586,7 +3722,7 @@ struct llama_moe_cache::impl {
             write_trace(il, n_used);
         }
         if (vf.every > 0 && g.host && ++vf.n_lookup % vf.every == 0) {
-            if (ahead.pending) {
+            if (ahead.pending || late.pending) {
                 ggml_backend_synchronize(ahead.backend.get());
             }
             verify(g);
@@ -3613,6 +3749,13 @@ struct llama_moe_cache::impl {
             }
         }
         ahead.next = -1;
+        if (reading.il_job >= 0 && reading.il_job == il - 1 && ggml_cpu_moe_state_can_read(host_sum_state.get())) {
+            for (const auto & f : cpu) {
+                reading.n_cpu++;
+                reading.n_seen += std::any_of(reading.todo.begin(), reading.todo.end(), [&](const guess & c) { return c.e == f.expert; });
+            }
+        }
+        reading.il_job = -1;
         if (has_cpu) {
             int32_t * cpu_map = (int32_t *) l.cpu_map->data;
             for (int32_t e : l.cpu_experts) {
@@ -3623,6 +3766,19 @@ struct llama_moe_cache::impl {
                 cpu_map[f.expert] = f.expert;
                 l.cpu_experts.push_back(f.expert);
             }
+            if (late.enabled && l.host_sum && g.stride > 0 && n_tokens <= max_ahead) {
+                late_wait(backend, l, false);
+                late.il   = il;
+                late.todo = fills;
+                fills.clear();
+                for (const auto & f : late.todo) {
+                    cpu_map[f.expert] = f.expert;
+                    l.cpu_experts.push_back(f.expert);
+                }
+            }
+        }
+        if (late.todo.empty()) {
+            late_wait(backend, l, !fills.empty());
         }
 
         // upload the missing experts, consecutive experts going to consecutive slots are uploaded together
@@ -3679,22 +3835,34 @@ struct llama_moe_cache::impl {
 
         stats & st = ids.size() <= (size_t) 8*n_expert_used ? stats_small : stats_large;
         st.hits   += n_hit;
-        st.misses += fills.size() + cpu.size();
-        st.cpu    += cpu.size();
+        st.misses += fills.size() + cpu.size() + late.todo.size();
+        st.cpu    += cpu.size() + late.todo.size();
         st.bytes  += bytes;
+        for (const ggml_tensor * w : l.experts) {
+            st.bytes += late.todo.size()*w->nb[2];
+        }
 
         if (g.stride > 0) {
             int32_t * map = (int32_t *) l.slot_map->data;
             for (size_t e = 0; e < l.slots.size(); ++e) {
                 map[e] = l.slots[e] < g.n_slots ? g.pos[l.slots[e]] : -1;
             }
+            for (const auto & f : late.todo) {
+                map[f.expert] = -1;
+            }
         }
 
         // the next copy synchronizes the backend before it changes the slot map again
         ggml_backend_tensor_set_async(backend, dst, l.slot_map->data, 0, ggml_nbytes(l.slot_map));
 
-        // else the host sum of the layer calls it, after the scheduler has launched the experts of the device
+        if (ahead.il >= 0) {
+            read_ahead(il);
+        }
+        // else the host sum of the layer starts them, the uploads after the scheduler has launched the experts of the device
         if (!(has_cpu && l.host_sum)) {
+            if (host_sum_state) {
+                ggml_cpu_moe_state_start_read(host_sum_state.get());
+            }
             ahead_upload();
         }
 
@@ -4299,7 +4467,7 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
 
 ggml_tensor * llama_moe_cache::build_next(const llm_graph_context & g, ggml_tensor * cur, int32_t il) const {
     const auto & map = pimpl->ahead.map;
-    if (il < 0 || il >= (int32_t) map.size() || map[il] == nullptr || cur->ne[1] > impl::max_ahead || cur->ne[1] != g.ubatch.n_tokens || pimpl->ahead.budget == 0) {
+    if (il < 0 || il >= (int32_t) map.size() || map[il] == nullptr || cur->ne[1] > impl::max_ahead || cur->ne[1] != g.ubatch.n_tokens || (pimpl->ahead.budget == 0 && pimpl->reading.n_per_domain == 0)) {
         return nullptr;
     }
     ggml_tensor * res = ggml_mul_mat(g.ctx0, map[il], cur);
@@ -4329,12 +4497,21 @@ ggml_tensor * llama_moe_cache::build_host_sum(const llm_graph_context & g, const
         pimpl->host_sum_dims[0] = gate->ne[0];
         pimpl->host_sum_dims[1] = gate->ne[1];
         pimpl->host_sum_state.reset(ggml_cpu_moe_state_new(gate->ne[0], gate->ne[1]));
-        ggml_cpu_moe_state_set_side(pimpl->host_sum_state.get(), [](void * data) { ((impl *) data)->ahead_upload(); }, pimpl.get());
+        ggml_cpu_moe_state_set_side(pimpl->host_sum_state.get(), [](void * data) { ((impl *) data)->late_upload(); ((impl *) data)->ahead_upload(); }, pimpl.get());
+        auto & r = pimpl->reading;
+        if (r.n_per_domain > 0 && !ggml_cpu_moe_state_init_read(pimpl->host_sum_state.get(), r.n_per_domain)) {
+            LLAMA_LOG_WARN("llama_moe_cache: the L3 caches are not known, no experts are read into them\n");
+            r.n_per_domain = 0;
+        }
     }
     if (pimpl->host_sum_dims[0] != gate->ne[0] || pimpl->host_sum_dims[1] != gate->ne[1]) {
         return nullptr;
     }
-    pimpl->layers[lookup.il].host_sum = true;
+    auto & l = pimpl->layers[lookup.il];
+    l.host_sum = true;
+    l.host[0]  = *gate;
+    l.host[1]  = *up;
+    l.host[2]  = *down;
     if (!ggml_is_contiguous(cur)) {
         cur = ggml_cont(g.ctx0, cur);
     }
