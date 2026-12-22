@@ -4600,6 +4600,10 @@ bool llama_moe_cache::upload_experts(const ggml_tensor * w, ggml_tensor * dst, s
     return true;
 }
 
+void llama_moe_cache::graph_end() {
+    ggml_cpu_moe_unpin_thread();
+}
+
 void llama_moe_cache::flush_uploads(ggml_backend_t backend) {
     if (!pimpl->uploads.empty()) {
         pimpl->reader->upload(backend, pimpl->uploads);

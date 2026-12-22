@@ -118,10 +118,11 @@ static __device__ __forceinline__ float mmvq_few_reduce(const float * v, const i
 
 // lanes: threads of a warp that share a row, nwarps: warps that share a row, nsets: groups of warps with rows of their own
 // nr: rows that each thread reads at a time
-template <ggml_type type, int ncols, int lanes, int nwarps, int nsets, int nr>
+// listed: row i of the result is row list[i] of the matrix
+template <ggml_type type, int ncols, int lanes, int nwarps, int nsets, int nr, bool listed>
 __launch_bounds__(32*nwarps*nsets, 1)
 static __global__ void mul_mat_vec_q_few(
-        const char * __restrict__ x, const block_q8_1 * __restrict__ y, float * __restrict__ dst,
+        const char * __restrict__ x, const block_q8_1 * __restrict__ y, float * __restrict__ dst, const int32_t * __restrict__ list,
         const int nrows, const int rows_per_set, const uint32_t stride_row, const uint32_t stride_col_y, const uint32_t stride_col_dst) {
     typedef mmvq_few_type<type> T;
     constexpr int groups = 32/lanes;  // rows side by side in a warp
@@ -164,7 +165,15 @@ static __global__ void mul_mat_vec_q_few(
             const int row = min(r + g*nr + k, nrows - 1);
             int   q[8];
             float s[T::ny];
-            T::load(x + (size_t) row*stride_row, ib, q, s);
+            const int row_x = listed ? list[row] : row;
+            T::load(x + (size_t) max(row_x, 0)*stride_row, ib, q, s);
+            if (listed && row_x < 0) {
+                // no matrix is selected
+#pragma unroll
+                for (int b = 0; b < T::ny; ++b) {
+                    s[b] = 0.0f;
+                }
+            }
 #pragma unroll
             for (int j = 0; j < mmvq_few_pow2(ncols); ++j) {
                 float sum = 0.0f;

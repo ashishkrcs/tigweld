@@ -1075,6 +1075,17 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
         test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 4, 2, false, 32, 9, 32, 0, true, true, 3));
     }
 
+    // experts of one row: selected rows of a matrix
+    for (ggml_type type : {GGML_TYPE_Q8_0, GGML_TYPE_Q6_K, GGML_TYPE_Q4_K}) {
+        for (int64_t k : {256, 512, 1024, 2048, 4096}) {
+            for (int n_used : {16, 100, 3000}) {
+                test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 5000, n_used, true, 1, 1, k));
+            }
+            test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 300, 77, true, 1, 1, k, 0, true, true));
+            test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 300, 77, true, 1, 2, k));
+        }
+    }
+
     for (int scale_gran : {1, 2}) {
         for (ggml_type type : {GGML_TYPE_F32, GGML_TYPE_F8_E4M3}) {
             test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 1, 1, false, 32, 4, 32, 0, false, false, scale_gran));

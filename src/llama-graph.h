@@ -24,6 +24,7 @@ struct llama_prec_policy;
 struct llama_hadamard;
 
 class llama_moe_cache;
+class llama_draft_vocab;
 struct llama_weight_scales;
 
 struct llama_memory_context_i;
@@ -904,6 +905,7 @@ struct llm_graph_params {
     const llama_memory_context_i * mctx;
     const llama_cross            * cross;
     const llama_moe_cache        * moe_cache;
+    const llama_draft_vocab      * draft_vocab;
 
     ggml_tensor * layer_inp_dev = nullptr; // own layer input device buffer (write)
     ggml_tensor * layer_inp_src = nullptr; // ctx_other's layer input device buffer (read)
@@ -1078,6 +1080,7 @@ public:
     ggml_tensor * t_inp_tokens  = nullptr;
     ggml_tensor * t_inp_embd    = nullptr; // [n_embd_inp, n_tokens]
     ggml_tensor * t_logits      = nullptr;
+    ggml_tensor * t_logits_ids  = nullptr; // I32 [t_logits->ne[0]], the tokens of the logits if they are not the whole vocabulary
     ggml_tensor * t_embd        = nullptr;
     ggml_tensor * t_embd_pooled = nullptr;
     ggml_tensor * t_embd_span   = nullptr; // [n_embd_out or 1, n_pooled], one row per span
@@ -1188,6 +1191,7 @@ struct llm_graph_context {
     const llama_memory_context_i * mctx;
     const llama_cross            * cross;
     const llama_moe_cache        * moe_cache;
+    const llama_draft_vocab      * draft_vocab;
 
     // built with the experts that a MoE layer reads from its cache, so that the device computes it while the host computes the others
     // set before build_moe_ffn, nullptr if none
@@ -1232,6 +1236,11 @@ struct llm_graph_context {
     ggml_tensor * build_cvec(
              ggml_tensor * cur,
                      int   il) const;
+
+    // the logits of a draft model, only of the tokens in draft_vocab if it is set and the samplers run on the device
+    ggml_tensor * build_draft_head(
+              ggml_tensor * w,
+              ggml_tensor * cur) const;
 
     // apply the activation-side transform of a Hadamard-folded weight, if any
     ggml_tensor * build_hadamard_input(

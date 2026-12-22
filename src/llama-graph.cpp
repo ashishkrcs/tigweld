@@ -3,6 +3,7 @@
 #include "llama-impl.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
+#include "llama-draft-vocab.h"
 #include "llama-batch.h"
 #include "llama-cparams.h"
 #include "llama-sampler.h"
@@ -1631,6 +1632,7 @@ void llm_graph_result::reset() {
     t_inp_tokens  = nullptr;
     t_inp_embd    = nullptr;
     t_logits      = nullptr;
+    t_logits_ids  = nullptr;
     t_embd        = nullptr;
     t_embd_pooled = nullptr;
     t_embd_span   = nullptr;
@@ -1806,6 +1808,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     mctx             (params.mctx),
     cross            (params.cross),
     moe_cache        (params.moe_cache),
+    draft_vocab      (params.draft_vocab),
     hdmd             (model.hdmd.rot.empty() ? nullptr : &model.hdmd),
     layer_inp_dev    (params.layer_inp_dev),
     layer_inp_src    (params.layer_inp_src),
@@ -1951,6 +1954,30 @@ ggml_tensor * llm_graph_context::build_lora_mm(
     }
 
     return res;
+}
+
+ggml_tensor * llm_graph_context::build_draft_head(
+          ggml_tensor * w,
+          ggml_tensor * cur) const {
+    // the logits of the whole vocabulary are needed when a sampler runs on the host
+    bool all = draft_vocab == nullptr || samplers.empty() || !loras->empty() || get_weight_scale(w) != nullptr || get_input_scale(w) != nullptr;
+    for (uint32_t i = 0; i < ubatch.n_tokens && !all; ++i) {
+        for (int32_t j = 0; j < ubatch.n_seq_id[i] && ubatch.output[i]; ++j) {
+            all = all || samplers.find(ubatch.seq_id[i][j]) == samplers.end();
+        }
+    }
+    if (all || build_hadamard_input(w, cur) != cur) {
+        return build_lora_mm(w, cur);
+    }
+
+    // each row of the output matrix is an expert
+    ggml_tensor * ids  = draft_vocab->get_ids();
+    ggml_tensor * rows = ggml_reshape_3d(ctx0, w, w->ne[0], 1, w->ne[1]);
+    ggml_tensor * sel  = cur->ne[1] == 1 ? ids : ggml_repeat_4d(ctx0, ids, ids->ne[0], cur->ne[1], 1, 1);
+    ggml_tensor * res_mm = ggml_mul_mat_id(ctx0, rows, ggml_reshape_3d(ctx0, cur, cur->ne[0], 1, cur->ne[1]), sel);
+    res->t_logits_ids = ids;
+
+    return ggml_reshape_2d(ctx0, res_mm, ids->ne[0], cur->ne[1]);
 }
 
 llm_graph_amax_src1 llm_graph_context::build_amax_src1_f16(
@@ -4896,7 +4923,7 @@ void llm_graph_context::build_sampling() const {
                 /*.logits       =*/ logits_seq,
                 /*.probs        =*/ nullptr,
                 /*.sampled      =*/ nullptr,
-                /*.candidates   =*/ nullptr,
+                /*.candidates   =*/ res->t_logits_ids,
             };
 
             assert(sampler->iface->backend_apply);

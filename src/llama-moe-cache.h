@@ -114,6 +114,9 @@ public:
     // issue the queued uploads, so that the reads of all of them are pipelined with their uploads
     void flush_uploads(ggml_backend_t backend);
 
+    // the thread that computed a graph can use all CPUs again
+    static void graph_end();
+
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
 
     // borrowing: each device caches its last layers in the part of its compute buffer that only the large ubatches use

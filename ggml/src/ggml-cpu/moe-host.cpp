@@ -105,6 +105,30 @@ struct cpu_domains {
     }
 };
 
+// the core that the op pinned this thread to, and the CPUs it could use before
+struct thread_place {
+    int core = -1;
+#if defined(__linux__)
+    cpu_set_t before;
+    void save() {
+        if (core < 0 && pthread_getaffinity_np(pthread_self(), sizeof(before), &before) != 0) {
+            CPU_ZERO(&before);
+        }
+    }
+    void restore() {
+        if (core >= 0 && CPU_COUNT(&before) > 0) {
+            pthread_setaffinity_np(pthread_self(), sizeof(before), &before);
+        }
+        core = -1;
+    }
+#else
+    void save() {}
+    void restore() { core = -1; }
+#endif
+};
+
+static thread_local thread_place this_thread_place;
+
 // threads that read experts into the L3 cache of the cores that will compute them, while the other threads wait for the device
 struct expert_reader {
     const cpu_domains & dom;
@@ -382,6 +406,10 @@ bool ggml_cpu_moe_experts_supported(const ggml_tensor * gate, const ggml_tensor 
         ggml_are_same_shape(gate, up) && gate->ne[1] == down->ne[0] && gate->ne[0] == down->ne[1];
 }
 
+void ggml_cpu_moe_unpin_thread(void) {
+    this_thread_place.restore();
+}
+
 void ggml_cpu_moe_experts(ggml_tensor * dst, int ith, int nth, void * userdata) {
     auto & st = *(ggml_cpu_moe_state *) userdata;
 
@@ -406,9 +434,10 @@ void ggml_cpu_moe_experts(ggml_tensor * dst, int ith, int nth, void * userdata) 
     if (st.reader && nth == (int) st.dom.cores.size() && n_embd % (16*st.dom.n_domains) == 0 && n_ff % (8*st.dom.n_domains) == 0) {
         n_dom = st.dom.n_domains;
         dom   = st.dom.cores[ith].l3;
-        static thread_local int pinned = -1;
-        if (pinned != ith) {
-            pinned = ith;
+        thread_place & tp = this_thread_place;
+        if (tp.core != ith) {
+            tp.save();
+            tp.core = ith;
             cpu_domains::pin(st.dom.cores[ith], false);
         }
     }

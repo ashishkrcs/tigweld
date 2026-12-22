@@ -149,6 +149,8 @@ extern "C" {
     GGML_BACKEND_API void    ggml_cpu_moe_state_start_read(struct ggml_cpu_moe_state * state);
     GGML_BACKEND_API void    ggml_cpu_moe_state_stop_read (struct ggml_cpu_moe_state * state);
     GGML_BACKEND_API int64_t ggml_cpu_moe_state_bytes_read(const struct ggml_cpu_moe_state * state);
+    // with readers the op pins its threads; the thread that computes graphs calls this after a graph, so that the threads it creates later are free
+    GGML_BACKEND_API void    ggml_cpu_moe_unpin_thread(void);
     GGML_BACKEND_API bool ggml_cpu_moe_experts_supported(const struct ggml_tensor * gate, const struct ggml_tensor * up, const struct ggml_tensor * down);
     GGML_BACKEND_API void ggml_cpu_moe_experts(struct ggml_tensor * dst, int ith, int nth, void * userdata);
 

@@ -748,7 +748,7 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 
-    cur = build_lora_mm(model.output, cur);
+    cur = build_draft_head(model.output, cur);
     cb(cur, "result_output", -1);
     res->t_logits = cur;
 }
