@@ -2579,6 +2579,38 @@ struct test_mul_mat_id_shared : public test_case {
     }
 };
 
+// gate and up of the experts with the glu, the experts of a token have the same src1 row
+struct test_mul_mat_id_swiglu : public test_case {
+    const ggml_type type;
+    const int64_t n;
+    const bool skip; // set some ids to a negative value
+    const ggml_type type_dst;
+
+    test_mul_mat_id_swiglu(ggml_type type, int64_t n, bool skip, ggml_type type_dst) : type(type), n(n), skip(skip), type_dst(type_dst) {}
+
+    std::string vars() override { return VARS_TO_STR4(type, n, skip, type_dst); }
+    std::string op_desc(ggml_tensor *) override { return "MUL_MAT_ID_SWIGLU"; }
+    bool run_whole_graph() override { return true; }
+    double max_nmse_err() override { return 5e-4; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * input = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 2048, 1, n);
+        ggml_tensor * ids   = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 12, n);
+        ggml_set_name(ids, "ids");
+        ids = ggml_view_2d(ctx, ids, 8, n, ids->nb[1], 0);
+        ggml_tensor * up   = ggml_new_tensor_3d(ctx, type, 2048, 512, 12);
+        ggml_tensor * gate = ggml_new_tensor_3d(ctx, type, 2048, 512, 12);
+        ggml_set_compute_type(ctx, type_dst);
+        ggml_tensor * out = ggml_swiglu_split(ctx, ggml_mul_mat_id(ctx, gate, input, ids), ggml_mul_mat_id(ctx, up, input, ids));
+        ggml_set_compute_type(ctx, GGML_TYPE_F32);
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        init_mul_mat_id_tensors(ctx, 12, skip);
+    }
+};
+
 // top_k over rows like log-probabilities: distinct negative values, fewer
 // than k +inf (none for k = 1, so the expected indices are unique) and many
 // -inf (masked tokens)
@@ -4778,6 +4810,14 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         }
     }
     test_cases.emplace_back(new test_mul_mat_id_fusion(GGML_TYPE_F16, GGML_TYPE_F32, 16, 16, false, 32, 32, 32, 3, false, true));
+    for (ggml_type type : {GGML_TYPE_Q2_K, GGML_TYPE_Q3_K}) {
+        for (int n : {2, 3, 4, 5}) {
+            for (bool skip : {false, true}) {
+                test_cases.emplace_back(new test_mul_mat_id_swiglu(type, n, skip, GGML_TYPE_F32));
+                test_cases.emplace_back(new test_mul_mat_id_swiglu(type, n, skip, GGML_TYPE_BF16));
+            }
+        }
+    }
 
     for (int bs : {1, 4, 512}) {
         for (ggml_type type_a : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_Q4_0, GGML_TYPE_Q4_K}) {

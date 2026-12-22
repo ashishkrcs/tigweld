@@ -11,6 +11,8 @@
 #include "unary.cuh"
 #include "vecdotq.cuh"
 #include "mmvq-few.cuh"
+#include "mmvq-front.cuh"
+#include "mmvq-moe.cuh"
 
 #include <algorithm>
 #include <cstdint>
@@ -1346,9 +1348,88 @@ static void mul_mat_vec_q_moe_launch_rows(
     }
 }
 
+template <ggml_type type, int ncols, bool fused, int nr, typename T>
+static void mul_mat_vec_q_moe_few_launch(const mmvq_moe_args & args, const ggml_cuda_kernel_launch_params & launch_params) {
+    switch (args.n_tokens) {
+        case 1:  ggml_cuda_kernel_launch(mul_mat_vec_q_moe_few<type, ncols, fused, 1, nr, T>, launch_params, args); break;
+        case 2:  ggml_cuda_kernel_launch(mul_mat_vec_q_moe_few<type, ncols, fused, 2, nr, T>, launch_params, args); break;
+        default: ggml_cuda_kernel_launch(mul_mat_vec_q_moe_few<type, ncols, fused, 4, nr, T>, launch_params, args); break;
+    }
+}
+
+// TIGWELD_MOE_FEW=1: the tokens with the same expert share its rows, returns false if the matmul needs the general kernel
+template <ggml_type type>
+static bool mul_mat_vec_q_moe_few_try(
+        const void * vx, const void * vy, const int32_t * ids, const ggml_cuda_mm_fusion_args_device & fusion, void * dst,
+        const ggml_type type_dst, const uint32_t ncols_x, const uint3 nchannels_y, const uint32_t nrows_x,
+        const uint32_t stride_row_x, const uint32_t stride_col_y, const uint32_t stride_col_dst,
+        const uint32_t stride_channel_x, const uint32_t stride_channel_y, const uint32_t stride_channel_dst,
+        const uint32_t ncols_dst, const uint32_t ids_stride, const int /*warp_size*/, const int nchannels_dst, cudaStream_t stream) {
+    static const bool enabled = [] {
+        const char * env = getenv("TIGWELD_MOE_FEW");
+        return env != nullptr && atoi(env) != 0;
+    }();
+    const auto & dev = ggml_cuda_info().devices[ggml_cuda_get_device()];
+    if (!enabled || dev.cc != GGML_CUDA_CC_TURING || ncols_dst > (uint32_t) MMVQ_MOE_TOKENS || nchannels_dst > MMVQ_MOE_SLOTS) {
+        return false;
+    }
+    if (fusion.shared_up || fusion.x_bias || fusion.gate_bias || fusion.x_scale || fusion.gate_scale || (type_dst != GGML_TYPE_F32 && type_dst != GGML_TYPE_BF16)) {
+        return false;
+    }
+    const bool wide = fusion.gate && fusion.glu_op == GGML_GLU_OP_SWIGLU && ncols_x == 2048;
+    if (!wide && (fusion.gate || ncols_x != 512)) {
+        return false;
+    }
+    const size_t bs = ggml_cuda_type_traits<type>::bs;
+    // the kernel reads ints and has 16 rows per unit of work or less
+    if (stride_row_x*QK_K != ncols_x || nrows_x % 16 != 0 || stride_channel_x*bs % sizeof(int) != 0 || (uintptr_t) vx % sizeof(int) != 0 || (uintptr_t) fusion.gate % sizeof(int) != 0) {
+        return false;
+    }
+    if (nchannels_y.z != 1 && nchannels_y.z != (uint32_t) nchannels_dst) {
+        return false;
+    }
+
+    mmvq_moe_args args;
+    args.x[0]             = (const char *) vx;
+    args.x[1]             = (const char *) fusion.gate;
+    args.y                = (const block_q8_1 *) vy;
+    args.ids              = ids;
+    args.dst              = dst;
+    args.stride_matrix    = stride_channel_x*bs;
+    args.nrows            = nrows_x;
+    args.n_slots          = nchannels_dst;
+    args.n_tokens         = ncols_dst;
+    args.ids_stride       = ids_stride;
+    args.stride_slot_y    = nchannels_y.z == 1 ? 0 : stride_channel_y;
+    args.stride_token_y   = stride_col_y;
+    args.stride_slot_dst  = stride_channel_dst;
+    args.stride_token_dst = stride_col_dst;
+
+    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(dim3(dev.nsm), dim3(MMVQ_MOE_THREADS), 0, stream);
+    const auto launch = [&](auto t) {
+        typedef decltype(t) T;
+        if (wide) {
+            mul_mat_vec_q_moe_few_launch<type, 2048, true, 2, T>(args, launch_params);
+        } else {
+            mul_mat_vec_q_moe_few_launch<type, 512, false, 8, T>(args, launch_params);
+        }
+    };
+    if (type_dst == GGML_TYPE_F32) {
+        launch(float{});
+    } else {
+        launch(nv_bfloat16{});
+    }
+    return true;
+}
+
 template <ggml_type type, typename... Args>
 static void mul_mat_vec_q_moe_launch(const void * vx, const void * vy, const int32_t * ids, const ggml_cuda_mm_fusion_args_device fusion, void * dst,
         const ggml_type type_dst, const uint32_t ncols_x, const uint3 nchannels_y, const uint32_t nrows_x, Args... args) {
+    if constexpr (type == GGML_TYPE_Q2_K || type == GGML_TYPE_Q3_K) {
+        if (mul_mat_vec_q_moe_few_try<type>(vx, vy, ids, fusion, dst, type_dst, ncols_x, nchannels_y, nrows_x, args...)) {
+            return;
+        }
+    }
     // rows of few blocks leave a warp little work next to its setup
     // a block reads all its rows, so only without a part of a block at the end
     if constexpr (ggml_cuda_type_traits<type>::qk == 256) {
@@ -1753,6 +1834,26 @@ static void mul_mat_vec_q_few_launch(
     // a block loads src1 once for its rows, but it needs enough blocks to fill the device
     const int rows_per_set = std::max(nr*32/lanes, nrows >= 4096 ? 16 : nwarps == 8 || nrows >= 2048 ? 8 : 4);
     const int rows_per_block = rows_per_set*nsets;
+
+    // TIGWELD_MMVQ_FRONT: one block per SM, bit 0 for rows of 4096 values, bit 1 for rows of 2048 values
+    if constexpr (type == GGML_TYPE_Q8_0 && ncols >= 2 && ncols <= 4 && (nwarps == 2 || nwarps == 4)) {
+        static const int front = [] {
+            const char * env = getenv("TIGWELD_MMVQ_FRONT");
+            return env != nullptr ? atoi(env) : 0;
+        }();
+        if (list == nullptr && (front & (nwarps == 4 ? 1 : 2))) {
+            constexpr int threads = 512;
+            constexpr int n_rows_block = threads/(lanes*nwarps); // rows side by side in a block
+            const int nblk = std::min(ggml_cuda_info().devices[ggml_cuda_get_device()].nsm, (nrows + n_rows_block - 1)/n_rows_block);
+            const int nk   = (nrows + nblk*n_rows_block - 1)/(nblk*n_rows_block);
+            const size_t smem = sizeof(float)*n_rows_block*nwarps*nk*mmvq_few_pow2(ncols);
+            if (smem <= 32*1024) {
+                ggml_cuda_kernel_launch(mul_mat_vec_q8_front<ncols, lanes, nwarps, 4, threads>, ggml_cuda_kernel_launch_params(dim3(nblk), dim3(threads), smem, stream),
+                    (const char *) vx, (const block_q8_1 *) vy, (float *) dst, nrows, (uint32_t) row_size, (uint32_t) stride_col_y, (uint32_t) stride_col_dst);
+                return;
+            }
+        }
+    }
 
     const dim3 block_nums((nrows + rows_per_block - 1)/rows_per_block, 1, 1);
     const dim3 block_dims(32, nwarps*nsets, 1);
