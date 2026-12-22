@@ -266,6 +266,19 @@ struct expert_reader {
 };
 
 struct ggml_cpu_moe_state {
+    struct pair { int32_t e; int32_t t; float w; }; // expert, token, weight
+
+    int64_t max_tokens = 0;
+    int64_t max_pairs  = 0;
+
+    // the pairs of an op with many of them, made by the first thread that comes
+    std::vector<pair>    pairs;
+    std::vector<int32_t> first;
+    int n_pairs = 0;
+    int n_exp   = 0;
+    alignas(64) std::atomic<int64_t> list_taken{0};
+    std::atomic<int64_t>             list_done{0};
+
     // the steps wait for their work, not for all the threads, so a thread can come late
     alignas(64) std::atomic<int64_t> next_x{0}; // the next input row to convert
     alignas(64) std::atomic<int64_t> done_x{0};
@@ -309,17 +322,19 @@ struct ggml_cpu_moe_state {
     }
 
     // the last thread that leaves resets the counters
-    void leave(int nth) {
+    void leave(int nth, int n_exp) {
         if (n_exit.fetch_add(1, std::memory_order_acq_rel) + 1 == nth) {
             next_x = 0;
             done_x = 0;
             done_e = 0;
+            list_taken = 0;
+            list_done  = 0;
             for (int d = 0; d < cpu_domains::max_domains; ++d) {
                 next_e[d].next.store(0, std::memory_order_relaxed);
                 next_d[d].next.store(0, std::memory_order_relaxed);
             }
-            for (auto & d : done_rows) {
-                d.store(0, std::memory_order_relaxed);
+            for (int i = 0; i < n_exp; ++i) {
+                done_rows[i].store(0, std::memory_order_relaxed);
             }
             n_exit.store(0, std::memory_order_release);
             // the memory is idle now
@@ -330,16 +345,23 @@ struct ggml_cpu_moe_state {
     }
 };
 
-static constexpr int ggml_cpu_moe_max_pairs = GGML_CPU_MOE_MAX_PAIRS;
+// up to this number of pairs each thread makes the list of its own on the stack
+static constexpr int ggml_cpu_moe_few_pairs = 256;
 
-ggml_cpu_moe_state * ggml_cpu_moe_state_new(int64_t n_embd, int64_t n_ff) {
+ggml_cpu_moe_state * ggml_cpu_moe_state_new(int64_t n_embd, int64_t n_ff, int64_t max_tokens, int64_t max_pairs) {
     auto * st = new ggml_cpu_moe_state;
+    st->max_tokens = max_tokens;
+    st->max_pairs  = max_pairs;
     // the types of the dot products are not larger than F32
-    st->done_rows = std::vector<std::atomic<int64_t>>(ggml_cpu_moe_max_pairs);
-    st->x   .resize(ggml_cpu_moe_max_pairs*(n_embd*sizeof(float) + 64) + 64);
-    st->mid .resize(ggml_cpu_moe_max_pairs*(n_ff*sizeof(float)   + 64) + 64);
-    st->gate.resize(ggml_cpu_moe_max_pairs*n_ff);
-    st->up  .resize(ggml_cpu_moe_max_pairs*n_ff);
+    st->done_rows = std::vector<std::atomic<int64_t>>(max_pairs);
+    st->x   .resize(max_tokens*(n_embd*sizeof(float) + 64) + 64);
+    st->mid .resize(max_pairs*(n_ff*sizeof(float)    + 64) + 64);
+    st->gate.resize(max_pairs*n_ff);
+    st->up  .resize(max_pairs*n_ff);
+    if (max_pairs > ggml_cpu_moe_few_pairs) {
+        st->pairs.resize(max_pairs);
+        st->first.resize(max_pairs + 1);
+    }
     return st;
 }
 
@@ -448,34 +470,74 @@ void ggml_cpu_moe_experts(ggml_tensor * dst, int ith, int nth, void * userdata) 
     GGML_ASSERT(ggml_is_contiguous(x) && ggml_is_contiguous(ids) && ggml_is_contiguous(weights) && ggml_is_contiguous(dst));
     GGML_ASSERT(x->type == GGML_TYPE_F32 && weights->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
 
-    // the tokens of each expert, every thread makes the same list
-    static constexpr int max_pairs = ggml_cpu_moe_max_pairs;
-    GGML_ASSERT(n_used*n_tokens <= max_pairs);
-    struct pair { int32_t e; int32_t t; float w; };
-    pair    pairs[max_pairs];
-    int32_t first[max_pairs + 1]; // the first pair of each expert
-    int     n_pairs = 0;
-    int     n_exp   = 0;
-    for (int64_t i = 0; i < n_used*n_tokens; ++i) {
-        const int32_t e = ((const int32_t *) map->data)[((const int32_t *) ids->data)[i]];
-        if (e >= 0) {
-            pairs[n_pairs++] = { e, (int32_t) (i/n_used), ((const float *) weights->data)[i] };
+    // the tokens of each expert
+    using pair = ggml_cpu_moe_state::pair;
+    const int64_t n_ids = n_used*n_tokens;
+    GGML_ASSERT(n_ids <= st.max_pairs && n_tokens <= st.max_tokens);
+    const auto expert_of = [&](int64_t i) { return ((const int32_t *) map->data)[((const int32_t *) ids->data)[i]]; };
+
+    pair    pairs_few[ggml_cpu_moe_few_pairs];
+    int32_t first_few[ggml_cpu_moe_few_pairs + 1]; // the first pair of each expert
+    const pair    * pairs = pairs_few;
+    const int32_t * first = first_few;
+    int n_pairs = 0;
+    int n_exp   = 0;
+    if (n_ids <= ggml_cpu_moe_few_pairs) {
+        // every thread makes the same list
+        for (int64_t i = 0; i < n_ids; ++i) {
+            const int32_t e = expert_of(i);
+            if (e >= 0) {
+                pairs_few[n_pairs++] = { e, (int32_t) (i/n_used), ((const float *) weights->data)[i] };
+            }
         }
+        std::sort(pairs_few, pairs_few + n_pairs, [](const pair & a, const pair & b) { return a.e != b.e ? a.e < b.e : a.t < b.t; });
+        for (int i = 0; i < n_pairs; ++i) {
+            if (i == 0 || pairs_few[i].e != pairs_few[i - 1].e) {
+                first_few[n_exp++] = i;
+            }
+        }
+        first_few[n_exp] = n_pairs;
+    } else {
+        if (st.list_taken.fetch_add(1, std::memory_order_relaxed) == 0) {
+            // counting sort, the tokens of an expert stay in order
+            const int64_t n_expert = ggml_nelements(map);
+            std::vector<int32_t> pos(n_expert + 1, 0);
+            for (int64_t i = 0; i < n_ids; ++i) {
+                const int32_t e = expert_of(i);
+                if (e >= 0) {
+                    pos[e + 1]++;
+                }
+            }
+            st.n_exp = 0;
+            for (int64_t e = 0; e < n_expert; ++e) {
+                if (pos[e + 1] > 0) {
+                    st.first[st.n_exp++] = pos[e];
+                }
+                pos[e + 1] += pos[e];
+            }
+            st.n_pairs = pos[n_expert];
+            st.first[st.n_exp] = st.n_pairs;
+            for (int64_t i = 0; i < n_ids; ++i) {
+                const int32_t e = expert_of(i);
+                if (e >= 0) {
+                    st.pairs[pos[e]++] = { e, (int32_t) (i/n_used), ((const float *) weights->data)[i] };
+                }
+            }
+            st.list_done.store(1, std::memory_order_release);
+        }
+        st.wait(st.list_done, 1);
+        pairs   = st.pairs.data();
+        first   = st.first.data();
+        n_pairs = st.n_pairs;
+        n_exp   = st.n_exp;
     }
     if (n_pairs == 0) {
         if (ith == 0) {
             memset(dst->data, 0, ggml_nbytes(dst));
         }
-        st.leave(nth);
+        st.leave(nth, 0);
         return;
     }
-    std::sort(pairs, pairs + n_pairs, [](const pair & a, const pair & b) { return a.e != b.e ? a.e < b.e : a.t < b.t; });
-    for (int i = 0; i < n_pairs; ++i) {
-        if (i == 0 || pairs[i].e != pairs[i - 1].e) {
-            first[n_exp++] = i;
-        }
-    }
-    first[n_exp] = n_pairs;
 
     const auto * tg = ggml_get_type_traits_cpu(gate->type);
     const auto * tu = ggml_get_type_traits_cpu(up->type);
@@ -547,5 +609,5 @@ void ggml_cpu_moe_experts(ggml_tensor * dst, int ith, int nth, void * userdata) 
             }
         }
     }
-    st.leave(nth);
+    st.leave(nth, n_exp);
 }

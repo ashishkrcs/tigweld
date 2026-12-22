@@ -13,6 +13,7 @@
 #include "ggml-opt.h"
 
 #include <array>
+#include <future>
 #include <map>
 #include <vector>
 
@@ -87,6 +88,8 @@ struct llama_context {
     float * get_logits();
     float * get_logits_ith(int32_t i);
     const struct llama_token_logit * get_logits_top_ith(int32_t i, int32_t k, size_t & n);
+
+    void prefetch_tokens(const llama_token * tokens, int32_t n_prev, int32_t n_tokens);
 
     float * get_embeddings();
     float * get_embeddings_ith(int32_t i);
@@ -387,6 +390,7 @@ private:
     llama_memory_params params_mem = {}; // kept to recreate the memory if auto flash attention resolves to disabled
     llama_moe_cache_ptr moe_cache;
     std::unique_ptr<llama_draft_vocab> draft_vocab; // of a draft context, nullptr if none
+    std::future<void> prefetching; // see llama_prefetch_tokens
 
     // decode output (2-dimensional array: [n_outputs][n_vocab])
     buffer_view<float> logits = {nullptr, 0};

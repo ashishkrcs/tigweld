@@ -1639,6 +1639,51 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
 //   mixed_n = (t[p]*m[0]) ^ ... ^ (t[p-n+1]*m[n-1]);  row = mixed_n % vocab[h] + offset[h]
 // The hash runs host-side because ggml has no int64 and no xor. EOS resets the window.
 
+// t[0] is the token, t[s] the token s positions before it, LLAMA_TOKEN_NULL if there is none
+static void qwen4exp_ple_rows(const llama_hparams & hparams, const llama_token * t, int32_t * rows) {
+    const int64_t n_gram   = hparams.ple_ngram_size;
+    const int64_t per_gram = hparams.ple_heads_per_ngram;
+    const int64_t eos      = hparams.ple_eos_token_id;
+
+    // an EOS in the window resets everything at or before it
+    // a missing predecessor (before the sequence start, or no cached cell) reads as EOS
+    // the EOS of the token itself does not cut its own context, as in the reference
+    int64_t ctx[LLAMA_MAX_PLE_NGRAM];
+    ctx[0] = t[0];
+    bool cut = false;
+    for (int64_t s = 1; s < n_gram; ++s) {
+        cut = cut || t[s] < 0 || t[s] == eos;
+        ctx[s] = cut ? eos : t[s];
+    }
+
+    for (int64_t n = 2; n <= n_gram; ++n) {
+        uint64_t mixed = (uint64_t) ctx[0] * hparams.ple_layer_multipliers[0];
+        for (int64_t j = 1; j < n; ++j) {
+            mixed ^= (uint64_t) ctx[j] * hparams.ple_layer_multipliers[j];
+        }
+        const int64_t base = (n - 2) * per_gram;
+        for (int64_t g = 0; g < per_gram; ++g) {
+            const int64_t h_i = base + g;
+            rows[h_i] = (int32_t) (mixed % hparams.ple_head_vocab_sizes[h_i] + hparams.ple_head_offsets[h_i]);
+        }
+    }
+}
+
+void llama_model_qwen4exp::prefetch_tokens(const llama_token * tokens, int32_t n_prev, int32_t n_tokens) const {
+    if (hparams.ple_n_heads == 0 || !can_prefetch.count(per_layer_tok_embd)) {
+        return;
+    }
+    std::vector<int32_t> idx((size_t) hparams.ple_n_heads * n_tokens);
+    llama_token t[LLAMA_MAX_PLE_NGRAM];
+    for (int32_t i = 0; i < n_tokens; ++i) {
+        for (int32_t s = 0; s < (int32_t) hparams.ple_ngram_size; ++s) {
+            t[s] = n_prev + i >= s ? tokens[n_prev + i - s] : LLAMA_TOKEN_NULL;
+        }
+        qwen4exp_ple_rows(hparams, t, idx.data() + (size_t) i * hparams.ple_n_heads);
+    }
+    llama_prefetch_rows(per_layer_tok_embd, idx.data(), idx.size());
+}
+
 class llm_graph_input_qwen4exp_ple : public llm_graph_input_i {
 public:
     llm_graph_input_qwen4exp_ple(const llama_model & model,
@@ -1680,8 +1725,6 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
     const int64_t n_tokens = ubatch->n_tokens;
     const int64_t n_gram   = hparams.ple_ngram_size;
     const int64_t n_heads  = hparams.ple_n_heads;
-    const int64_t per_gram = hparams.ple_heads_per_ngram;
-    const int64_t eos      = hparams.ple_eos_token_id;
     const int64_t n_prev   = n_gram - 1;
 
     std::vector<int32_t> idx(n_heads * n_tokens);
@@ -1709,31 +1752,13 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
     }
 
     for (int64_t i = 0; i < n_tokens; ++i) {
-        // an EOS in the window resets everything at or before it
-        // a missing predecessor (before the sequence start, or no cached cell) reads as EOS
-        // the EOS of the token itself does not cut its own context, as in the reference
-        std::vector<int64_t> ctx(n_gram);
-        ctx[0] = tok_of(i);
-        bool cut = false;
+        // prev[] is oldest-first, missing entries are LLAMA_TOKEN_NULL
+        llama_token t[LLAMA_MAX_PLE_NGRAM];
+        t[0] = tok_of(i);
         for (int64_t s = 1; s < n_gram; ++s) {
-            // predecessor s positions back; prev[] is oldest-first, missing entries are LLAMA_TOKEN_NULL
-            const llama_token t = cut ? LLAMA_TOKEN_NULL : prev[i*n_prev + (n_prev - s)];
-            cut = cut || t < 0 || t == eos;
-            ctx[s] = cut ? eos : t;
+            t[s] = prev[i*n_prev + (n_prev - s)];
         }
-
-        for (int64_t n = 2; n <= n_gram; ++n) {
-            uint64_t mixed = (uint64_t) ctx[0] * hparams.ple_layer_multipliers[0];
-            for (int64_t j = 1; j < n; ++j) {
-                mixed ^= (uint64_t) ctx[j] * hparams.ple_layer_multipliers[j];
-            }
-            const int64_t base = (n - 2) * per_gram;
-            for (int64_t g = 0; g < per_gram; ++g) {
-                const int64_t h_i = base + g;
-                idx[i * n_heads + h_i] =
-                    (int32_t) (mixed % hparams.ple_head_vocab_sizes[h_i] + hparams.ple_head_offsets[h_i]);
-            }
-        }
+        qwen4exp_ple_rows(hparams, t, idx.data() + i*n_heads);
     }
 
     {

@@ -1463,6 +1463,21 @@ void llama_context::logits_top_release() {
     logits_top.t = nullptr;
 }
 
+void llama_context::prefetch_tokens(const llama_token * tokens, int32_t n_prev, int32_t n_tokens) {
+    static const bool enabled = getenv("TIGWELD_PLE_AHEAD") != nullptr && atoi(getenv("TIGWELD_PLE_AHEAD")) != 0;
+    if (!enabled || n_tokens <= 0) {
+        return;
+    }
+    try {
+        // replacing the future waits for the reads before
+        prefetching = std::async(std::launch::async, [this, n_prev, n_tokens, toks = std::vector<llama_token>(tokens, tokens + n_prev + n_tokens)] {
+            model.prefetch_tokens(toks.data(), n_prev, n_tokens);
+        });
+    } catch (const std::system_error &) {
+        // no thread, the batch reads its rows itself
+    }
+}
+
 const llama_token_logit * llama_context::get_logits_top_ith(int32_t i, int32_t k, size_t & n) {
     auto & lt = logits_top;
     if (lt.n_rows == 0 || k > lt.k || !output_swaps.empty()) {
@@ -2288,7 +2303,12 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     // large ubatches use the main scheduler with the plan of the reserved graph: a plan made for a part of an ubatch can need more memory
     // the others use the scheduler of their arena, which shares the compute buffers of the main one
     // the banks of the MoE cache in the compute buffer belong to the graphs of the main scheduler
-    bool on_main = !gf_res_scheds || ubatch.n_tokens >= std::min(cparams.n_ubatch, 32u) || (moe_cache && moe_cache->borrow_active());
+    uint32_t n_main = 32;
+    if (moe_cache_elastic() != nullptr && moe_cache_elastic()->elastic_max_tokens() > n_main) {
+        n_main = moe_cache_elastic()->elastic_max_tokens() + 1; // these graphs copy no experts, so they are not like the reserved one
+    }
+    n_main = std::min(cparams.n_ubatch, n_main);
+    bool on_main = !gf_res_scheds || ubatch.n_tokens >= n_main || (moe_cache && moe_cache->borrow_active());
 
     if (!on_main && !arena.sched) {
         // the graphs of the schedulers that share the compute buffers are ordered by the backends, which are the same
@@ -2388,6 +2408,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     if (auto * cache = moe_cache_elastic()) {
         // the training graphs use the compute buffer without this call
         cache->elastic_compute(arena.range.base != nullptr && !cparams.training ? &arena.range : nullptr, ubatch.n_tokens);
+        if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && !sched_child && !cparams.training) {
+            cache->stream_begin(ubatch.n_tokens);
+        }
     }
 
     if (draft_vocab && ubatch.token != nullptr) {
@@ -5542,6 +5565,10 @@ float * llama_get_sampled_probs_ith(llama_context * ctx, int32_t i) {
     ctx->synchronize();
 
     return ctx->get_sampled_probs_ith(i);
+}
+
+void llama_prefetch_tokens(llama_context * ctx, const llama_token * tokens, int32_t n_prev, int32_t n_tokens) {
+    ctx->prefetch_tokens(tokens, n_prev, n_tokens);
 }
 
 const llama_token_logit * llama_get_logits_top_ith(llama_context * ctx, int32_t i, int32_t k, size_t * n) {

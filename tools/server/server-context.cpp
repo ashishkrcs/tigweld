@@ -5084,6 +5084,19 @@ private:
                         }
                     }
 
+                    // the next batch reads its rows of a lazy token table while the device works on this one
+                    if (const int32_t n_done = slot.prompt.n_tokens(); n_done < slot.task->n_tokens()) {
+                        const int32_t n_prev = std::min(n_done, 8);
+                        llama_tokens next;
+                        for (int32_t i = n_done - n_prev; i < std::min(n_done + n_batch, slot.task->n_tokens()); ++i) {
+                            if (i >= n_done && input_tokens[i] == LLAMA_TOKEN_NULL) {
+                                break;
+                            }
+                            next.push_back(input_tokens[i]);
+                        }
+                        llama_prefetch_tokens(ctx_tgt, next.data(), n_prev, (int32_t) next.size() - n_prev);
+                    }
+
                     // the number of tokens added to the batch for the current slot
                     const auto n_tokens_cur = batch.size() - n_tokens_prev;
 

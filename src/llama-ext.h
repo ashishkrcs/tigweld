@@ -234,6 +234,10 @@ LLAMA_API uint32_t llama_model_n_tokens_delay(const struct llama_model * model);
 // each sequence is paired with an unconditional one at n_seq_max / 2 + seq_id, in a unified KV cache
 LLAMA_API bool llama_model_classifier_free_guidance(const struct llama_model * model);
 
+// TIGWELD_PLE_AHEAD=1: start to read the rows of a lazy token table for a batch that comes later, does not wait for the reads
+// tokens holds n_prev tokens before the batch and the n_tokens tokens of the batch
+LLAMA_API void llama_prefetch_tokens(struct llama_context * ctx, const llama_token * tokens, int32_t n_prev, int32_t n_tokens);
+
 // TIGWELD_DEVICE_TOP_K=n: small batches get their largest logits from the device, the full logits stay there until llama_get_logits*() asks for them
 struct llama_token_logit {
     llama_token id;

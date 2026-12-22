@@ -9,6 +9,8 @@
 #include <stdexcept>
 #include <cerrno>
 #include <algorithm>
+#include <atomic>
+#include <thread>
 
 #ifdef __has_include
     #if __has_include(<unistd.h>)
@@ -1126,12 +1128,34 @@ void llama_prefetch(llama_memory_ranges mr) {
                 llama_format_win_err(GetLastError()).c_str());
     }
 #else
-    for (const auto & range : mr) {
-        // TODO: in a follow-up, use posix_madvise(.., POSIX_MADV_WILLNEED) to match the rest of this file
-        if (madvise(const_cast<void *>(range.addr), range.size, MADV_WILLNEED) != 0) {
-            LLAMA_LOG_WARN("llama_prefetch: madvise(MADV_WILLNEED) failed: %s\n", strerror(errno));
-            return;
+    std::atomic<int> err = 0;
+    auto advise = [&](size_t i0, size_t i1) {
+        for (size_t i = i0; i < i1 && err == 0; ++i) {
+            // TODO: in a follow-up, use posix_madvise(.., POSIX_MADV_WILLNEED) to match the rest of this file
+            if (madvise(const_cast<void *>(mr[i].addr), mr[i].size, MADV_WILLNEED) != 0) {
+                err = errno;
+            }
         }
+    };
+    // one thread cannot start random reads as fast as a NVMe drive serves them
+    static const bool ahead = getenv("TIGWELD_PLE_AHEAD") != nullptr && atoi(getenv("TIGWELD_PLE_AHEAD")) != 0;
+    const size_t n_threads = ahead && mr.size() >= 1024 ? 4 : 1;
+    std::vector<std::thread> threads;
+    size_t n_own = mr.size()/n_threads;
+    for (size_t t = n_threads - 1; t > 0; --t) {
+        try {
+            threads.emplace_back(advise, mr.size()*t/n_threads, mr.size()*(t + 1)/n_threads);
+        } catch (const std::system_error &) {
+            n_own = mr.size()*(t + 1)/n_threads; // no more threads, do the rest here
+            break;
+        }
+    }
+    advise(0, n_own);
+    for (auto & t : threads) {
+        t.join();
+    }
+    if (err != 0) {
+        LLAMA_LOG_WARN("llama_prefetch: madvise(MADV_WILLNEED) failed: %s\n", strerror(err));
     }
 #endif
 #else

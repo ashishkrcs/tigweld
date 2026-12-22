@@ -1100,6 +1100,9 @@ struct llama_model {
     // graph size budget: max graph nodes per model tensor
     virtual uint32_t graph_nodes_per_tensor() const { return 8; }
 
+    // start to read what tokens[n_prev..n_prev + n_tokens) need from the disk, see llama_prefetch_tokens
+    virtual void prefetch_tokens(const llama_token * /*tokens*/, int32_t /*n_prev*/, int32_t /*n_tokens*/) const {}
+
     // apply Hadamard transform to the lightning indexer keys
     virtual bool lid_k_hdmd() const { return false; }
 

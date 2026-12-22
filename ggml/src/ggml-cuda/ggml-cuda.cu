@@ -4242,6 +4242,14 @@ static int64_t get_op_batch_size(const ggml_tensor * op) {
 static bool ggml_backend_cuda_device_offload_op(ggml_backend_dev_t dev, const ggml_tensor * op) {
     ggml_backend_cuda_device_context * dev_ctx = (ggml_backend_cuda_device_context *) dev->context;
 
+    if (op->op == GGML_OP_MUL_MAT_ID) {
+        // the MoE cache of libllama serves these batches
+        static const int64_t mid_batch = getenv("TIGWELD_MID_BATCH") ? std::min(atoi(getenv("TIGWELD_MID_BATCH")), 2048) : 0;
+        if (get_op_batch_size(op) <= mid_batch) {
+            return false;
+        }
+    }
+
     return get_op_batch_size(op) >= dev_ctx->op_offload_min_batch_size;
 }
 

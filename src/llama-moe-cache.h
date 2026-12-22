@@ -68,7 +68,8 @@ public:
 
     // the experts of w in the cache of the device of layer il, nullptr if w is not cached there
     // for borrowed layers, the banks of the graph being built, nullptr if it has none
-    ggml_tensor * get_experts(const ggml_tensor * w, int32_t il) const;
+    // n_tokens: of the ubatch, the large ones can read the experts from another place
+    ggml_tensor * get_experts(const ggml_tensor * w, int32_t il, int64_t n_tokens) const;
 
     // the experts of w in the caches of all devices
     std::vector<ggml_tensor *> get_experts_all(const ggml_tensor * w) const;
@@ -158,6 +159,9 @@ public:
     // the experts can stay in the compute buffer while a graph of n_tokens tokens runs
     static bool elastic_small(uint32_t n_tokens);
 
+    // the largest ubatch that reads its experts from the pools, and from the host experts on the CPU
+    uint32_t elastic_max_tokens() const;
+
     // a tensor of the owner with one row per cell, the owner uses all of it until the first elastic_use
     void elastic_add(const void * owner, ggml_tensor * t);
 
@@ -166,6 +170,9 @@ public:
 
     // the compute buffer for a graph of n_tokens tokens that is about to run, nullptr before the buffer can be allocated again
     void elastic_compute(const ggml_gallocr_graph_range * range, uint32_t n_tokens);
+
+    // upload the first layers for the graph of an ubatch of n_tokens tokens that starts now, if it streams its experts (see TIGWELD_STREAM)
+    void stream_begin(uint32_t n_tokens);
 
 private:
     struct impl;
