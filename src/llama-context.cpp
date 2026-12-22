@@ -2285,10 +2285,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
     auto & arena = get_gf_res_prev(graph_params(nullptr, ubatch, mctx, gtype, nullptr));
 
-    // full ubatches use the main scheduler, the others the scheduler of their arena, which shares the compute buffers
-    // of the main one
+    // large ubatches use the main scheduler with the plan of the reserved graph: a plan made for a part of an ubatch can need more memory
+    // the others use the scheduler of their arena, which shares the compute buffers of the main one
     // the banks of the MoE cache in the compute buffer belong to the graphs of the main scheduler
-    bool on_main = !gf_res_scheds || ubatch.n_tokens >= cparams.n_ubatch || (moe_cache && moe_cache->borrow_active());
+    bool on_main = !gf_res_scheds || ubatch.n_tokens >= std::min(cparams.n_ubatch, 32u) || (moe_cache && moe_cache->borrow_active());
 
     if (!on_main && !arena.sched) {
         // the graphs of the schedulers that share the compute buffers are ordered by the backends, which are the same
