@@ -167,6 +167,7 @@ struct ggml_cuda_internal_async;
 enum ggml_cuda_convert_param {
     GGML_CUDA_CONVERT_PARAM_NROWS = 0, // rows written in the current graph_compute call, 0: none
     GGML_CUDA_CONVERT_PARAM_TYPE  = 1, // ggml_type of the rows
+    GGML_CUDA_CONVERT_PARAM_NE0   = 2, // values per row, 0: as the producer
 };
 
 // the convert scratch of a producer, or nullptr; only the MUL of a fused RMS_NORM -> MUL has one
@@ -197,9 +198,33 @@ struct ggml_backend_cuda_context {
     // [TAG_CONVERT_SCRATCH] convert scratches written in the current graph_compute call
     std::vector<ggml_tensor *> convert_written;
 
+    // TIGWELD_Q8_SHARE: tensor -> the scratch for its q8_1 rows, for all matmuls of the graph that read it. Their extra points to the scratch.
+    std::unordered_map<const ggml_tensor *, ggml_tensor *> convert_links;
+
+    void convert_links_init(const ggml_cgraph * cgraph) {
+        convert_links.clear();
+        for (int i = 0; i < cgraph->n_nodes; ++i) {
+            const ggml_tensor * node = cgraph->nodes[i];
+            if ((node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) && node->extra != nullptr) {
+                ggml_tensor * scratch = (ggml_tensor *) node->extra;
+                convert_links[(const ggml_tensor *) scratch->extra] = scratch;
+            }
+        }
+    }
+
+    // the scratch for the q8_1 rows of t, the caller checks the size
+    ggml_tensor * convert_link(const ggml_tensor * t) const {
+        if (convert_links.empty() || curr_stream_no != 0) {
+            return nullptr;
+        }
+        const auto it = convert_links.find(t);
+        return it != convert_links.end() ? it->second : nullptr;
+    }
+
     // at the producer: nrows rows of type were written to the scratch
-    void convert_scratch_set(ggml_tensor * scratch, const int64_t nrows, const ggml_type type) {
+    void convert_scratch_set(ggml_tensor * scratch, const int64_t nrows, const ggml_type type, const int64_t ne0 = 0) {
         GGML_ASSERT(nrows > 0 && nrows <= INT32_MAX);
+        ggml_set_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_NE0,   (int32_t) ne0);
         ggml_set_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_NROWS, (int32_t) nrows);
         ggml_set_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_TYPE,  (int32_t) type);
         convert_written.push_back(scratch);

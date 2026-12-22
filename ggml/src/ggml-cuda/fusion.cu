@@ -1,6 +1,7 @@
 #include "common-arch.cuh"
 #include "common-context.cuh"
 #include "fusion.cuh"
+#include "q8-share.cuh"
 #include "graph.cuh"
 #include "binbcast.cuh"
 #include "dsv4-hc.cuh"
@@ -2100,6 +2101,9 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
         return n;
     }
+    if (int n = ggml_cuda_try_fuse_q8_share(cuda_ctx, cgraph, i)) {
+        return n;
+    }
 
     ggml_tensor * node = cgraph->nodes[i];
 
@@ -2832,19 +2836,36 @@ const void * ggml_cuda_convert_lookup(const ggml_backend_cuda_context & ctx, con
     }
 
     const ggml_tensor * producer = ggml_cuda_convert_producer(src1);
-    const ggml_tensor * scratch  = ggml_cuda_convert_scratch(producer);
+    const ggml_tensor * link     = ctx.convert_link(producer);
+    const ggml_tensor * scratch  = link != nullptr ? link : ggml_cuda_convert_scratch(producer);
     if (scratch == nullptr || producer->type != src1->type || producer->data != src1->data ||
-            ggml_nelements(producer) != ggml_nelements(src1) || producer->ne[0] != src1->ne[0]) {
+            ggml_nelements(producer) != ggml_nelements(src1)) {
         return nullptr;
     }
 
     // written in the current graph_compute call, for all rows of src1
-    if (ggml_get_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_NROWS) != ggml_nrows(src1) ||
-            ggml_get_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_TYPE) != type) {
+    const int64_t nrows = ggml_get_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_NROWS);
+    const int64_t ne0   = ggml_get_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_NE0) > 0 ?
+        ggml_get_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_NE0) : producer->ne[0];
+    if (nrows*ne0 != ggml_nelements(src1) || ggml_get_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_TYPE) != type) {
+        return nullptr;
+    }
+    // rows without padding have the same layout for each row length
+    if (ne0 != src1->ne[0] && (ne0 % MATRIX_ROW_PADDING != 0 || src1->ne[0] % MATRIX_ROW_PADDING != 0)) {
         return nullptr;
     }
 
     return scratch->data;
+}
+
+ggml_tensor * ggml_cuda_convert_link_src1(const ggml_backend_cuda_context & ctx, const ggml_tensor * src1) {
+    const ggml_tensor * producer = ggml_cuda_convert_producer(src1);
+    if (!ggml_is_contiguous(src1) || producer->type != src1->type || producer->data != src1->data || ggml_nelements(producer) != ggml_nelements(src1)) {
+        return nullptr;
+    }
+    ggml_tensor * scratch = ctx.convert_link(producer);
+    const size_t  nbytes  = GGML_PAD(src1->ne[0], MATRIX_ROW_PADDING)/QK8_1*sizeof(block_q8_1)*ggml_nrows(src1);
+    return scratch != nullptr && nbytes <= ggml_nbytes(scratch) ? scratch : nullptr;
 }
 
 // A fused kernel at node j can write the dst of later nodes (bias, GLU, shared expert) while it reads src1.
@@ -2878,6 +2899,11 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
         const char * env = getenv("GGML_CUDA_CONVERT_SCRATCH");
         return env == nullptr || atoi(env) != 0;
     }();
+
+    if (enabled && ggml_cuda_q8_share_enabled()) {
+        ggml_cuda_q8_share_add_scratch(cgraph, params);
+        return;
+    }
 
     // producers: the MUL of a fused RMS_NORM -> MUL, it writes q8_1 rows for MMVQ
     struct producer_info {

@@ -997,7 +997,8 @@ void ggml_cuda_op_rms_norm_fused(ggml_backend_cuda_context & ctx, ggml_tensor * 
     const int mul_nsamples  = mul_src->ne[3];
 
     // [TAG_CONVERT_SCRATCH] also write the q8_1 rows for the matmuls linked by graph_optimize
-    ggml_tensor * scratch = ggml_cuda_convert_scratch(mul_tensor);
+    ggml_tensor * link    = ctx.convert_link(mul_tensor);
+    ggml_tensor * scratch = link != nullptr ? link : ggml_cuda_convert_scratch(mul_tensor);
     if (scratch != nullptr && ctx.curr_stream_no == 0) {
         const int64_t nrows = ne01*ne02*ne03;
 

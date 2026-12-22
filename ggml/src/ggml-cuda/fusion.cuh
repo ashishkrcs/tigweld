@@ -37,3 +37,6 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
 
 // [TAG_CONVERT_SCRATCH] the rows of src1 as type, written by its producer in this evaluation, or nullptr
 const void * ggml_cuda_convert_lookup(const ggml_backend_cuda_context & ctx, const ggml_tensor * src1, ggml_type type);
+
+// [TAG_CONVERT_SCRATCH] the scratch that the first matmul that reads src1 fills for the others, or nullptr
+ggml_tensor * ggml_cuda_convert_link_src1(const ggml_backend_cuda_context & ctx, const ggml_tensor * src1);

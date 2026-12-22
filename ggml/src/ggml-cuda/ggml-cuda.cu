@@ -43,6 +43,7 @@
 #include "ggml-cuda/pad.cuh"
 #include "ggml-cuda/pool2d.cuh"
 #include "ggml-cuda/pool1d.cuh"
+#include "ggml-cuda/q8-share.cuh"
 #include "ggml-cuda/rope.cuh"
 #include "ggml-cuda/roll.cuh"
 #include "ggml-cuda/scale.cuh"
@@ -2090,7 +2091,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
                     ggml_cuda_op_geglu(ctx, dst);
                     break;
                 case GGML_GLU_OP_SWIGLU:
-                    ggml_cuda_op_swiglu(ctx, dst);
+                    if (!ggml_cuda_op_swiglu_q8(ctx, dst)) {
+                        ggml_cuda_op_swiglu(ctx, dst);
+                    }
                     break;
                 case GGML_GLU_OP_SWIGLU_OAI:
                     ggml_cuda_op_swiglu_oai(ctx, dst);
@@ -2275,7 +2278,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             ggml_cuda_op_dsv4_hc_comb(ctx, dst);
             break;
         case GGML_OP_DSV4_HC_PRE:
-            ggml_cuda_op_dsv4_hc_pre(ctx, dst);
+            if (!ggml_cuda_op_dsv4_hc_pre_q8(ctx, dst)) {
+                ggml_cuda_op_dsv4_hc_pre(ctx, dst);
+            }
             break;
         case GGML_OP_DSV4_HC_POST:
             ggml_cuda_op_dsv4_hc_post(ctx, dst);
@@ -2572,6 +2577,9 @@ static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx
         if (const ggml_tensor * scratch = ggml_cuda_convert_scratch(cgraph->nodes[i])) {
             prop.extra_data = scratch->data;
         }
+        if (ggml_cuda_q8_share_enabled() && (cgraph->nodes[i]->op == GGML_OP_MUL_MAT || cgraph->nodes[i]->op == GGML_OP_MUL_MAT_ID) && cgraph->nodes[i]->extra != nullptr) {
+            prop.extra_data = ((const ggml_tensor *) cgraph->nodes[i]->extra)->data;
+        }
 
         for (int j = 0; j < GGML_MAX_SRC; ++j) {
             if (cgraph->nodes[i]->src[j]) {
@@ -2799,6 +2807,10 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 }
             } else {
                 stream_ctx.concurrent_events.clear();
+            }
+
+            if (ggml_cuda_q8_share_enabled()) {
+                cuda_ctx->convert_links_init(cgraph);
             }
 
             for (int i = 0; i < cgraph->n_nodes; i++) {

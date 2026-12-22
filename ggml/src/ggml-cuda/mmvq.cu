@@ -1929,12 +1929,20 @@ void ggml_cuda_mul_mat_vec_q(
     const void * src1_q8_1_d = ggml_cuda_convert_lookup(ctx, src1, GGML_TYPE_Q8_1);
     ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool());
     if (src1_q8_1_d == nullptr) {
-        src1_q8_1.alloc(ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1)/QK8_1);
+        ggml_tensor * scratch = ggml_cuda_convert_link_src1(ctx, src1);
+        if (scratch == nullptr) {
+            src1_q8_1.alloc(ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1)/QK8_1);
+        }
         const int64_t s11 = src1->nb[1] / ts_src1;
         const int64_t s12 = src1->nb[2] / ts_src1;
         const int64_t s13 = src1->nb[3] / ts_src1;
-        quantize_row_q8_1_cuda(src1->data, src1->type, src1_q8_1.get(), ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
-        src1_q8_1_d = src1_q8_1.get();
+        void * q8_d = scratch != nullptr ? scratch->data : src1_q8_1.get();
+        quantize_row_q8_1_cuda(src1->data, src1->type, q8_d, ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
+        src1_q8_1_d = q8_d;
+        if (scratch != nullptr) {
+            // the other matmuls that read src1 take the same rows
+            ctx.convert_scratch_set(scratch, ne11*ne12*ne13, GGML_TYPE_Q8_1, ne10);
+        }
     }
 
     const int64_t s01 = src0->nb[1] / ts_src0;
