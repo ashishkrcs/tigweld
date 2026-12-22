@@ -272,7 +272,24 @@ struct ggml_backend_cuda_context {
         return streams[device][stream];
     }
 
-    cudaStream_t stream() { return stream(device, curr_stream_no); }
+    // TIGWELD_COPY_MERGE: small copies that wait to run as one kernel, they are queued before the stream is used for anything else
+    struct small_copies {
+        static constexpr int MAX = 8;
+
+        int              n = 0;
+        uint32_t       * dst[MAX];
+        const uint32_t * src[MAX];
+        int              size[MAX]; // in words
+    } copies;
+
+    void copies_flush(); // in ggml-cuda.cu
+
+    cudaStream_t stream() {
+        if (copies.n > 0) {
+            copies_flush();
+        }
+        return stream(device, curr_stream_no);
+    }
 
     ggml_cuda_stream_context & stream_context() { return *concurrent_stream_context; }
 

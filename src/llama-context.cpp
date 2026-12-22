@@ -1021,10 +1021,12 @@ void llama_context::sched_sync_family() {
     llama_context * root = sched_child ? ctx_parent : this;
     if (root != this) {
         ggml_backend_sched_synchronize(root->sched.get());
+        root->logits_top_release();
     }
     for (llama_context * child : root->ctx_children) {
         if (child != this) {
             ggml_backend_sched_synchronize(child->sched.get());
+            child->logits_top_release();
         }
     }
 }
@@ -1411,7 +1413,86 @@ enum llama_pooling_type llama_context::pooling_type() const {
     return cparams.pooling_type;
 }
 
+bool llama_context::logits_top_start(ggml_backend_t backend, ggml_tensor * t, int64_t n_rows) {
+    auto & lt = logits_top;
+    if (lt.k < 0) {
+        const char * env = getenv("TIGWELD_DEVICE_TOP_K");
+        lt.k = env ? std::max(0, atoi(env)) : 0;
+        ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+        ggml_backend_buffer_type_t buft = dev ? ggml_backend_dev_host_buffer_type(dev) : nullptr;
+        if (lt.k > 0 && buft) {
+            lt.fn = (logits_top_data::fn_t) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "ggml_backend_cuda_logits_top");
+            lt.buf.reset(ggml_backend_buft_alloc_buffer(buft, lt.MAX_ROWS*lt.CAP*sizeof(llama_token_logit)));
+        }
+        if (!lt.fn || !lt.buf) {
+            lt.k = 0;
+        }
+    }
+    if (lt.k == 0 || n_rows > lt.MAX_ROWS || t->ne[1] != n_rows) {
+        return false;
+    }
+
+    // no graph writes here now, see logits_top_release
+    void * out = ggml_backend_buffer_get_base(lt.buf.get());
+    memset(out, 0xff, n_rows*lt.CAP*sizeof(llama_token_logit));
+    if (!lt.fn(backend, t, lt.k, lt.CAP, out)) {
+        return false;
+    }
+    lt.n_rows  = n_rows;
+    lt.read    = false;
+    lt.full    = false;
+    lt.backend = backend;
+    lt.t       = t;
+    return true;
+}
+
+void llama_context::logits_top_fetch() {
+    auto & lt = logits_top;
+    if (lt.t) {
+        ggml_backend_tensor_get_async(lt.backend, lt.t, logits.data, 0, lt.n_rows*model.vocab.n_tokens()*sizeof(float));
+        ggml_backend_synchronize(lt.backend);
+        lt.t    = nullptr;
+        lt.full = true;
+    }
+}
+
+void llama_context::logits_top_release() {
+    if (logits_top.t && !logits_top.read) {
+        logits_top_fetch();
+    }
+    logits_top.t = nullptr;
+}
+
+const llama_token_logit * llama_context::get_logits_top_ith(int32_t i, int32_t k, size_t & n) {
+    auto & lt = logits_top;
+    if (lt.n_rows == 0 || k > lt.k || !output_swaps.empty()) {
+        return nullptr;
+    }
+    int64_t row = -1;
+    try {
+        row = output_resolve_row(i);
+    } catch (const std::exception &) {
+        return nullptr;
+    }
+    if (row >= lt.n_rows) {
+        return nullptr;
+    }
+
+    const auto * res = (const llama_token_logit *) ggml_backend_buffer_get_base(lt.buf.get()) + row*lt.CAP;
+    n = 0;
+    while (n < (size_t) lt.CAP && res[n].id >= 0) {
+        ++n;
+    }
+    // too many values at the threshold, or NaN
+    if (n == (size_t) lt.CAP || n < (size_t) k) {
+        return nullptr;
+    }
+    lt.read = true;
+    return res;
+}
+
 float * llama_context::get_logits() {
+    logits_top_fetch();
     output_reorder();
 
     return logits.data;
@@ -1447,10 +1528,14 @@ int64_t llama_context::output_resolve_row(int32_t i) const {
 }
 
 float * llama_context::get_logits_ith(int32_t i) {
+    // the memory of the full logits was used for another graph
+    const bool lost = logits_top.n_rows > 0 && logits_top.t == nullptr && logits_top.read && !logits_top.full;
+
+    logits_top_fetch();
     output_reorder();
 
     try {
-        if (logits.data == nullptr) {
+        if (logits.data == nullptr || lost) {
             throw std::runtime_error("no logits");
         }
 
@@ -2777,6 +2862,15 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         return -2;
     };
 
+    // the logits of the last batch are not needed any more
+    if (logits_top.n_rows > 0) {
+        if (!logits_top.read) {
+            synchronize(); // the device can still write to the entries
+        }
+        logits_top.n_rows = 0;
+        logits_top.t      = nullptr;
+    }
+
     // start a new sampling transaction for this logical batch
     for (const auto & entry : sampling.samplers) {
         llama_sampler_backend_begin(entry.second);
@@ -2896,7 +2990,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
             float * logits_out = logits.data + n_outputs_prev*n_vocab;
 
-            if (n_outputs) {
+            // only if this is the whole batch, the memory of t_logits is used again by the next ubatch
+            const bool top = (int64_t) n_outputs == (int64_t) n_outputs_all && n_tokens_all <= logits_top.MAX_ROWS && logits_top_start(backend_res, t_logits, n_outputs);
+
+            if (n_outputs && !top) {
                 GGML_ASSERT( n_outputs_prev + n_outputs <= n_outputs_all);
                 GGML_ASSERT((n_outputs_prev + n_outputs)*n_vocab <= (int64_t) logits.size);
                 ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));
@@ -3294,6 +3391,10 @@ bool llama_context::extract_layer_inputs(const llm_graph_result * res, size_t to
 }
 
 void llama_context::output_reorder() {
+    if (!output_swaps.empty()) {
+        logits_top_fetch();
+    }
+
     const uint64_t n_vocab     = model.vocab.n_tokens();
     const uint64_t n_embd      = model.hparams.n_embd;
     const uint64_t n_embd_out  = model.hparams.n_embd_out();
@@ -5434,6 +5535,12 @@ float * llama_get_sampled_probs_ith(llama_context * ctx, int32_t i) {
     ctx->synchronize();
 
     return ctx->get_sampled_probs_ith(i);
+}
+
+const llama_token_logit * llama_get_logits_top_ith(llama_context * ctx, int32_t i, int32_t k, size_t * n) {
+    ctx->synchronize();
+
+    return ctx->get_logits_top_ith(i, k, *n);
 }
 
 float * llama_get_sampled_logits_ith(llama_context * ctx, int32_t i) {

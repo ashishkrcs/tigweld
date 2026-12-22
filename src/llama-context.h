@@ -86,6 +86,7 @@ struct llama_context {
 
     float * get_logits();
     float * get_logits_ith(int32_t i);
+    const struct llama_token_logit * get_logits_top_ith(int32_t i, int32_t k, size_t & n);
 
     float * get_embeddings();
     float * get_embeddings_ith(int32_t i);
@@ -389,6 +390,30 @@ private:
 
     // decode output (2-dimensional array: [n_outputs][n_vocab])
     buffer_view<float> logits = {nullptr, 0};
+
+    // see llama_get_logits_top_ith
+    struct logits_top_data {
+        static constexpr int MAX_ROWS = 8;
+        static constexpr int CAP      = 256; // entries per row, unused ones have id -1
+
+        using fn_t = bool (*)(ggml_backend_t backend, const ggml_tensor * t, int k, int cap, void * out);
+
+        int                     k  = -1; // -1: not initialized, 0: not used
+        fn_t                    fn = nullptr;
+        ggml_backend_buffer_ptr buf;
+
+        int64_t n_rows = 0;     // rows of the last decode
+        bool    read   = false; // the entries were used, so nobody needs the full logits after the next graph
+        bool    full   = false; // the full logits are in host memory
+
+        // the full logits that are still on the device
+        ggml_backend_t backend = nullptr;
+        ggml_tensor  * t       = nullptr;
+    } logits_top;
+
+    bool logits_top_start(ggml_backend_t backend, ggml_tensor * t, int64_t n_rows); // false: copy the full logits
+    void logits_top_fetch();   // copy the full logits if they are still on the device
+    void logits_top_release(); // before the memory of the device is used for something else
 
     // embeddings output (2-dimensional array: [n_outputs][n_embd])
     // populated only when pooling_type == LLAMA_POOLING_TYPE_NONE

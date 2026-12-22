@@ -7,6 +7,8 @@
 
 #include "ggml.h"
 
+#include "../src/llama-ext.h" // staging API: llama_get_logits_top_ith
+
 #include <algorithm>
 #include <cctype>
 #include <climits>
@@ -226,6 +228,20 @@ struct common_sampler {
                 cur[i] = llama_token_data{sampled_ids[i], sampled_logits[i], 0.0f};
             }
         } else {
+            size_t n_top = 0;
+            if (const auto * top = first_top_k > 0 && !all_tokens ? llama_get_logits_top_ith(ctx, idx, first_top_k, &n_top) : nullptr) {
+                cur.resize(n_top);
+                for (size_t i = 0; i < n_top; ++i) {
+                    cur[i] = llama_token_data{top[i].id, top[i].logit, 0.0f};
+                }
+                // the order of common_top_k
+                std::sort(cur.begin(), cur.end(), [](const llama_token_data & a, const llama_token_data & b) {
+                    return a.logit > b.logit || (a.logit == b.logit && a.id < b.id);
+                });
+                cur.resize(first_top_k);
+                cur_p = { cur.data(), cur.size(), -1, true };
+                return;
+            }
             const auto * logits = llama_get_logits_ith(ctx, idx);
             GGML_ASSERT(logits != nullptr);
             if (first_top_k > 0 && !all_tokens) {

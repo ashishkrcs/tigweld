@@ -34,6 +34,7 @@
 #include "ggml-cuda/getrows.cuh"
 #include "ggml-cuda/im2col.cuh"
 #include "ggml-cuda/internal-ops.cuh"
+#include "ggml-cuda/logits-top.cuh"
 #include "ggml-cuda/mm.cuh"
 #include "ggml-cuda/mmvf.cuh"
 #include "ggml-cuda/norm.cuh"
@@ -2362,9 +2363,51 @@ static __global__ void ggml_cuda_kernel_copy(uint32_t * __restrict__ dst, const 
     }
 }
 
+// each copy starts at a new warp, so that the lanes of a warp access consecutive words
+static __global__ void ggml_cuda_kernel_copy_n(const ggml_backend_cuda_context::small_copies c, const int n) {
+    for (int i = blockIdx.x*blockDim.x + threadIdx.x; i < n; i += gridDim.x*blockDim.x) {
+        int j = i;
+        for (int k = 0; k < c.n; ++k) {
+            if (j < c.size[k]) {
+                c.dst[k][j] = c.src[k][j];
+                break;
+            }
+            j -= GGML_PAD(c.size[k], WARP_SIZE);
+            if (j < 0) {
+                break;
+            }
+        }
+    }
+}
+
+void ggml_backend_cuda_context::copies_flush() {
+    const small_copies c = copies;
+    copies.n = 0;
+
+    int n = 0;
+    for (int k = 0; k < c.n; ++k) {
+        n += GGML_PAD(c.size[k], WARP_SIZE);
+    }
+    ggml_cuda_kernel_copy_n<<<std::min(64, (n + 255)/256), 256, 0, stream(device, curr_stream_no)>>>(c, n);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+static bool ggml_cuda_copies_overlap(const ggml_backend_cuda_context::small_copies & c, const void * dst, const void * src, size_t size) {
+    const auto overlap = [](const void * a, size_t na, const void * b, size_t nb) {
+        return (uintptr_t) a < (uintptr_t) b + nb && (uintptr_t) b < (uintptr_t) a + na;
+    };
+    for (int k = 0; k < c.n; ++k) {
+        const size_t nb = c.size[k]*sizeof(uint32_t);
+        if (overlap(c.dst[k], nb, dst, size) || overlap(c.dst[k], nb, src, size) || overlap(c.src[k], nb, dst, size)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 // the copy engine runs the copies of all streams in order, so a small copy waits for the large uploads queued before it
 // a kernel reads or writes the pinned host memory itself
-static bool ggml_cuda_try_kernel_copy(void * dst, const void * src, const void * host, size_t size, cudaStream_t stream) {
+static bool ggml_cuda_try_kernel_copy(ggml_backend_cuda_context * ctx, void * dst, const void * src, const void * host, size_t size) {
     if (size == 0 || size > ggml_cuda_kernel_copy_max() || (size | (uintptr_t) dst | (uintptr_t) src) % sizeof(uint32_t) != 0) {
         return false;
     }
@@ -2373,7 +2416,21 @@ static bool ggml_cuda_try_kernel_copy(void * dst, const void * src, const void *
         return false;
     }
     const int n = (int) (size/sizeof(uint32_t));
-    ggml_cuda_kernel_copy<<<std::min(64, (n + 255)/256), 256, 0, stream>>>((uint32_t *) dst, (const uint32_t *) src, n);
+
+    static const bool merge = getenv("TIGWELD_COPY_MERGE") != nullptr && atoi(getenv("TIGWELD_COPY_MERGE")) != 0;
+    if (merge) {
+        auto & c = ctx->copies;
+        if (c.n == ggml_backend_cuda_context::small_copies::MAX || ggml_cuda_copies_overlap(c, dst, src, size)) {
+            ctx->copies_flush();
+        }
+        c.dst [c.n] = (uint32_t *) dst;
+        c.src [c.n] = (const uint32_t *) src;
+        c.size[c.n] = n;
+        c.n++;
+        return true;
+    }
+
+    ggml_cuda_kernel_copy<<<std::min(64, (n + 255)/256), 256, 0, ctx->stream()>>>((uint32_t *) dst, (const uint32_t *) src, n);
     CUDA_CHECK(cudaGetLastError());
     return true;
 }
@@ -2384,7 +2441,7 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
 
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
 
-    if (ggml_cuda_try_kernel_copy((char *) tensor->data + offset, data, data, size, cuda_ctx->stream())) {
+    if (ggml_cuda_try_kernel_copy(cuda_ctx, (char *) tensor->data + offset, data, data, size)) {
         return;
     }
 
@@ -2397,7 +2454,7 @@ static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggm
 
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
 
-    if (ggml_cuda_try_kernel_copy(data, (const char *) tensor->data + offset, data, size, cuda_ctx->stream())) {
+    if (ggml_cuda_try_kernel_copy(cuda_ctx, data, (const char *) tensor->data + offset, data, size)) {
         return;
     }
 
@@ -4350,6 +4407,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_cuda_host_call_release") == 0) {
         return (void *)ggml_backend_cuda_host_call_release;
+    }
+    if (strcmp(name, "ggml_backend_cuda_logits_top") == 0) {
+        return (void *)ggml_backend_cuda_logits_top;
     }
     if (strcmp(name, "ggml_backend_cuda_host_call_waiting") == 0) {
         return (void *)ggml_backend_cuda_host_call_waiting;

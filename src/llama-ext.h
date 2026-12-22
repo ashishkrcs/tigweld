@@ -233,3 +233,13 @@ LLAMA_API uint32_t llama_model_n_tokens_delay(const struct llama_model * model);
 
 // each sequence is paired with an unconditional one at n_seq_max / 2 + seq_id, in a unified KV cache
 LLAMA_API bool llama_model_classifier_free_guidance(const struct llama_model * model);
+
+// TIGWELD_DEVICE_TOP_K=n: small batches get their largest logits from the device, the full logits stay there until llama_get_logits*() asks for them
+struct llama_token_logit {
+    llama_token id;
+    float       logit;
+};
+
+// at least the k largest logits of output i, in no order; nullptr if they are not available, use llama_get_logits_ith() then
+// call it before any other context decodes
+LLAMA_API const llama_token_logit * llama_get_logits_top_ith(struct llama_context * ctx, int32_t i, int32_t k, size_t * n);
