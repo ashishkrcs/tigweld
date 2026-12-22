@@ -93,6 +93,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
@@ -3022,6 +3023,14 @@ static bool ggml_cuda_graph_set_enabled(ggml_backend_cuda_context * cuda_ctx, co
 }
 #endif // USE_CUDA_GRAPH
 
+// [TAG_CONVERT_SCRATCH] the next graph is the first part of a split, its converted rows stay valid for the second part
+static thread_local bool ggml_cuda_convert_keep = false;
+
+static void ggml_backend_cuda_graph_continues(ggml_backend_t backend) {
+    ggml_cuda_convert_keep = true;
+    GGML_UNUSED(backend);
+}
+
 static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
 
@@ -3085,7 +3094,10 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     ggml_cuda_graph_evaluate_and_capture(cuda_ctx, cgraph, use_cuda_graph, cuda_graph_update_required, graph_key);
 
     // [TAG_CONVERT_SCRATCH]
-    cuda_ctx->convert_scratch_clear();
+    if (!ggml_cuda_convert_keep) {
+        cuda_ctx->convert_scratch_clear();
+    }
+    ggml_cuda_convert_keep = false;
 
     return GGML_STATUS_SUCCESS;
 }
@@ -3115,8 +3127,78 @@ static void ggml_backend_cuda_event_wait(ggml_backend_t backend, ggml_backend_ev
     }
 }
 
+// TIGWELD_SHEXP_GAP=1: in a split with experts of a cache, the nodes that do not need the slots of the experts come first (the shared expert)
+// The device computes them while the host looks for the slots, see ggml_backend_graph_compute_first
+static void ggml_cuda_free_nodes_first(ggml_cgraph * cgraph) {
+    static const bool enabled = [] {
+        const char * env = getenv("TIGWELD_SHEXP_GAP");
+        return env != nullptr && atoi(env) != 0;
+    }();
+    if (!enabled) {
+        return;
+    }
+
+    // the lookup of the slots: only a get_rows of ids, from a tensor that is not computed
+    const ggml_tensor * lookup = nullptr;
+    bool experts = false;
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        const ggml_tensor * node = cgraph->nodes[i];
+        if (node->op == GGML_OP_GET_ROWS && node->type == GGML_TYPE_I32 && node->src[0]->op == GGML_OP_NONE) {
+            if (lookup != nullptr) {
+                return;
+            }
+            lookup = node;
+        }
+        experts = experts || node->op == GGML_OP_MUL_MAT_ID;
+    }
+    if (lookup == nullptr || !experts) {
+        return;
+    }
+
+    std::vector<ggml_tensor *> first;
+    std::vector<ggml_tensor *> last;
+    std::unordered_set<const ggml_tensor *> late;
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        ggml_tensor * node = cgraph->nodes[i];
+        bool is_late = node == lookup || (node->view_src != nullptr && late.count(node->view_src) > 0);
+        for (int j = 0; j < GGML_MAX_SRC && !is_late; ++j) {
+            is_late = node->src[j] != nullptr && late.count(node->src[j]) > 0;
+        }
+        if (is_late) {
+            late.insert(node);
+            last.push_back(node);
+            continue;
+        }
+        switch (node->op) {
+            case GGML_OP_MUL_MAT:
+            case GGML_OP_UNARY:
+            case GGML_OP_GLU:
+            case GGML_OP_MUL:
+            case GGML_OP_ADD:
+                // not in place, a late node could read the old values
+                if (node->view_src != nullptr) {
+                    return;
+                }
+                break;
+            case GGML_OP_NONE:
+            case GGML_OP_RESHAPE:
+            case GGML_OP_VIEW:
+            case GGML_OP_PERMUTE:
+            case GGML_OP_TRANSPOSE:
+                break;
+            default:
+                return;
+        }
+        first.push_back(node);
+    }
+    std::copy(first.begin(), first.end(), cgraph->nodes);
+    std::copy(last.begin(),  last.end(),  cgraph->nodes + first.size());
+}
+
 static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+
+    ggml_cuda_free_nodes_first(cgraph);
 
     static bool enable_graph_optimization = [] {
         const char * env     = getenv("GGML_CUDA_GRAPH_OPT");
@@ -4392,6 +4474,9 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t 
 
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
+    if (strcmp(name, "ggml_backend_graph_continues") == 0) {
+        return (void *)ggml_backend_cuda_graph_continues;
+    }
     if (strcmp(name, "ggml_backend_comm_init") == 0) {
         return (void *)ggml_backend_cuda_comm_init;
     }
