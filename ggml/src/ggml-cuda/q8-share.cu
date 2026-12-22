@@ -2,11 +2,14 @@
 #include "common-launch.cuh"
 #include "common-reduce.cuh"
 #include "fusion.cuh"
+#include "hc-mix.cuh"
 #include "mmvq.cuh"
+#include "moe-router.cuh"
 #include "q8-share.cuh"
 #include "unary.cuh"
 
 #include <algorithm>
+#include <mutex>
 #include <unordered_map>
 #include <vector>
 
@@ -394,9 +397,411 @@ bool ggml_cuda_op_swiglu_q8(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
     return true;
 }
 
+//
+// the whole hyper-connection step as one kernel, see hc-mix.cuh
+//
+
+// TIGWELD_HC_FUSE=1
+static bool hc_mix_enabled() {
+    static const bool enabled = [] {
+        const char * env = getenv("TIGWELD_HC_FUSE");
+        return env != nullptr && atoi(env) != 0;
+    }();
+    return enabled;
+}
+
+static constexpr int HC_MIX_MAX_CTX = 16;
+
+// device memory of the kernels with barriers for each backend context: counters in a cache line of their own and a scratch
+static __device__ uint32_t hc_mix_arrived[HC_MIX_MAX_CTX][32];
+static __device__ float    moe_router_logits[HC_MIX_MAX_CTX][4*MOE_ROUTER_EXPERTS];
+
+// -1: too many contexts
+static int hc_mix_slot(const ggml_backend_cuda_context & ctx) {
+    static std::mutex mutex;
+    static std::unordered_map<const ggml_backend_cuda_context *, int> slots;
+    std::lock_guard<std::mutex> lock(mutex);
+    const int slot = slots.emplace(&ctx, (int) slots.size()).first->second;
+    return slot < HC_MIX_MAX_CTX ? slot : -1;
+}
+
+template <typename T, int n>
+static T * hc_mix_memory(T (& symbol)[HC_MIX_MAX_CTX][n], const int slot) {
+    T (* data)[n] = nullptr;
+    CUDA_CHECK(cudaGetSymbolAddress((void **) &data, symbol));
+    return data[slot];
+}
+
+struct hc_mix_nodes {
+    int end;
+    ggml_tensor * post;
+    ggml_tensor * norm;
+    ggml_tensor * lo;
+    ggml_tensor * mixed;
+    const ggml_tensor * x;
+    const ggml_tensor * residual;
+    const ggml_tensor * inject;
+    const ggml_tensor * gamma;
+    const ggml_tensor * down;
+    const ggml_tensor * up;
+    float inject_scale;
+    float eps;
+};
+
+// t is a view of all the data of src
+static bool is_view_of(const ggml_tensor * t, const ggml_tensor * src) {
+    return t == src || (t->view_src == src && t->view_offs == 0 && ggml_nelements(t) == ggml_nelements(src) && ggml_is_contiguous(t) && t->type == src->type);
+}
+
+static bool hc_mix_match(const ggml_cgraph * cgraph, const int i, hc_mix_nodes & m) {
+    static constexpr ggml_op ops[] = {
+        GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST, GGML_OP_RMS_NORM, GGML_OP_MUL,
+        GGML_OP_MUL_MAT, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_MUL_MAT, GGML_OP_DSV4_HC_PRE,
+    };
+    constexpr int n_ops = sizeof(ops)/sizeof(ops[0]);
+    constexpr int n_max = 20;
+
+    // the first 5 are the chain of hc_post_norm_q8, with its checks
+    q8_chain c;
+    if (!is_unary(cgraph->nodes[i], GGML_UNARY_OP_SIGMOID) || !q8_chain_match(cgraph, i, c) || c.kind != Q8_CHAIN_POST_NORM) {
+        return false;
+    }
+
+    int           idxs[n_max];
+    ggml_op       idx_ops[n_max];
+    ggml_tensor * nd[n_ops];
+    int           at[n_ops];
+    int n = 0;
+    int k = 0;
+    for (int j = i; k < n_ops; ++j) {
+        if (j >= cgraph->n_nodes || n == n_max) {
+            return false;
+        }
+        ggml_tensor * node = cgraph->nodes[j];
+        idxs   [n] = j;
+        idx_ops[n] = node->op;
+        ++n;
+        if (ggml_cuda_is_view_or_noop(node)) {
+            continue;
+        }
+        if (node->op != ops[k]) {
+            return false;
+        }
+        nd[k] = node;
+        at[k] = j;
+        ++k;
+    }
+
+    const ggml_tensor * mul  = nd[4];
+    const ggml_tensor * down = nd[5];
+    const ggml_tensor * lo   = nd[6];
+    const ggml_tensor * silu = nd[7];
+    const ggml_tensor * up   = nd[8];
+    const ggml_tensor * pre  = nd[9];
+    if (c.out() != mul || c.nodes[2] != nd[2] || !is_unary(silu, GGML_UNARY_OP_SILU) || lo->src[0] != down || up->src[1] != silu || pre->src[1] == nullptr ||
+            !is_view_of(down->src[1], mul) || !is_view_of(pre->src[0], mul) || !is_view_of(pre->src[1], up)) {
+        return false;
+    }
+    for (const ggml_tensor * t : { down, lo, silu, up, pre }) {
+        if (!is_f32(t) || !ggml_is_contiguous(t)) {
+            return false;
+        }
+    }
+    const int64_t nt = nd[2]->ne[2];
+    const ggml_tensor * w_down = down->src[0];
+    const ggml_tensor * w_up   = up->src[0];
+    const ggml_tensor * view   = silu->src[0];
+    if (nd[2]->ne[0] != HC_MIX_EMBD || nd[2]->ne[1] != HC_MIX_STREAMS || nd[2]->ne[3] != 1 ||
+            view->view_src != lo || view->view_offs != 0 || view->nb[1] != lo->nb[1] || view->ne[0] != HC_MIX_LO || view->ne[1] != nt || silu->ne[1] != nt ||
+            w_down->type != GGML_TYPE_Q8_0 || !ggml_is_matrix(w_down) || !ggml_is_contiguous(w_down) || w_down->ne[0] != HC_MIX_WIDE || w_down->ne[1] != HC_MIX_DOWN ||
+            w_up  ->type != GGML_TYPE_Q8_0 || !ggml_is_matrix(w_up)   || !ggml_is_contiguous(w_up)   || w_up  ->ne[0] != HC_MIX_LO   || w_up  ->ne[1] != HC_MIX_WIDE ||
+            down->src[1]->ne[0] != HC_MIX_WIDE || pre->src[0]->ne[0] != HC_MIX_EMBD || pre->src[0]->ne[1] != HC_MIX_STREAMS ||
+            pre->ne[0] != HC_MIX_EMBD || pre->ne[1] != nt || ggml_get_op_params_i32(pre, 1) == 0) {
+        return false;
+    }
+
+    const int outs[] = { at[2], at[6], at[9] };
+    if (!ggml_can_fuse_subgraph_ext(cgraph, idxs, n, idx_ops, outs, 3)) {
+        return false;
+    }
+
+    m.end      = at[9];
+    m.post     = nd[2];
+    m.norm     = nd[4];
+    m.lo       = nd[6];
+    m.mixed    = nd[9];
+    m.x        = c.keep[0];
+    m.residual = c.keep[1];
+    m.inject   = c.keep[2];
+    m.gamma    = c.gamma;
+    m.down     = w_down;
+    m.up       = w_up;
+    m.inject_scale = ggml_get_op_params_f32(nd[1], 0);
+    m.eps          = ggml_get_op_params_f32(nd[3], 0);
+    return true;
+}
+
+static int hc_mix_try(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i) {
+    hc_mix_nodes m;
+    if (!hc_mix_enabled() || !hc_mix_match(cgraph, i, m)) {
+        return 0;
+    }
+    const int64_t nt  = m.post->ne[2];
+    const int     nsm = ggml_cuda_info().devices[ctx.device].nsm;
+    if (nt > 4 || nsm < HC_MIX_BLOCKS || m.inject->ne[1] != nt || ggml_nelements(m.inject) != HC_MIX_STREAMS*nt || m.x->ne[1] != nt) {
+        return 0;
+    }
+    for (const ggml_tensor * t : { m.down, m.up }) {
+        if ((uintptr_t) t->data % sizeof(int) != 0) {
+            return 0;
+        }
+    }
+
+    ggml_tensor * scratch_norm;
+    ggml_tensor * scratch_mixed;
+    block_q8_1  * q8_norm  = q8_scratch(ctx, m.norm,  scratch_norm);
+    block_q8_1  * q8_mixed = q8_scratch(ctx, m.mixed, scratch_mixed);
+    const int     slot     = hc_mix_slot(ctx);
+    if (q8_norm == nullptr || (uintptr_t) q8_norm % 16 != 0 || slot < 0) {
+        return 0;
+    }
+
+    // a stage must not write what other blocks still read in it
+    for (const ggml_tensor * t : { m.x, m.residual, m.inject }) {
+        if (ggml_cuda_tensors_overlap(m.post, t) || ggml_cuda_tensors_overlap(m.norm, t) || ggml_cuda_tensors_overlap(scratch_norm, t)) {
+            return 0;
+        }
+    }
+    for (const ggml_tensor * t : { m.norm, scratch_norm }) {
+        if (ggml_cuda_tensors_overlap(m.post, t) || ggml_cuda_tensors_overlap(m.lo, t)) {
+            return 0;
+        }
+    }
+    if (ggml_cuda_tensors_overlap(m.norm, scratch_norm) || ggml_cuda_tensors_overlap(m.mixed, m.lo) || (q8_mixed != nullptr && ggml_cuda_tensors_overlap(scratch_mixed, m.lo))) {
+        return 0;
+    }
+
+    hc_mix_args a = {};
+    a.x             = (const float *) m.x->data;
+    a.residual      = (const float *) m.residual->data;
+    a.inject        = (const float *) m.inject->data;
+    a.gamma         = (const float *) m.gamma->data;
+    a.down          = (const char *) m.down->data;
+    a.up            = (const char *) m.up->data;
+    a.post          = (float *) m.post->data;
+    a.norm          = (float *) m.norm->data;
+    a.norm_q8       = (char *) q8_norm;
+    a.lo            = (float *) m.lo->data;
+    a.mixed         = (float *) m.mixed->data;
+    a.mixed_q8      = q8_mixed;
+    a.arrived       = hc_mix_memory(hc_mix_arrived, slot);
+    a.stride_inject = m.inject->nb[1]/sizeof(float);
+    a.n_embd        = HC_MIX_EMBD;
+    a.inject_scale  = m.inject_scale;
+    a.eps           = m.eps;
+    a.lo_scale      = ggml_get_op_params_f32(m.lo, 0);
+    a.lo_bias       = ggml_get_op_params_f32(m.lo, 1);
+    a.mix_scale     = ggml_get_op_params_f32(m.mixed, 0);
+
+    const ggml_cuda_kernel_launch_params params = ggml_cuda_kernel_launch_params(dim3(nsm), dim3(HC_MIX_THREADS), 0, ctx.stream());
+    switch (nt) {
+        case 1: ggml_cuda_kernel_launch(hc_mix_q8<1, 0, true, true>, params, a); break;
+        case 2: ggml_cuda_kernel_launch(hc_mix_q8<2, 0, true, true>, params, a); break;
+        case 3: ggml_cuda_kernel_launch(hc_mix_q8<3, 0, true, true>, params, a); break;
+        case 4: ggml_cuda_kernel_launch(hc_mix_q8<4, 0, true, true>, params, a); break;
+    }
+    if (q8_mixed != nullptr) {
+        q8_written(ctx, m.mixed, scratch_mixed);
+    }
+    return m.end - i;
+}
+
+//
+// the router of the experts as one kernel, see moe-router.cuh
+//
+
+// TIGWELD_ROUTER_FUSE=1
+static bool moe_router_enabled() {
+    static const bool enabled = [] {
+        const char * env = getenv("TIGWELD_ROUTER_FUSE");
+        return env != nullptr && atoi(env) != 0;
+    }();
+    return enabled;
+}
+
+struct moe_router_nodes {
+    int end = 0;
+    const ggml_tensor * x;
+    const ggml_tensor * router;
+    const ggml_tensor * next = nullptr; // matmul with a second matrix
+    const ggml_tensor * cont = nullptr; // copy of the ids without gaps
+    const ggml_tensor * ids;
+    const ggml_tensor * weights;
+    float clamp_val;
+};
+
+static bool moe_router_match(const ggml_cgraph * cgraph, const int i, moe_router_nodes & m) {
+    static constexpr ggml_op ops[] = { GGML_OP_MUL_MAT, GGML_OP_SOFT_MAX, GGML_OP_ARGSORT, GGML_OP_GET_ROWS, GGML_OP_SUM_ROWS, GGML_OP_CLAMP, GGML_OP_DIV };
+    constexpr int n_ops = sizeof(ops)/sizeof(ops[0]);
+    constexpr int n_max = 24;
+
+    const ggml_tensor * logits = cgraph->nodes[i];
+    if (logits->op != GGML_OP_MUL_MAT || !is_f32(logits) || logits->ne[0] != MOE_ROUTER_EXPERTS || !ggml_is_matrix(logits) || !ggml_is_contiguous(logits)) {
+        return false;
+    }
+    const int64_t nt = logits->ne[1];
+    m.router = logits->src[0];
+    m.x      = logits->src[1];
+    if ((m.router->type != GGML_TYPE_F32 && m.router->type != GGML_TYPE_BF16) || !ggml_is_matrix(m.router) || !ggml_is_contiguous(m.router) || m.router->ne[0] != MOE_ROUTER_EMBD ||
+            !is_f32(m.x) || !ggml_is_contiguous(m.x)) {
+        return false;
+    }
+
+    int           idxs[n_max];
+    ggml_op       idx_ops[n_max];
+    int           outs[8];
+    const ggml_tensor * nd[n_ops];
+    const ggml_tensor * ids = nullptr;
+    int n      = 0;
+    int n_outs = 0;
+    int k      = 0;
+    for (int j = i; j < cgraph->n_nodes && n < n_max && n_outs < 5; ++j) {
+        const ggml_tensor * node = cgraph->nodes[j];
+        bool out = false;
+        if (ggml_cuda_is_view_or_noop(node)) {
+            // the views of the results can have readers outside
+            const ggml_tensor * base = node->view_src;
+            out = (k > 2 && base == nd[2]) || (k > 6 && base == nd[6]);
+            if (k == 3 && ids == nullptr && node->op == GGML_OP_VIEW && base == nd[2]) {
+                ids = node;
+            }
+            if (k == n_ops && !out) {
+                break;
+            }
+        } else if (k < n_ops) {
+            if (node->op != ops[k]) {
+                return false;
+            }
+            nd[k] = node;
+            out   = k == 6;
+            ++k;
+        } else if (m.next == nullptr && node->op == GGML_OP_MUL_MAT && node->src[1] == m.x && node->src[0]->type == GGML_TYPE_Q8_0) {
+            m.next = node;
+            out    = true;
+        } else if (m.cont == nullptr && node->op == GGML_OP_CONT && node->src[0] == ids) {
+            m.cont = node;
+            out    = true;
+        } else {
+            break;
+        }
+        idxs   [n] = j;
+        idx_ops[n] = node->op;
+        ++n;
+        if (out) {
+            outs[n_outs++] = j;
+        }
+        m.end = j;
+    }
+    if (k < n_ops || ids == nullptr) {
+        return false;
+    }
+
+    const ggml_tensor * probs = nd[1];
+    const ggml_tensor * sort  = nd[2];
+    const ggml_tensor * rows  = nd[3];
+    const ggml_tensor * sum   = nd[4];
+    const ggml_tensor * clamp = nd[5];
+    const ggml_tensor * div   = nd[6];
+    const int64_t n_used = ids->ne[0];
+    if (probs->src[0] != logits || probs->src[1] != nullptr || probs->src[2] != nullptr || ggml_get_op_params_f32(probs, 0) != 1.0f || ggml_get_op_params_f32(probs, 1) != 0.0f ||
+            sort->src[0] != probs || ggml_get_op_params_i32(sort, 0) != GGML_SORT_ORDER_DESC || ids->view_offs != 0 || ids->ne[1] != nt || ids->nb[1] != sort->nb[1] || n_used > WARP_SIZE ||
+            !is_view_of(rows->src[0], probs) || rows->src[0]->ne[0] != 1 || rows->src[0]->ne[1] != MOE_ROUTER_EXPERTS || rows->src[1] != ids ||
+            !is_view_of(sum->src[0], rows) || sum->src[0]->ne[0] != n_used || clamp->src[0] != sum || ggml_get_op_params_f32(clamp, 1) != INFINITY ||
+            !is_view_of(div->src[0], rows) || div->src[1] != clamp || !is_f32(div) || !ggml_is_contiguous(div) || ggml_nelements(div) != n_used*nt) {
+        return false;
+    }
+    if (m.next != nullptr) {
+        const ggml_tensor * w = m.next->src[0];
+        if (!is_f32(m.next) || !ggml_is_contiguous(m.next) || !ggml_is_matrix(w) || !ggml_is_contiguous(w) || w->ne[0] != MOE_ROUTER_EMBD || w->ne[1] != MOE_ROUTER_EXPERTS || (uintptr_t) w->data % sizeof(int) != 0) {
+            return false;
+        }
+    }
+    if (m.cont != nullptr && (m.cont->type != GGML_TYPE_I32 || !ggml_is_contiguous(m.cont))) {
+        return false;
+    }
+    m.ids       = ids;
+    m.weights   = div;
+    m.clamp_val = ggml_get_op_params_f32(clamp, 0);
+    return ggml_can_fuse_subgraph_ext(cgraph, idxs, n, idx_ops, outs, n_outs);
+}
+
+static int moe_router_try(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i) {
+    moe_router_nodes m;
+    if (!moe_router_enabled() || !moe_router_match(cgraph, i, m)) {
+        return 0;
+    }
+    const int64_t nt   = m.x->ne[1];
+    const int     nsm  = ggml_cuda_info().devices[ctx.device].nsm;
+    const int     slot = hc_mix_slot(ctx);
+    if (nt > 4 || ggml_nelements(m.x) != MOE_ROUTER_EMBD*nt || nsm < MOE_ROUTER_BLOCKS || slot < 0) {
+        return 0;
+    }
+
+    ggml_tensor * scratch = nullptr;
+    if (m.next != nullptr) {
+        const block_q8_1 * q8 = q8_scratch(ctx, m.x, scratch);
+        if (q8 == nullptr || ggml_get_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_TYPE) != GGML_TYPE_Q8_1 ||
+                (int64_t) ggml_get_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_NROWS)*ggml_get_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_NE0) != ggml_nelements(m.x)) {
+            return 0;
+        }
+    }
+    for (const ggml_tensor * t : { m.ids, m.weights, m.next, m.cont }) {
+        if (t != nullptr && (ggml_cuda_tensors_overlap(t, m.x) || (scratch != nullptr && t != m.cont && ggml_cuda_tensors_overlap(t, scratch)))) {
+            return 0;
+        }
+    }
+
+    moe_router_args a = {};
+    a.x         = (const float *) m.x->data;
+    a.router    = m.router->data;
+    a.x_q8      = scratch ? (const block_q8_1 *) scratch->data : nullptr;
+    a.next      = m.next ? (const char *) m.next->src[0]->data : nullptr;
+    a.logits    = hc_mix_memory(moe_router_logits, slot);
+    a.weights   = (float *) m.weights->data;
+    a.ids       = (int32_t *) m.ids->data;
+    a.ids_cont  = m.cont ? (int32_t *) m.cont->data : nullptr;
+    a.next_out  = m.next ? (float *) m.next->data : nullptr;
+    a.arrived   = hc_mix_memory(hc_mix_arrived, slot) + 1; // the first one is for hc_mix_q8
+    a.n_used    = (int) m.ids->ne[0];
+    a.clamp_val = m.clamp_val;
+
+    const ggml_cuda_kernel_launch_params params = ggml_cuda_kernel_launch_params(dim3(nsm), dim3(MOE_ROUTER_THREADS), 0, ctx.stream());
+    const auto launch = [&](auto type) {
+        using T = decltype(type);
+        switch (nt) {
+            case 1: ggml_cuda_kernel_launch(moe_router<T, 1>, params, a); break;
+            case 2: ggml_cuda_kernel_launch(moe_router<T, 2>, params, a); break;
+            case 3: ggml_cuda_kernel_launch(moe_router<T, 3>, params, a); break;
+            case 4: ggml_cuda_kernel_launch(moe_router<T, 4>, params, a); break;
+        }
+    };
+    if (m.router->type == GGML_TYPE_F32) {
+        launch(float{});
+    } else {
+        launch(nv_bfloat16{});
+    }
+    return m.end - i;
+}
+
 int ggml_cuda_try_fuse_q8_share(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     if (cuda_ctx->convert_links.empty()) {
         return 0;
+    }
+    if (const int n = hc_mix_try(*cuda_ctx, cgraph, i)) {
+        return n;
+    }
+    if (const int n = moe_router_try(*cuda_ctx, cgraph, i)) {
+        return n;
     }
     q8_chain c;
     if (!q8_chain_match(cgraph, i, c) || (q8_share_mask() & (8 << c.kind)) == 0) {
