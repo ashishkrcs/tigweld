@@ -7,6 +7,7 @@
 #include "common-math.cuh"
 #include "unary.cuh"
 #include "mmvf.cuh"
+#include "mmvf-few.cuh"
 #include "convert.cuh"
 
 static __device__ __forceinline__ float2 mmvf_load_fp8x2(const ggml_fp8_e4m3_t * x, const int col2) {
@@ -579,6 +580,36 @@ static void mul_mat_vec_f_switch_fusion(
 
 }
 
+// TIGWELD_MMVF_FEW=1: a block per SM instead of a block per row, returns false if the matmul needs the general kernel
+template <typename T, int ncols_dst>
+static bool mul_mat_vec_f_few_try(
+        const T * x, const float * y, float * dst, const int64_t ncols, const int64_t nrows, const int64_t stride_row, const int64_t stride_col_y, const int64_t stride_col_dst, cudaStream_t stream) {
+    static const bool enabled = [] {
+        const char * env = getenv("TIGWELD_MMVF_FEW");
+        return env != nullptr && atoi(env) != 0;
+    }();
+    const auto & dev = ggml_cuda_info().devices[ggml_cuda_get_device()];
+    if (!enabled || dev.cc != GGML_CUDA_CC_TURING || (ncols != 2048 && ncols != 256)) {
+        return false;
+    }
+    // the widths for which mul_mat_vec_f has 8 warps with 4 pairs of values per thread, or 4 warps with 1 pair
+    const int nsets  = ncols == 2048 ? 2 : 4;
+    const int nwarps = ncols == 2048 ? 8 : 4;
+    const int nblk   = std::min<int64_t>(dev.nsm*(ncols == 2048 ? 1 : 2), (nrows + nsets - 1)/nsets);
+    const int nk     = (nrows + nblk*nsets - 1)/(nblk*nsets);
+    const size_t smem = sizeof(float)*nsets*nwarps*nk*mmvq_few_pow2(ncols_dst);
+    if (smem > 32*1024) {
+        return false;
+    }
+    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(dim3(nblk), dim3(MMVF_FEW_THREADS), smem, stream);
+    if (ncols == 2048) {
+        ggml_cuda_kernel_launch(mul_mat_vec_f_few<T, ncols_dst, 8, 4, 8>, launch_params, x, y, dst, (int) nrows, (int) stride_row, (int) stride_col_y, (int) stride_col_dst);
+    } else {
+        ggml_cuda_kernel_launch(mul_mat_vec_f_few<T, ncols_dst, 4, 1, 8>, launch_params, x, y, dst, (int) nrows, (int) stride_row, (int) stride_col_y, (int) stride_col_dst);
+    }
+    return true;
+}
+
 template <typename T, typename type_acc, int ncols_dst, bool is_multi_token_id = false, typename T_y = float, typename T_dst = float>
 void launch_mul_mat_vec_f_cuda(
         const T * x, const T_y * y, const int32_t * ids, const ggml_cuda_mm_fusion_args_device fusion, T_dst * dst,
@@ -593,6 +624,12 @@ void launch_mul_mat_vec_f_cuda(
     GGML_ASSERT(stride_col_y % 2 == 0);
     GGML_ASSERT(ids || nchannels_dst % nchannels_x == 0);
     GGML_ASSERT(       nsamples_dst  % nsamples_x  == 0);
+    if constexpr (ncols_dst <= 4 && !is_multi_token_id && (std::is_same_v<T, nv_bfloat16> || std::is_same_v<T, float>) && std::is_same_v<T_y, float> && std::is_same_v<T_dst, float>) {
+        if (!ids && nchannels_dst == 1 && nsamples_dst == 1 && !fusion.gate && !fusion.x_bias && !fusion.gate_bias && !fusion.x_scale && !fusion.gate_scale &&
+                mul_mat_vec_f_few_try<T, ncols_dst>(x, y, dst, ncols, nrows, stride_row, stride_col_y, stride_col_dst, stream)) {
+            return;
+        }
+    }
     const uint3 nchannels_y_fd   = ids ? init_fastdiv_values(nchannels_y) : make_uint3(0, 0, 0);
     const uint3 channel_ratio_fd = ids ? make_uint3(0, 0, 0) : init_fastdiv_values(nchannels_dst / nchannels_x);
     const uint3 sample_ratio_fd  = init_fastdiv_values(nsamples_dst  / nsamples_x);
