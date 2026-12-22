@@ -268,16 +268,26 @@ int main(int argc, char ** argv) {
             norm += (double) ref[i]*ref[i];
         }
         const double nmse = err/norm;
-        const bool   ok   = p.cpu_share == 0.0f ? n_diff == 0 : nmse <= 1e-4;
+        size_t n_diff_draft = 0;
+        for (size_t k = 0; k < op_of.size(); ++k) {
+            const size_t i1 = k + 1 < op_of.size() ? op_of[k + 1].second : out.size();
+            for (size_t i = op_of[k].second; ops[op_of[k].first].k == op::DRAFT && i < i1; ++i) {
+                n_diff_draft += memcmp(&out[i], &ref[i], sizeof(float)) != 0;
+            }
+        }
+        // with TIGWELD_MOE_CACHE_REST the elastic cache computes the draft experts on the device, the regular one leaves them on the CPU
+        const char * rest = getenv("TIGWELD_MOE_CACHE_REST");
+        const bool   draft_moves = p.ref == 0 && mode != '0' && rest != nullptr && atoi(rest) != 0;
+        const bool   ok = p.cpu_share == 0.0f && !draft_moves ? n_diff == 0 : nmse <= 1e-4 && (p.cpu_share != 0.0f || n_diff == n_diff_draft);
         n_fail += !ok;
-        printf("mode %c: %zu logits, %zu differ (first %zu), NMSE %.3e: %s\n", mode, out.size(), n_diff, first, nmse, ok ? "OK" : "FAIL");
+        printf("mode %c: %zu logits, %zu differ (first %zu, %zu in draft ops), NMSE %.3e: %s\n", mode, out.size(), n_diff, first, n_diff_draft, nmse, ok ? "OK" : "FAIL");
         // the first ops with a difference: kind, tokens
         int n_shown = 0;
         for (size_t k = 0; k < op_of.size() && n_diff > 0 && n_shown < 10; ++k) {
             const size_t i0 = op_of[k].second;
             const size_t i1 = k + 1 < op_of.size() ? op_of[k + 1].second : out.size();
             if (i1 > i0 && memcmp(&out[i0], &ref[i0], (i1 - i0)*sizeof(float)) != 0) {
-                printf("  op %zu: kind %d, %u tokens\n", op_of[k].first, (int) ops[k].k, ops[k].n);
+                printf("  op %zu: kind %d, %u tokens\n", op_of[k].first, (int) ops[op_of[k].first].k, ops[op_of[k].first].n);
                 n_shown++;
             }
         }
