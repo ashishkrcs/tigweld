@@ -998,6 +998,13 @@ llama_context * llama_context::sched_shared_parent() const {
     return parent;
 }
 
+llama_moe_cache * llama_context::moe_cache_graph() const {
+    if (moe_cache == nullptr && sched_child && &ctx_parent->model == &model && ctx_parent->moe_cache && ctx_parent->moe_cache->elastic_draft()) {
+        return ctx_parent->moe_cache.get();
+    }
+    return moe_cache.get();
+}
+
 llama_moe_cache * llama_context::moe_cache_elastic() const {
     llama_moe_cache * res = sched_child ? ctx_parent->moe_cache.get() : moe_cache.get();
     return res != nullptr && res->elastic() >= 2 ? res : nullptr;
@@ -3380,7 +3387,7 @@ uint32_t llama_context::graph_max_nodes() const {
 
     // the MoE cache adds a lookup to each MoE layer, and a second expert path with a CPU share (up to ~16 tensors per layer),
     // which the per-tensor estimates above do not cover for models with few tensors per layer
-    if (cparams.moe_cache_size > 0) {
+    if (cparams.moe_cache_size > 0 || moe_cache_graph() != nullptr) {
         res += 32u*model.hparams.n_layer_all;
     }
 
@@ -3542,7 +3549,7 @@ ggml_cgraph * llama_context::graph_reserve(
 
     // check the graph before scheduling: cross-backend copies break the producer chain that the check follows
     if (!hadamard_verified && gf && (!model.hdmd.rot.empty() || !model.hdmd.inv.empty())) {
-        llama_verify_hadamard_graph(gf, model.hdmd.rot, model.hdmd.inv, moe_cache.get());
+        llama_verify_hadamard_graph(gf, model.hdmd.rot, model.hdmd.inv, moe_cache_graph());
         hadamard_verified = true;
     }
 
@@ -3601,7 +3608,7 @@ llm_graph_params llama_context::graph_params(
         /*.loras       =*/ loras.get(),
         /*.mctx        =*/ mctx,
         /*.cross       =*/ &cross,
-        /*.moe_cache   =*/ moe_cache.get(),
+        /*.moe_cache   =*/ moe_cache_graph(),
         /*.draft_vocab =*/ draft_vocab.get(),
         /*.layer_inp_dev =*/ layer_inp_dev,
         /*.layer_inp_src =*/ supports_embd_row() ? cparams.ctx_other->get_layer_inp_dev() : nullptr,
@@ -3681,9 +3688,10 @@ ggml_status llama_context::graph_compute(
 
 bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, void * user_data) {
     auto * lctx = static_cast<llama_context *>(user_data);
+    llama_moe_cache * moe_cache = lctx->moe_cache_graph();
 
     // the slot maps of the MoE cache
-    if (lctx->moe_cache && lctx->moe_cache->copy(backend, src, dst, graph)) {
+    if (moe_cache && moe_cache->copy(backend, src, dst, graph)) {
         return true;
     }
 
@@ -3747,13 +3755,13 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
 
         // the experts in the MoE cache are copied from device memory, the others are uploaded
         int64_t next = first;
-        for (int64_t e = first; e <= last && lctx->moe_cache; ) {
-            const int64_t n = lctx->moe_cache->copy_experts(backend, src, dst, e, last);
+        for (int64_t e = first; e <= last && moe_cache; ) {
+            const int64_t n = moe_cache->copy_experts(backend, src, dst, e, last);
             if (n == 0) {
                 e++;
                 continue;
             }
-            if (next < e && !lctx->moe_cache->upload_experts(src, dst, next*expert_size, (e - next)*expert_size)) {
+            if (next < e && !moe_cache->upload_experts(src, dst, next*expert_size, (e - next)*expert_size)) {
                 ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + next*expert_size, next*expert_size, (e - next)*expert_size);
             }
             e   += n;
@@ -3764,15 +3772,15 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         const size_t offset  = next*expert_size;
         const size_t padding = last < n_expert - 1 ? std::min<size_t>(expert_size, 512) : 0;
         const size_t size    = (last + 1 - next)*expert_size + padding;
-        if (size > 0 && !(lctx->moe_cache && lctx->moe_cache->upload_experts(src, dst, offset, size))) {
+        if (size > 0 && !(moe_cache && moe_cache->upload_experts(src, dst, offset, size))) {
             ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + offset, offset, size);
         }
 
         first = last + 1;
     }
 
-    if (lctx->moe_cache) {
-        lctx->moe_cache->flush_uploads(backend);
+    if (moe_cache) {
+        moe_cache->flush_uploads(backend);
     }
 
     return true;

@@ -1201,6 +1201,7 @@ struct llama_moe_cache::impl {
     // TIGWELD_MOE_CACHE_ELASTIC, see init_pools
     struct {
         int32_t level = 0;
+        bool    draft = false;           // the draft context reads its layers from the cache, see init_pools
         int32_t max_pos = 0;             // positions of a pool
         ggml_context_ptr ctx;            // layer::cached
         std::vector<region> regions;     // of the other owners
@@ -2024,6 +2025,7 @@ struct llama_moe_cache::impl {
             int32_t n_layers;  // without the layers of draft models, which the main graph does not compute
         };
         std::vector<layout> layouts;
+        std::vector<layout> layouts_draft; // only for draft models
         for (const group & g : groups) {
             if (!g.host || g.n_scalar > 0 || g.ref[0]->ne[2] != groups[0].ref[0]->ne[2]) {
                 return "the experts are not in host memory, have scales or differ in number";
@@ -2040,9 +2042,7 @@ struct llama_moe_cache::impl {
                 l.block_min = std::min(l.block_min, t->nb[0]);
             }
             l.n_layers = (int32_t) std::count_if(g.layers.begin(), g.layers.end(), [&](int32_t il) { return il < n_layer_main; });
-            if (l.n_layers > 0) {
-                layouts.push_back(l);
-            }
+            (l.n_layers > 0 ? layouts : layouts_draft).push_back(l);
         }
         std::sort(layouts.begin(), layouts.end(), [](const layout & a, const layout & b) { return a.size < b.size; });
 
@@ -2078,6 +2078,16 @@ struct llama_moe_cache::impl {
             return "no layers";
         }
 
+        // TIGWELD_MOE_CACHE_REST=1: one more pool for the layers that are left out, also for those of the draft model
+        const char * env_rest = getenv("TIGWELD_MOE_CACHE_REST");
+        el.draft = env_rest != nullptr && atoi(env_rest) != 0;
+        size_t n_end = best_n1;
+        if (el.draft) {
+            layouts.insert(layouts.end(), layouts_draft.begin(), layouts_draft.end());
+            std::sort(layouts.begin() + best_n1, layouts.end(), [](const layout & a, const layout & b) { return a.size < b.size; });
+            n_end = layouts.size();
+        }
+
         const int64_t n_expert = groups[0].ref[0]->ne[2];
         size_t n_tensors   = 0;
         size_t host_bytes  = 0;
@@ -2086,7 +2096,7 @@ struct llama_moe_cache::impl {
         size_t dev_total   = 0;
         ggml_backend_dev_memory(ggml_backend_get_device(devices[0].backend), &dev_free, &dev_total);
         std::vector<group> pools;
-        for (const auto & [i0, i1] : { std::make_pair((size_t) 0, best_n0), std::make_pair(best_n0, best_n1) }) {
+        for (const auto & [i0, i1] : { std::make_pair((size_t) 0, best_n0), std::make_pair(best_n0, best_n1), std::make_pair(best_n1, n_end) }) {
             if (i0 == i1) {
                 continue;
             }
@@ -2096,7 +2106,7 @@ struct llama_moe_cache::impl {
             pool.stride = stride_of(i0, i1);
             for (size_t i = i0; i < i1; ++i) {
                 for (int32_t il : layouts[i].g->layers) {
-                    if (il < n_layer_main) {
+                    if (il < n_layer_main || i0 >= best_n1) {
                         pool.layers.push_back(il);
                         n_tensors += layouts[i].g->ref.size();
                     }
@@ -2572,6 +2582,22 @@ struct llama_moe_cache::impl {
     // the device that caches layer il
     ggml_backend_t backend(int32_t il) const {
         return devices[groups[layers[il].ig].id].backend;
+    }
+
+    // the same device in the scheduler of a graph, the context of a draft model has its own backends
+    ggml_backend_t backend(const llm_graph_context & g, int32_t il) const {
+        ggml_backend_t res = backend(il);
+        ggml_backend_t other = nullptr;
+        for (int i = 0; i < ggml_backend_sched_get_n_backends(g.sched); ++i) {
+            ggml_backend_t b = ggml_backend_sched_get_backend(g.sched, i);
+            if (b == res) {
+                return res;
+            }
+            if (other == nullptr && ggml_backend_get_device(b) == ggml_backend_get_device(res)) {
+                other = b;
+            }
+        }
+        return other != nullptr ? other : res;
     }
 
     // trace format, little endian: "MCT1", then u32 n_layer, n_expert_used, n_group
@@ -3648,7 +3674,8 @@ struct llama_moe_cache::impl {
         layer & l = layers[il];
         group & g = groups[l.ig];
 
-        GGML_ASSERT(backend == devices[g.id].backend);
+        // the contexts that share the cache wait for each other before each batch, see llama_context::sched_sync_family
+        GGML_ASSERT(ggml_backend_get_device(backend) == ggml_backend_get_device(devices[g.id].backend));
         GGML_ASSERT(!is_borrowed(l.ig) || devices[g.id].borrow.buf != nullptr);
 
         // no layer of the group is looked up on the device in this graph (see lookup_in_graph), and the host has the state of the cache (see input)
@@ -4379,7 +4406,7 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
         if (!ggml_backend_supports_op(pimpl->backend(il), assign)) {
             return skip();
         }
-        ggml_backend_sched_set_tensor_backend(g.sched, assign, pimpl->backend(il));
+        ggml_backend_sched_set_tensor_backend(g.sched, assign, pimpl->backend(g, il));
         g.cb(assign, "ffn_moe_slots", il);
 
         // the copies, each passes the lookup on: a matmul that takes its slots from the last one follows them all
@@ -4389,14 +4416,14 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
                 continue;
             }
             filled = pimpl->build_fill(ctx0, w, pimpl->get_experts(w, il), filled);
-            ggml_backend_sched_set_tensor_backend(g.sched, filled, pimpl->backend(il));
+            ggml_backend_sched_set_tensor_backend(g.sched, filled, pimpl->backend(g, il));
         }
 
         // add the copies now, so that the matmuls of the experts follow each other in the graph as they do with a slot map
         ggml_build_forward_expand(g.gf, filled);
 
         ggml_tensor * book = pimpl->build_book(ctx0, pimpl->groups[ig], key_il, assign);
-        ggml_backend_sched_set_tensor_backend(g.sched, book, pimpl->backend(il));
+        ggml_backend_sched_set_tensor_backend(g.sched, book, pimpl->backend(g, il));
         ggml_build_forward_expand(g.gf, book);
 
         auto plane = [&](ggml_tensor * lookup, int k) {
@@ -4434,7 +4461,7 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
         ggml_build_forward_expand(g.gf, layer.next);
         slots->src[2] = layer.next;
     }
-    ggml_backend_sched_set_tensor_backend(g.sched, slots, pimpl->backend(il));
+    ggml_backend_sched_set_tensor_backend(g.sched, slots, pimpl->backend(g, il));
     g.cb(slots, "ffn_moe_slots", il);
 
     pimpl->layers[il].n_used = (int32_t) selected_experts->ne[0];
@@ -4471,7 +4498,7 @@ ggml_tensor * llama_moe_cache::build_next(const llm_graph_context & g, ggml_tens
         return nullptr;
     }
     ggml_tensor * res = ggml_mul_mat(g.ctx0, map[il], cur);
-    ggml_backend_sched_set_tensor_backend(g.sched, res, pimpl->backend(il));
+    ggml_backend_sched_set_tensor_backend(g.sched, res, pimpl->backend(g, il));
     g.cb(res, "ffn_moe_next", il);
     return res;
 }
@@ -4543,7 +4570,7 @@ ggml_tensor * llama_moe_cache::build_experts(const llm_graph_context & g, const 
         const auto * part = pimpl->hp.base != nullptr ? pimpl->get_host_part(g.ctx0, lookup.il, input, sel, build, user_data) : nullptr;
         if (part != nullptr || pimpl->hp.base == nullptr) {
             ticket = pimpl->build_host_call(g.ctx0, lookup.host_ids, sel, input, part);
-            ggml_backend_sched_set_tensor_backend(g.sched, ticket, pimpl->backend(lookup.il));
+            ggml_backend_sched_set_tensor_backend(g.sched, ticket, pimpl->backend(g, lookup.il));
             g.cb(ticket, "ffn_moe_host_call", lookup.il);
             ggml_build_forward_expand(g.gf, ticket);
         }
@@ -4558,7 +4585,7 @@ ggml_tensor * llama_moe_cache::build_experts(const llm_graph_context & g, const 
     }
     if (ticket != nullptr) {
         experts = pimpl->build_host_add(g.ctx0, experts, ticket, lookup.host_ids, sel, input);
-        ggml_backend_sched_set_tensor_backend(g.sched, experts, pimpl->backend(lookup.il));
+        ggml_backend_sched_set_tensor_backend(g.sched, experts, pimpl->backend(g, lookup.il));
         g.cb(experts, "ffn_moe_down_merged", lookup.il);
     } else if (lookup.host_ids != nullptr) {
         // the experts of the host read a tensor that is not in host memory: they are computed in the graph, as with a slot map
@@ -4650,6 +4677,10 @@ void llama_moe_cache::borrow_invalidate() {
 
 void llama_moe_cache::build_borrow(const llm_graph_context & g, bool decoder) const {
     pimpl->build_borrow(g, decoder);
+}
+
+bool llama_moe_cache::elastic_draft() const {
+    return pimpl->el.level > 0 && pimpl->el.draft;
 }
 
 int32_t llama_moe_cache::elastic() const {

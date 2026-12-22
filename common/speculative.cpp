@@ -2155,6 +2155,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     ft_spec_adaptive ad;
     std::vector<float>              draft_q; // [n_seq] estimated joint acceptance of the kept drafts
     std::vector<std::vector<float>> draft_p; // [n_seq] top prob of each kept draft token
+    std::vector<std::vector<float>> draft_x; // [n_seq] prob of the kept draft token itself, for the log
 
     // first draft token that was made but not kept: the next step tells if the target agrees with it
     struct shadow_tok {
@@ -2272,6 +2273,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         }
         draft_q.assign(n_seq, 1.0f);
         draft_p.assign(n_seq, {});
+        draft_x.assign(n_seq, {});
         shadow.assign(n_seq, {});
         n_tgt_batch.assign(n_seq, 0);
     }
@@ -2679,6 +2681,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
             draft_q[seq_id] = 1.0f;
             draft_p[seq_id].clear();
+            draft_x[seq_id].clear();
 
             n_drafting++;
             drafting[seq_id] = true;
@@ -2793,6 +2796,14 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     if (keep) {
                         draft_q[seq_id] = q;
                         draft_p[seq_id].push_back(p_top);
+                        float p_id = 0.0f;
+                        for (size_t k = 0; k < cur_p->size; ++k) {
+                            if (cur_p->data[k].id == id) {
+                                p_id = cur_p->data[k].p;
+                                break;
+                            }
+                        }
+                        draft_x[seq_id].push_back(p_id);
                     } else {
                         shadow[seq_id] = { dp.pos0 + (llama_pos) result.size() + 1, id, p_top };
                     }
@@ -2889,6 +2900,14 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             if (!is_other && !dpv.empty()) {
                 for (size_t j = 0; j < dpv.size() && j <= n_accepted; ++j) {
                     ad.observe(dpv[j], j < n_accepted);
+                }
+                static const bool log = ft_env_float("TIGWELD_SPEC_LOG", 0.0f) != 0.0f;
+                if (log) {
+                    std::string line = string_format("[ft-draft] %d", (int) n_accepted);
+                    for (size_t j = 0; j < dpv.size(); ++j) {
+                        line += string_format(" %.4f/%.4f", dpv[j], j < draft_x[seq_id].size() ? draft_x[seq_id][j] : -1.0f);
+                    }
+                    SPC_WRN("%s\n", line.c_str());
                 }
             }
             dpv.clear();

@@ -340,6 +340,10 @@ private:
 
     // the MoE cache that keeps experts in the compute buffer of this context, nullptr if none (see llama_moe_cache::elastic)
     llama_moe_cache * moe_cache_elastic() const;
+
+    // the cache that the graphs of this context read, for a draft context it can be that of the parent
+    llama_moe_cache * moe_cache_graph() const;
+
     // the main scheduler wrote or allocated the compute buffer without a call of llama_moe_cache::elastic_compute
     void moe_cache_elastic_drop();
 

@@ -152,6 +152,9 @@ public:
 
     int32_t elastic() const; // 0: off, 1: only the own memory, 2: also the compute buffer, 3: also the KV cache
 
+    // the context of a draft model that shares the compute buffer reads its experts from this cache
+    bool elastic_draft() const;
+
     // the experts can stay in the compute buffer while a graph of n_tokens tokens runs
     static bool elastic_small(uint32_t n_tokens);
 
