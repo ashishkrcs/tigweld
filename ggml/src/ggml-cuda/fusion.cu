@@ -13,6 +13,7 @@
 #include "mmvq.cuh"
 #include "moe-weighted-reduction.cuh"
 #include "norm.cuh"
+#include "qsa-select.cuh"
 #include "rope.cuh"
 #include "snake.cuh"
 #include "softcap.cuh"
@@ -2009,6 +2010,92 @@ static int ggml_cuda_try_fuse_hc_weights(ggml_backend_cuda_context * cuda_ctx, g
 }
 
 // try and fuse nodes and return the number of nodes to skip
+// get_rows(pooled keys) -> lightning indexer with equal head weights -> top_k -> the row lists and their mask (qwen4exp QSA)
+static int ggml_cuda_try_fuse_qsa_select(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    static constexpr ggml_op pattern[] = {
+        GGML_OP_GET_ROWS, GGML_OP_FILL, GGML_OP_LIGHTNING_INDEXER, GGML_OP_TOP_K, GGML_OP_CUSTOM, GGML_OP_CUSTOM,
+    };
+    constexpr int n_pattern = sizeof(pattern)/sizeof(pattern[0]);
+    constexpr int n_max     = 16;
+
+    ggml_tensor * nd[n_pattern];
+    int           idxs[n_max];
+    ggml_op       ops [n_max];
+    int           outs[2] = { -1, -1 };
+
+    int n = 0;
+    int j = i;
+    for (int k = 0; k < n_pattern; ++j) {
+        if (n == n_max || j >= cgraph->n_nodes) {
+            return 0;
+        }
+        ggml_tensor * t = cgraph->nodes[j];
+        if (t->op == pattern[k]) {
+            if (k >= 4) {
+                outs[k - 4] = j;
+            }
+            nd[k++] = t;
+        } else if (!ggml_cuda_is_view_or_noop(t)) {
+            return 0;
+        } else if (ggml_cuda_view_root(t) != nd[0]) {
+            continue; // a view of another tensor
+        }
+        idxs[n] = j;
+        ops [n] = t->op;
+        ++n;
+    }
+
+    ggml_tensor * gather  = nd[0];
+    ggml_tensor * weights = nd[1];
+    ggml_tensor * score   = nd[2];
+    ggml_tensor * top_k   = nd[3];
+
+    if (ggml_cuda_view_root(score->src[1]) != gather || ggml_nelements(score->src[1]) != ggml_nelements(gather) || score->src[1]->ne[2] != gather->ne[1] ||
+        score->src[2] != weights || top_k->src[0] != score) {
+        return 0;
+    }
+    for (int k = 4; k < n_pattern; ++k) {
+        const char * id = ggml_internal_op_id(nd[k]);
+        if (id == nullptr || strcmp(id, "ggml_internal_top_k_rows") != 0 || nd[k]->src[0] != top_k || nd[k]->src[1] != score ||
+            nd[k]->src[2] == nullptr || nd[k]->src[3] == nullptr || nd[k]->src[2] != nd[4]->src[2] || nd[k]->src[3] != nd[4]->src[3] ||
+            ggml_get_op_params_i32(nd[k], GGML_INTERNAL_OP_PARAMS + 0) != ggml_get_op_params_i32(nd[4], GGML_INTERNAL_OP_PARAMS + 0) ||
+            ggml_get_op_params_i32(nd[k], GGML_INTERNAL_OP_PARAMS + 1) != 1) {
+            return 0;
+        }
+    }
+    if (!ggml_can_fuse_subgraph_ext(cgraph, idxs, n, ops, outs, 2)) {
+        return 0;
+    }
+
+    // the mask can come before the list
+    ggml_tensor * rows = nd[4]->type == GGML_TYPE_I32 ? nd[4] : nd[5];
+    ggml_tensor * mask = nd[4]->type == GGML_TYPE_I32 ? nd[5] : nd[4];
+
+    ggml_cuda_qsa_select_args args;
+    args.keys    = gather->src[0];
+    args.cells   = gather->src[1];
+    args.q       = score->src[0];
+    args.visible = score->src[3];
+    args.members = nd[4]->src[2];
+    args.extra   = nd[4]->src[3];
+    args.rows    = rows;
+    args.mask    = mask;
+    args.weight  = ggml_get_op_params_f32(weights, 0);
+    args.n_top   = top_k->ne[0];
+    args.n_kv    = ggml_get_op_params_i32(nd[4], GGML_INTERNAL_OP_PARAMS + 0);
+
+    if (!ggml_cuda_qsa_select_supported(args)) {
+        return 0;
+    }
+
+#ifdef GGML_CUDA_DEBUG
+    GGML_LOG_INFO("%s: fused the QSA selection for %s (skipped %d nodes)\n", __func__, mask->name, j - 1 - i);
+#endif
+    ggml_cuda_op_qsa_select(*cuda_ctx, args);
+
+    return j - 1 - i;
+}
+
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
         return n;
@@ -2018,6 +2105,9 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
 
     if (node->op == GGML_OP_GET_ROWS) {
         if (int n = ggml_cuda_try_fuse_ssm_conv_hist(cuda_ctx, cgraph, i)) {
+            return n;
+        }
+        if (int n = ggml_cuda_try_fuse_qsa_select(cuda_ctx, cgraph, i)) {
             return n;
         }
     }

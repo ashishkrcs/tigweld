@@ -1,5 +1,7 @@
 #include "common.h"
 
+#include <set>
+
 #include <algorithm>
 #include <cfloat>
 #include <cmath>
@@ -2817,6 +2819,153 @@ struct test_topk_qsa : public test_case {
     }
 };
 
+// qwen4exp QSA with a few tokens: pooled keys from the cache -> lightning indexer -> top_k -> row lists and mask -> attention
+struct test_qsa_select : public test_case {
+    const int64_t n_pool;
+    const int64_t n_tokens;
+    const int64_t n_dead; // keys that a token does not see
+    const bool    attn;   // compare the attention result, for lists with places of unseen keys
+    const bool    tied;   // many equal keys
+    ggml_tensor * rows {};
+    ggml_tensor * mask {};
+    ggml_tensor * out  {};
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "QSA_SELECT";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR5(n_pool, n_tokens, n_dead, attn, tied);
+    }
+
+    test_qsa_select(int64_t n_pool = 1250, int64_t n_tokens = 4, int64_t n_dead = 0, bool attn = false, bool tied = false)
+        : n_pool(n_pool), n_tokens(n_tokens), n_dead(n_dead), attn(attn), tied(tied) {}
+
+    double max_nmse_err() override { return attn ? 5e-4 : 0.0; }
+    bool run_whole_graph() override { return true; }
+
+    // any choice among equal scores is fine: each list must have as many different cells
+    double err(const float * a, const float * b, size_t n) override {
+        if (!tied) {
+            return test_case::err(a, b, n);
+        }
+        double res = 0.0;
+        const size_t n_res = n/n_tokens;
+        for (int64_t j = 0; j < n_tokens; ++j) {
+            std::set<float> sa, sb;
+            size_t na = 0;
+            size_t nb = 0;
+            for (size_t i = j*n_res; i < (j + 1)*n_res; ++i) {
+                na += std::isfinite(a[i]);
+                nb += std::isfinite(b[i]);
+                if (std::isfinite(a[i])) { sa.insert(a[i]); }
+                if (std::isfinite(b[i])) { sb.insert(b[i]); }
+            }
+            res += na != nb || sa.size() != na || sb.size() != nb;
+        }
+        return res;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t n_kv  = GGML_PAD(4*n_pool + 3, 256);
+        const int64_t n_top = std::min<int64_t>(n_pool, 512);
+        const int64_t n_res = GGML_PAD(4*n_top + 3, 256);
+
+        ggml_tensor * cache = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, 256, n_kv);
+        ggml_set_name(cache, "cache");
+        ggml_tensor * cells = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_pool);
+        ggml_set_name(cells, "cells");
+        ggml_tensor * q = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 128, 4, n_tokens);
+        ggml_set_name(q, "q");
+        ggml_tensor * visible = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, n_pool, n_tokens);
+        ggml_set_name(visible, "visible");
+        ggml_tensor * members = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 4, n_pool);
+        ggml_set_name(members, "members");
+        ggml_tensor * tail = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 3, n_tokens);
+        ggml_set_name(tail, "tail");
+
+        ggml_tensor * pooled = ggml_view_2d(ctx, cache, 128, n_kv, cache->nb[1], ggml_row_size(cache->type, 128));
+        pooled = ggml_reshape_3d(ctx, ggml_get_rows(ctx, pooled, cells), 128, 1, n_pool);
+        ggml_tensor * weights = ggml_fill(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, n_tokens), 1.0f/sqrtf(128.0f));
+        ggml_tensor * score = ggml_lightning_indexer(ctx, q, pooled, weights, visible);
+        ggml_tensor * top_k = ggml_top_k(ctx, score, n_top);
+
+        ggml_tensor * args[] = { top_k, score, members, tail };
+        for (ggml_type type : { GGML_TYPE_I32, GGML_TYPE_F16 }) {
+            ggml_tensor * t = ggml_custom_4d(ctx, type, n_res, n_tokens, 1, 1, args, 4, nullptr, GGML_N_TASKS_MAX, const_cast<char *>("ggml_internal_top_k_rows"));
+            const int32_t params[2] = { (int32_t) n_kv, 1 };
+            memcpy(&t->op_params[GGML_INTERNAL_OP_PARAMS], params, sizeof(params));
+            (type == GGML_TYPE_I32 ? rows : mask) = t;
+        }
+        ggml_set_name(rows, "rows");
+        ggml_set_name(mask, "mask");
+
+        if (!attn) {
+            // keep the lists next to each other, as in the model
+            if (gf) {
+                ggml_build_forward_expand(gf, mask);
+                ggml_build_forward_expand(gf, rows);
+            }
+            ggml_tensor * m = ggml_cast(ctx, mask, GGML_TYPE_F32);
+            out = ggml_add(ctx, ggml_cast(ctx, rows, GGML_TYPE_F32), m);
+            ggml_set_name(out, "out");
+            return out;
+        }
+
+        ggml_tensor * qa = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 256, 1, 16, n_tokens);
+        ggml_set_name(qa, "qa");
+        ggml_tensor * k = ggml_new_tensor_3d(ctx, GGML_TYPE_Q8_0, 256, 2, n_kv);
+        ggml_set_name(k, "k");
+        ggml_tensor * v = ggml_new_tensor_3d(ctx, GGML_TYPE_Q8_0, 256, 2, n_kv);
+        ggml_set_name(v, "v");
+        out = ggml_flash_attn_ext_rows(ctx, qa, ggml_permute(ctx, k, 0, 2, 1, 3), ggml_permute(ctx, v, 0, 2, 1, 3),
+                ggml_reshape_4d(ctx, mask, n_res, 1, 1, n_tokens), rows, 1.0f/16.0f, 0.0f, 0.0f);
+        ggml_prec_set_acc(out, GGML_PREC_F32);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return { out }; }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::mt19937 gen(0x51);
+        std::vector<int32_t> cell(n_pool);
+        for (int64_t i = 0; i < n_pool; ++i) {
+            cell[i] = 4*i;
+        }
+        std::shuffle(cell.begin(), cell.end(), gen);
+
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->op != GGML_OP_NONE || t->view_src) {
+                continue;
+            }
+            if (t->type == GGML_TYPE_I32) {
+                std::vector<int32_t> data(ggml_nelements(t));
+                for (size_t i = 0; i < data.size(); ++i) {
+                    data[i] = strcmp(t->name, "cells") == 0 ? cell[i] : strcmp(t->name, "members") == 0 ? cell[i/4] + (int) (i % 4) :
+                        i % 3 <= (i/3) % 3 ? (int) (4*n_pool + i % 3) : INT32_MAX;
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
+            } else if (strcmp(t->name, "visible") == 0) {
+                std::vector<ggml_fp16_t> data(ggml_nelements(t), ggml_fp32_to_fp16(0.0f));
+                for (int64_t j = 0; j < n_tokens; ++j) {
+                    for (int64_t i = 0; i < n_dead; ++i) {
+                        data[j*n_pool + (i*7 + j) % n_pool] = ggml_fp32_to_fp16(-INFINITY);
+                    }
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
+            } else if (tied && strcmp(t->name, "q") == 0) {
+                // no head likes a key: all scores are 0
+                std::vector<float> data(ggml_nelements(t), 0.0f);
+                ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 enum MoeGatingFunc {
     GATING_FUNC_SOFTMAX,
     GATING_FUNC_SIGMOID,
@@ -4644,6 +4793,19 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     }
 
     // qwen4exp QSA indexer top-k fusion (get_rows + f16 mask + top_k)
+    for (int64_t n_pool : {64, 300, 512, 700, 1152, 1250, 5000, 20000, 32768}) {
+        for (int64_t n_tokens : {1, 2, 4, 7}) {
+            test_cases.emplace_back(new test_qsa_select(n_pool, n_tokens));
+        }
+    }
+    test_cases.emplace_back(new test_qsa_select(1152, 4, 600));
+    test_cases.emplace_back(new test_qsa_select(1152, 4, 640));
+    test_cases.emplace_back(new test_qsa_select(1152, 4, 0, false, true));
+    test_cases.emplace_back(new test_qsa_select(20000, 2, 600, false, true));
+    for (int64_t n_dead : {0, 900, 1152}) {
+        test_cases.emplace_back(new test_qsa_select(1152, 1, n_dead, true));
+        test_cases.emplace_back(new test_qsa_select(1152, 4, n_dead, true));
+    }
     test_cases.emplace_back(new test_topk_qsa(512,  2048,  1, 1, 1500));
     test_cases.emplace_back(new test_topk_qsa(512,  2048,  2, 1, 1500));
     test_cases.emplace_back(new test_topk_qsa(256,  2048,  4, 2, 2000));
@@ -4988,6 +5150,11 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
 #endif
 
 void add_perf_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases) {
+    for (int64_t n_pool : {1250, 8000, 20000, 30000}) {
+        for (int64_t n_tokens : {1, 4}) {
+            test_cases.emplace_back(new test_qsa_select(n_pool, n_tokens));
+        }
+    }
 
     // RMS_NORM and fused variants at decode and prefill shapes
     for (int64_t n_tokens : {1, 512}) {

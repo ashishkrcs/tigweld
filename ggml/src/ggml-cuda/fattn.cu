@@ -7,6 +7,7 @@
 #include "fattn-mma-f16.cuh"
 #include "fattn-tile.cuh"
 #include "fattn-vec.cuh"
+#include "fattn-gqa.cuh"
 #include "fattn.cuh"
 
 template <int ncols1>
@@ -1230,6 +1231,10 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
             ggml_cuda_flash_attn_ext_tile(ctx, dst);
             break;
         case BEST_FATTN_KERNEL_VEC:
+            if (ggml_cuda_flash_attn_ext_gqa_supported(dst)) {
+                ggml_cuda_flash_attn_ext_gqa(ctx, dst);
+                break;
+            }
             ggml_cuda_flash_attn_ext_vec(ctx, dst);
             break;
         case BEST_FATTN_KERNEL_MMA_F16:
