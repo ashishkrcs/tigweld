@@ -55,6 +55,9 @@ void common_perf_print(const struct llama_context * ctx, const struct common_sam
 // get the underlying llama_sampler_chain
 struct llama_sampler * common_sampler_get(const struct common_sampler * gsmpl);
 
+// the k best entries of logits, best first, the lower id first when equal
+void common_top_k(const float * logits, int32_t n, int32_t k, std::vector<llama_token_data> & res);
+
 // extended sampling implementation:
 //
 // - set logits
