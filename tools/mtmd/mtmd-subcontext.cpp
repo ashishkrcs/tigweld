@@ -838,7 +838,8 @@ bool mtmd_subcontext::encode_batch(int n_threads, const mtmd_image_f32_batch * i
     } guard { backends };
 
     // a failed allocation within a device op aborts, so check first
-    const size_t reserve = 96*1024*1024; // for the input of the ops and for other programs
+    // for the input of the ops (36 MiB) and for other programs, an allocation can fail with 90 MiB free
+    const size_t reserve = 160*1024*1024;
     size_t free = 0;
     size_t need = reserve;
     size_t total = 0;
