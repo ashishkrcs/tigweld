@@ -3,6 +3,7 @@
 #include "common-reduce.cuh"
 #include "fusion.cuh"
 #include "gdn-block.cuh"
+#include "graph.cuh"
 #include "hc-mix.cuh"
 #include "match-utils.cuh"
 #include "mmvq.cuh"
@@ -770,6 +771,35 @@ static int moe_router_try(ggml_backend_cuda_context & ctx, const ggml_cgraph * c
     a.arrived   = hc_mix_memory(hc_mix_arrived, slot) + 1; // the first one is for hc_mix_q8
     a.n_used    = (int) m.ids->ne[0];
     a.clamp_val = m.clamp_val;
+
+    // the results that the host wants, a result can have two readers
+    ggml_cuda_stream_context & host = ctx.stream_context();
+    const auto get_host = [&](const ggml_tensor * t) -> void * {
+        // a later node can have the same place
+        for (int j = m.end; j < cgraph->n_nodes && t != nullptr; ++j) {
+            const ggml_tensor * node = cgraph->nodes[j];
+            if (!ggml_cuda_is_view_or_noop(node) && ggml_cuda_tensors_overlap(node, t)) {
+                return nullptr;
+            }
+        }
+        for (const ggml_cuda_host_result & w : host.wanted) {
+            if (t != nullptr && w.src == t->data && w.size == ggml_nbytes(t) && std::find(host.got.begin(), host.got.end(), w) == host.got.end()) {
+                cudaPointerAttributes attr;
+                if ((uintptr_t) w.dst % sizeof(float2) == 0 && cudaPointerGetAttributes(&attr, w.dst) == cudaSuccess && attr.type == cudaMemoryTypeHost && attr.devicePointer == w.dst) {
+                    host.got.push_back(w);
+                    return w.dst;
+                }
+            }
+        }
+        return nullptr;
+    };
+    // the ids of one token have no gaps
+    const ggml_tensor * ids = m.cont != nullptr ? m.cont : nt == 1 ? m.ids : nullptr;
+    a.host_x       = (float *) get_host(m.x);
+    a.host_weights = (float *) get_host(m.weights);
+    a.host_ids[0]  = (int32_t *) get_host(ids);
+    a.host_ids[1]  = (int32_t *) get_host(ids);
+    a.host_next    = (float *) get_host(m.next);
 
     const ggml_cuda_kernel_launch_params params = ggml_cuda_kernel_launch_params(dim3(nsm), dim3(MOE_ROUTER_THREADS), 0, ctx.stream());
     const auto launch = [&](auto type) {

@@ -1,6 +1,7 @@
 #include "llama-context.h"
 
 #include "ggml.h"
+#include "ggml-backend-first.h"
 #include "llama-arch.h"
 #include "llama-graph.h"
 #include "llama-memory-hybrid.h"
@@ -986,6 +987,7 @@ void llama_context::sched_new(const sched_params & params) {
     sched.reset(sched_next);
 
     ggml_backend_sched_set_copy_callback(sched.get(), sched_copy_experts, this);
+    ggml_backend_sched_set_want_callback(sched.get(), sched_want_experts);
     ggml_backend_sched_set_realloc_callback(sched.get(), sched_graph_realloc, this);
 
     if (parent != nullptr) {
@@ -2591,6 +2593,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         arena.sched.reset(ggml_backend_sched_new_child(sched.get(),
                 backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), graph_max_nodes(), false, cparams.op_offload));
         ggml_backend_sched_set_copy_callback(arena.sched.get(), sched_copy_experts, this);
+        ggml_backend_sched_set_want_callback(arena.sched.get(), sched_want_experts);
         ggml_backend_sched_set_realloc_callback(arena.sched.get(), sched_graph_realloc, this);
     }
 
@@ -4113,6 +4116,12 @@ ggml_status llama_context::graph_compute(
     // fprintf(stderr, "splits: %d\n", ggml_backend_sched_get_n_splits(sched));
 
     return status;
+}
+
+void llama_context::sched_want_experts(ggml_backend_t backend, const ggml_tensor * src, const ggml_tensor * dst, ggml_cgraph * graph, void * user_data) {
+    if (llama_moe_cache * moe_cache = static_cast<llama_context *>(user_data)->moe_cache_graph()) {
+        moe_cache->want(backend, src, dst, graph);
+    }
 }
 
 bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, void * user_data) {

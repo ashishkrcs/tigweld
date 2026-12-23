@@ -28,6 +28,12 @@ struct moe_router_args {
     uint32_t         * arrived;  // 2 counters, 0 at first
     int                n_used;
     float              clamp_val;
+
+    // the same results in pinned host memory, each may be null
+    float            * host_x;       // [embd, nt]
+    float            * host_weights; // [used, nt]
+    int32_t          * host_ids[2];  // [used, nt]
+    float            * host_next;    // [experts, nt]
 };
 
 // Only the first block waits, for the others and two times. The others do not wait after their first arrival, so each wait has a counter of its own:
@@ -44,8 +50,8 @@ static __device__ __forceinline__ void moe_router_wait(uint32_t * counter, const
     *(volatile uint32_t *) counter = 0; // for the next kernel
 }
 
-// a warp per token, the steps of topk_moe_cuda for a softmax with normalized weights; returns the id with the rank of the lane
-static __device__ __forceinline__ int moe_router_top(const moe_router_args & a, const int j, const int lane) {
+// a warp per token, the steps of topk_moe_cuda for a softmax with normalized weights; returns the id with the rank of the lane and its weight
+static __device__ __forceinline__ int moe_router_top(const moe_router_args & a, const int j, const int lane, float & weight) {
     constexpr int n = MOE_ROUTER_EXPERTS/WARP_SIZE;
 
     float wt[n];
@@ -113,8 +119,9 @@ static __device__ __forceinline__ int moe_router_top(const moe_router_args & a, 
         }
     }
     wt_sum = max(warp_reduce_sum(wt_sum), a.clamp_val);
+    weight = out * (1.0f / wt_sum);
     if (lane < a.n_used) {
-        a.weights[j*a.n_used + lane]       = out * (1.0f / wt_sum);
+        a.weights[j*a.n_used + lane]       = weight;
         a.ids[j*MOE_ROUTER_EXPERTS + lane] = out_id;
     }
     return out_id;
@@ -234,6 +241,17 @@ static __global__ void moe_router(const moe_router_args a) {
         }
     }
 
+    // the last blocks have the least work, each copies a token of x
+    if (a.host_x != nullptr && nblk - 1 - (int) blockIdx.x < nt && set == 0) {
+        const size_t   i   = (size_t) (nblk - 1 - blockIdx.x)*(MOE_ROUTER_EMBD/2) + it;
+        const float2 * src = (const float2 *) a.x      + i;
+        float2       * dst = (float2       *) a.host_x + i;
+#pragma unroll
+        for (int c = 0; c < nc; ++c) {
+            dst[256*c] = src[256*c];
+        }
+    }
+
     if (has_next) {
         int   u [nt][8];
         float du[nt];
@@ -274,6 +292,12 @@ static __global__ void moe_router(const moe_router_args a) {
         if (ib < nt) {
             a.next_out[ib*MOE_ROUTER_EXPERTS + row_next] = s_next[tid/64][0][ib] + s_next[tid/64][1][ib];
         }
+        // the 8 neighbours of a token from the threads of one warp
+        if (a.host_next != nullptr && tid < 8*nt) {
+            const int k = tid % 8;
+            const int j = tid / 8;
+            a.host_next[j*MOE_ROUTER_EXPERTS + 8*((int) blockIdx.x - 1) + k] = s_next[k][0][j] + s_next[k][1][j];
+        }
         __syncthreads();
     }
 
@@ -288,9 +312,21 @@ static __global__ void moe_router(const moe_router_args a) {
         moe_router_wait(a.arrived, nblk - 1);
     }
     __syncthreads();
-    int id = 0;
+    int   id     = 0;
+    float weight = 0.0f;
     if (warp < nt) {
-        id = moe_router_top(a, warp, lane);
+        id = moe_router_top(a, warp, lane, weight);
+        if (lane < a.n_used) {
+            const int i = warp*a.n_used + lane;
+            if (a.host_weights != nullptr) {
+                a.host_weights[i] = weight;
+            }
+            for (int32_t * ids : a.host_ids) {
+                if (ids != nullptr) {
+                    ids[i] = id;
+                }
+            }
+        }
     }
 
     // ids_cont can have the memory of x_q8, which the other blocks read for next

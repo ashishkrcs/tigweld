@@ -9,6 +9,17 @@
 #include <utility>
 #include <vector>
 
+// a result of a graph that its router kernel also writes to pinned host memory, see ggml_backend_graph_want
+struct ggml_cuda_host_result {
+    const void * src;
+    void       * dst;
+    size_t       size;
+
+    bool operator==(const ggml_cuda_host_result & other) const {
+        return src == other.src && dst == other.dst && size == other.size;
+    }
+};
+
 #ifdef USE_CUDA_GRAPH
 // cudaGraphExecUpdate keeps stale kernel cluster dims (cuBLAS sm90), re-instantiate when they change
 // TODO: add a test, fails on H100 (driver 590.48.01, CUDA runtime 12.9.79, cuBLAS 12.9.1.4) for F16 MUL_MAT with
@@ -62,6 +73,10 @@ struct ggml_cuda_graph {
         void *   extra_data;
     };
     std::vector<node_properties> node_props;
+
+    // the addresses are arguments of the captured kernels
+    std::vector<ggml_cuda_host_result> wanted;
+    std::vector<ggml_cuda_host_result> got;
 
     bool is_enabled() const {
         static const bool disable_cuda_graphs_due_to_env = (getenv("GGML_CUDA_DISABLE_GRAPHS") != nullptr);
@@ -214,6 +229,9 @@ struct ggml_cuda_concurrent_event {
 };
 
 struct ggml_cuda_stream_context {
+    std::vector<ggml_cuda_host_result> wanted; // from the next graph
+    std::vector<ggml_cuda_host_result> got;    // from the last graph
+
     std::unordered_map<const ggml_tensor *, ggml_cuda_concurrent_event> concurrent_events;
 
     void reset() {

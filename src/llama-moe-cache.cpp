@@ -4280,6 +4280,47 @@ struct llama_moe_cache::impl {
         return work ? i_lookup : 0;
     }
 
+    // the get_rows that looks up the slots of the selected experts, nullptr if there is none
+    static const ggml_tensor * find_lookup(ggml_cgraph * graph, const ggml_tensor * dst, int & i_lookup) {
+        const int n_nodes = ggml_graph_n_nodes(graph);
+        for (i_lookup = 0; i_lookup < n_nodes; ++i_lookup) {
+            const ggml_tensor * node = ggml_graph_node(graph, i_lookup);
+            if (node->op == GGML_OP_GET_ROWS && node->src[0] == dst) {
+                return node;
+            }
+        }
+        return nullptr;
+    }
+
+    // small reads go to pinned memory, a copy to other memory is slower. nullptr if the size is too large
+    uint8_t * small_memory(ggml_backend_t backend, size_t size) {
+        if (!small.tried) {
+            small.tried = true;
+            ggml_backend_buffer_type_t buft_host = ggml_backend_dev_host_buffer_type(ggml_backend_get_device(backend));
+            small.buf.reset(buft_host ? ggml_backend_buft_alloc_buffer(buft_host, small.size) : nullptr);
+        }
+        return small.buf && size <= small.size ? (uint8_t *) ggml_backend_buffer_get_base(small.buf.get()) : nullptr;
+    }
+
+    // the graph that selects the experts can write them to the pinned memory itself
+    void want(ggml_backend_t backend, const ggml_tensor * src, const ggml_tensor * dst, ggml_cgraph * graph) {
+        int i_lookup = 0;
+        const ggml_tensor * lookup = layer_of.find(src) != layer_of.end() ? find_lookup(graph, dst, i_lookup) : nullptr;
+        if (lookup == nullptr) {
+            return;
+        }
+        const ggml_tensor * sel  = lookup->src[1];
+        const ggml_tensor * pred = lookup->src[2];
+        const size_t size_sel  = ggml_nbytes(sel);
+        const size_t size_pred = pred ? ggml_nbytes(pred) : 0;
+        if (uint8_t * pinned = small_memory(backend, size_sel + size_pred)) {
+            ggml_backend_graph_want(backend, sel, pinned, size_sel);
+            if (pred != nullptr) {
+                ggml_backend_graph_want(backend, pred, pinned + size_sel, size_pred);
+            }
+        }
+    }
+
     bool copy(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph) {
         if (const auto it = stream.of_map.find(src); it != stream.of_map.end()) {
             GGML_ASSERT(ggml_backend_get_device(backend) == ggml_backend_get_device(devices[0].backend));
@@ -4308,18 +4349,11 @@ struct llama_moe_cache::impl {
         GGML_ASSERT(!g.dev.dev_newer);
         g.dev.host_newer = true;
 
-        // the get_rows that looks up the slots of the selected experts
         const int n_nodes = ggml_graph_n_nodes(graph);
-        const ggml_tensor * lookup = nullptr;
-        int n_first = 0;
-        for (int i = 0; i < n_nodes && lookup == nullptr; ++i) {
-            const ggml_tensor * node = ggml_graph_node(graph, i);
-            if (node->op == GGML_OP_GET_ROWS && node->src[0] == dst) {
-                lookup  = node;
-                n_first = count_first(graph, i);
-            }
-        }
+        int i_lookup = 0;
+        const ggml_tensor * lookup = find_lookup(graph, dst, i_lookup);
         GGML_ASSERT(lookup != nullptr);
+        const int n_first = count_first(graph, i_lookup);
 
         // the selected experts must be computed in an earlier split
         // the scheduler starts a new split at the lookup because it reads a host weight, unless the lookup is the first node of its split
@@ -4338,23 +4372,22 @@ struct llama_moe_cache::impl {
         GGML_ASSERT(n_used > 0 && ggml_nelements(sel) % n_used == 0);
         const int64_t n_tokens = ggml_nelements(sel)/n_used;
 
-        // small reads go to pinned memory, a copy to other memory is slower
         const ggml_tensor * pred = lookup->src[2];
         const size_t size_sel  = ggml_nbytes(sel);
         const size_t size_pred = pred ? ggml_nbytes(pred) : 0;
-        if (!small.tried) {
-            small.tried = true;
-            ggml_backend_buffer_type_t buft_host = ggml_backend_dev_host_buffer_type(ggml_backend_get_device(backend));
-            small.buf.reset(buft_host ? ggml_backend_buft_alloc_buffer(buft_host, small.size) : nullptr);
-        }
-        uint8_t * pinned = small.buf && size_sel + size_pred <= small.size ? (uint8_t *) ggml_backend_buffer_get_base(small.buf.get()) : nullptr;
+        uint8_t * pinned = small_memory(backend, size_sel + size_pred);
 
+        const auto read = [&](const ggml_tensor * t, void * data, size_t size) {
+            if (pinned == nullptr || !ggml_backend_graph_got(backend, t, data, size)) {
+                ggml_backend_tensor_get_async(backend, t, data, 0, size);
+            }
+        };
         ids.resize(ggml_nelements(sel));
-        ggml_backend_tensor_get_async(backend, sel, pinned ? (void *) pinned : ids.data(), 0, size_sel);
+        read(sel, pinned ? (void *) pinned : ids.data(), size_sel);
         ahead.il = -1;
         if (pred != nullptr) {
             ahead.pred.resize(ggml_nelements(pred));
-            ggml_backend_tensor_get_async(backend, pred, pinned ? (void *) (pinned + size_sel) : ahead.pred.data(), 0, size_pred);
+            read(pred, pinned ? (void *) (pinned + size_sel) : ahead.pred.data(), size_pred);
             ahead.il       = il;
             ahead.n_tokens = (int32_t) pred->ne[1];
         }
@@ -5273,6 +5306,10 @@ ggml_tensor * llama_moe_cache::get_scales(const ggml_tensor * w, llama_moe_cache
 
 bool llama_moe_cache::copy(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph) {
     return pimpl->copy(backend, src, dst, graph);
+}
+
+void llama_moe_cache::want(ggml_backend_t backend, const ggml_tensor * src, const ggml_tensor * dst, ggml_cgraph * graph) {
+    pimpl->want(backend, src, dst, graph);
 }
 
 int64_t llama_moe_cache::copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last) {

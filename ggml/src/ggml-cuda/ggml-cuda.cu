@@ -2719,12 +2719,17 @@ static const void * ggml_cuda_graph_get_key(ggml_cgraph * cgraph) {
 }
 
 static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph) {
-    bool res = false;
-
     const void * graph_key = ggml_cuda_graph_get_key(cgraph);
     ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
 
-    if (cgraph->uid != 0 &&
+    // other places for the results in host memory
+    const auto & wanted = cuda_ctx->stream_context().wanted;
+    bool res = graph->wanted != wanted;
+    if (res) {
+        graph->wanted = wanted;
+    }
+
+    if (!res && cgraph->uid != 0 &&
         cgraph->uid == graph->uid) {
         if (ggml_cuda_graph_debug_enabled()) {
             GGML_LOG_DEBUG("CUDA Graph id %zu reused\n", cgraph->uid);
@@ -3143,10 +3148,25 @@ static void ggml_backend_cuda_graph_continues(ggml_backend_t backend) {
     GGML_UNUSED(backend);
 }
 
+// see ggml_backend_graph_want
+static void ggml_backend_cuda_graph_want(ggml_backend_t backend, const ggml_tensor * tensor, void * data, size_t size) {
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    cuda_ctx->stream_context().wanted.push_back({ tensor->data, data, size });
+}
+
+static bool ggml_backend_cuda_graph_got(ggml_backend_t backend, const ggml_tensor * tensor, const void * data, size_t size) {
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    const auto & got = cuda_ctx->stream_context().got;
+    return std::find(got.begin(), got.end(), ggml_cuda_host_result{ tensor->data, const_cast<void *>(data), size }) != got.end();
+}
+
 static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
 
     ggml_cuda_set_device(cuda_ctx->device);
+
+    auto & host_results = cuda_ctx->stream_context();
+    host_results.got.clear();
 
     bool use_cuda_graph             = false;
     bool cuda_graph_update_required = false;
@@ -3204,6 +3224,15 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     }
 
     ggml_cuda_graph_evaluate_and_capture(cuda_ctx, cgraph, use_cuda_graph, cuda_graph_update_required, graph_key);
+
+#ifdef USE_CUDA_GRAPH
+    if (use_cuda_graph && cuda_graph_update_required) {
+        cuda_ctx->cuda_graph(graph_key)->got = host_results.got;
+    } else if (use_cuda_graph) {
+        host_results.got = cuda_ctx->cuda_graph(graph_key)->got;
+    }
+#endif // USE_CUDA_GRAPH
+    host_results.wanted.clear();
 
     // [TAG_CONVERT_SCRATCH]
     if (!ggml_cuda_convert_keep) {
@@ -4627,6 +4656,12 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_cuda_logits_top") == 0) {
         return (void *)ggml_backend_cuda_logits_top;
+    }
+    if (strcmp(name, "ggml_backend_graph_want") == 0) {
+        return (void *)ggml_backend_cuda_graph_want;
+    }
+    if (strcmp(name, "ggml_backend_graph_got") == 0) {
+        return (void *)ggml_backend_cuda_graph_got;
     }
     if (strcmp(name, "ggml_backend_split_head") == 0) {
         return (void *)ggml_backend_cuda_split_head;

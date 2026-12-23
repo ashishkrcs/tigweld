@@ -825,6 +825,71 @@ enum ggml_status ggml_backend_graph_compute_async(ggml_backend_t backend, struct
     return backend->iface.graph_compute(backend, cgraph);
 }
 
+// TIGWELD_ROUTER_HOST: 1, or 2 to compare each result with a copy
+static int ggml_backend_router_host(void) {
+    static const int mode = [] {
+        const char * env = getenv("TIGWELD_ROUTER_HOST");
+        return env != NULL ? atoi(env) : 0;
+    }();
+    return mode;
+}
+
+static void ggml_backend_router_host_check(ggml_backend_t backend, const struct ggml_tensor * tensor, const void * data, size_t size) {
+    static size_t n = 0;
+    static size_t n_other = 0;
+    std::vector<uint8_t> copy(size);
+    ggml_backend_synchronize(backend);
+    ggml_backend_tensor_get(tensor, copy.data(), 0, size);
+    n_other += memcmp(copy.data(), data, size) != 0;
+    if (++n % 10000 == 0) {
+        GGML_LOG_WARN("%s: %zu results in host memory, %zu are not the same as the copy\n", __func__, n, n_other);
+    }
+}
+
+// the functions of the backend, looked up once per thread: this runs right before the launch of a graph
+struct ggml_backend_graph_want_fns {
+    typedef void (*want_t)(ggml_backend_t backend, const struct ggml_tensor * tensor, void * data, size_t size);
+    typedef bool (*got_t) (ggml_backend_t backend, const struct ggml_tensor * tensor, const void * data, size_t size);
+
+    ggml_backend_reg_t reg  = NULL;
+    want_t             want = NULL;
+    got_t              got  = NULL;
+
+    static const ggml_backend_graph_want_fns & get(ggml_backend_t backend) {
+        thread_local ggml_backend_graph_want_fns fns;
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+        if (fns.reg != reg) {
+            fns.reg  = reg;
+            fns.want = (want_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_graph_want");
+            fns.got  = (got_t)  ggml_backend_reg_get_proc_address(reg, "ggml_backend_graph_got");
+        }
+        return fns;
+    }
+};
+
+void ggml_backend_graph_want(ggml_backend_t backend, const struct ggml_tensor * tensor, void * data, size_t size) {
+    if (ggml_backend_router_host()) {
+        const auto & fns = ggml_backend_graph_want_fns::get(backend);
+        if (fns.want != NULL) {
+            fns.want(backend, tensor, data, size);
+        }
+    }
+}
+
+bool ggml_backend_graph_got(ggml_backend_t backend, const struct ggml_tensor * tensor, const void * data, size_t size) {
+    if (!ggml_backend_router_host()) {
+        return false;
+    }
+    const auto & fns = ggml_backend_graph_want_fns::get(backend);
+    if (fns.got == NULL || !fns.got(backend, tensor, data, size)) {
+        return false;
+    }
+    if (ggml_backend_router_host() == 2) {
+        ggml_backend_router_host_check(backend, tensor, data, size);
+    }
+    return true;
+}
+
 enum ggml_status ggml_backend_graph_compute_first(ggml_backend_t backend, struct ggml_cgraph * graph, int n) {
     GGML_ASSERT(n > 0 && n < graph->n_nodes);
 
@@ -1273,6 +1338,7 @@ struct ggml_backend_sched {
 
     ggml_backend_sched_copy_callback callback_copy;
     void * callback_copy_user_data;
+    ggml_backend_sched_want_callback callback_want;
 
     ggml_backend_sched_realloc_callback callback_realloc;
     void * callback_realloc_user_data;
@@ -2353,6 +2419,65 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
     return false;
 }
 
+// the copy in host memory of an input of a split that a backend computed, NULL if it is something else
+static struct ggml_tensor * ggml_backend_sched_host_copy(ggml_backend_sched_t sched, const struct ggml_backend_sched_split * split, int i, int backend_id) {
+    struct ggml_tensor * input = split->inputs[i].tensor;
+    if ((input->flags & GGML_TENSOR_FLAG_INPUT) || tensor_backend_id(input) != backend_id) {
+        return NULL;
+    }
+    struct ggml_tensor * input_cpy = ggml_backend_sched_split_input_copy(sched, split, i);
+    if (input_cpy->buffer == NULL || !ggml_backend_buffer_is_host(input_cpy->buffer)) {
+        return NULL;
+    }
+
+    // not a tensor that a copy callback can write (e.g. the MoE cache)
+    const struct ggml_tensor * base = input->view_src ? input->view_src : input;
+    if (base->buffer == NULL || ggml_backend_buffer_get_usage(base->buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
+        return NULL;
+    }
+    return input_cpy;
+}
+
+// before the launch of a split: the results that prefetch_inputs and the copy callback will read for the next splits
+static void ggml_backend_sched_want_results(ggml_backend_sched_t sched, int split_id) {
+    if (!ggml_backend_router_host() || split_id + 2 >= sched->n_splits) {
+        return;
+    }
+    const int backend_id = sched->splits[split_id].backend_id;
+    struct ggml_backend_sched_split * next = &sched->splits[split_id + 1];
+    struct ggml_backend_sched_split * last = &sched->splits[split_id + 2];
+    if (next->backend_id != backend_id || last->backend_id == backend_id) {
+        return;
+    }
+    ggml_backend_t backend = sched->backends[backend_id];
+
+    // the next split copies its inputs from host memory after this launch, the allocator can give that memory to the split after it
+    const auto is_read_later = [&](const struct ggml_tensor * t) {
+        const char * begin = (const char *) t->data;
+        const char * end   = begin + ggml_nbytes(t);
+        for (int i = 0; i < next->n_inputs; i++) {
+            struct ggml_tensor * input = next->inputs[i].tensor;
+            const char * data = (const char *) input->data;
+            if (tensor_backend_id(input) != backend_id && data < end && begin < data + ggml_nbytes(input)) {
+                return true;
+            }
+        }
+        return false;
+    };
+    for (int i = 0; i < last->n_inputs; i++) {
+        const struct ggml_tensor * input_cpy = ggml_backend_sched_host_copy(sched, last, i, backend_id);
+        if (input_cpy != NULL && !is_read_later(input_cpy)) {
+            ggml_backend_graph_want(backend, last->inputs[i].tensor, input_cpy->data, ggml_nbytes(input_cpy));
+        }
+    }
+    for (int i = 0; i < next->n_inputs && sched->callback_want != NULL; i++) {
+        const struct ggml_tensor * input = next->inputs[i].tensor;
+        if (ggml_backend_sched_is_host_weight(input) && ggml_backend_sched_split_input_requires_copy(sched, &next->inputs[i])) {
+            sched->callback_want(backend, input, ggml_backend_sched_split_input_copy(sched, next, i), &next->graph, sched->callback_copy_user_data);
+        }
+    }
+}
+
 // the inputs of the next split that are computed on the backend of this split before it, and copied to host memory,
 // are copied before this split computes, so that the next split waits for these copies instead of this split
 // e.g. a CPU split runs while a GPU split computes, if it reads only the results of the earlier splits
@@ -2370,22 +2495,15 @@ static void ggml_backend_sched_prefetch_inputs(ggml_backend_sched_t sched, int s
     }
 
     for (int i = 0; i < next->n_inputs && sched->n_prefetched < GGML_SCHED_MAX_SPLIT_INPUTS; i++) {
-        struct ggml_tensor * input = next->inputs[i].tensor;
-        if ((input->flags & GGML_TENSOR_FLAG_INPUT) || tensor_backend_id(input) != backend_id) {
-            continue;
-        }
-        struct ggml_tensor * input_cpy = ggml_backend_sched_split_input_copy(sched, next, i);
-        if (input_cpy->buffer == NULL || !ggml_backend_buffer_is_host(input_cpy->buffer)) {
-            continue;
-        }
-
-        // only results of earlier splits, the copy callback of this split runs later and can write other tensors (e.g. the MoE cache)
-        const struct ggml_tensor * base = input->view_src ? input->view_src : input;
-        if (base->buffer == NULL || ggml_backend_buffer_get_usage(base->buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
+        // only results of earlier splits, the copy callback of this split runs later
+        struct ggml_tensor * input     = next->inputs[i].tensor;
+        struct ggml_tensor * input_cpy = ggml_backend_sched_host_copy(sched, next, i, backend_id);
+        if (input_cpy == NULL) {
             continue;
         }
 
         // not if this split computes or writes the input
+        const struct ggml_tensor * base = input->view_src ? input->view_src : input;
         bool written = false;
         for (int j = 0; j < split->graph.n_nodes && !written; j++) {
             const struct ggml_tensor * node = split->graph.nodes[j];
@@ -2403,7 +2521,9 @@ static void ggml_backend_sched_prefetch_inputs(ggml_backend_sched_t sched, int s
             return;
         }
 
-        ggml_backend_tensor_get_async(backend, input, input_cpy->data, 0, ggml_nbytes(input));
+        if (!ggml_backend_graph_got(backend, input, input_cpy->data, ggml_nbytes(input))) {
+            ggml_backend_tensor_get_async(backend, input, input_cpy->data, 0, ggml_nbytes(input));
+        }
         sched->prefetched[sched->n_prefetched++] = input;
     }
 
@@ -2593,6 +2713,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         }
 
         if (!sched->callback_eval) {
+            ggml_backend_sched_want_results(sched, split_id);
             auto ft_t_comp = FT_TRACE ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &graph);
             if (FT_TRACE && split_backend_id >= 0 && split_backend_id < FT_MAX_BACKENDS) {
@@ -2955,6 +3076,11 @@ void ggml_backend_sched_set_eval_callback(ggml_backend_sched_t sched, ggml_backe
     GGML_ASSERT(sched);
     sched->callback_eval = callback;
     sched->callback_eval_user_data = user_data;
+}
+
+void ggml_backend_sched_set_want_callback(ggml_backend_sched_t sched, ggml_backend_sched_want_callback callback) {
+    GGML_ASSERT(sched);
+    sched->callback_want = callback;
 }
 
 void ggml_backend_sched_set_copy_callback(ggml_backend_sched_t sched, ggml_backend_sched_copy_callback callback, void * user_data) {
