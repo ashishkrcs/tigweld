@@ -6,7 +6,6 @@
 // As separate kernels (2 matmuls, topk_moe_cuda, a copy that closes the gaps of the ids) the starts and ends take most of the time.
 // The operations and their order are those of mul_mat_vec_f with blocks of 256, topk_moe_cuda and mul_mat_vec_q_few, so the results have the same bits.
 
-#include "early-get.cuh"
 #include "hc-mix.cuh"
 #include "mmvf-few.cuh"
 
@@ -29,29 +28,24 @@ struct moe_router_args {
     uint32_t         * arrived;  // 2 counters, 0 at first
     int                n_used;
     float              clamp_val;
-
-    ggml_cuda_early_args early;
 };
 
 // Only the first block waits, for the others and two times. The others do not wait after their first arrival, so each wait has a counter of its own:
 // with one counter, the second arrival of a fast block could replace the missing first one of a slow block.
-// v: 1 and bits above the 8 of the count
-static __device__ __forceinline__ void moe_router_arrive(uint32_t * counter, const uint32_t v) {
-    asm volatile("red.add.release.gpu.u32 [%0], %1;" :: "l"(counter), "r"(v) : "memory");
+static __device__ __forceinline__ void moe_router_arrive(uint32_t * counter) {
+    asm volatile("red.add.release.gpu.u32 [%0], 1;" :: "l"(counter) : "memory");
 }
 
-// returns the sum of the arrivals
-static __device__ __forceinline__ uint32_t moe_router_wait(uint32_t * counter, const uint32_t n) {
+static __device__ __forceinline__ void moe_router_wait(uint32_t * counter, const uint32_t n) {
     uint32_t v;
     do {
         asm volatile("ld.acquire.gpu.u32 %0, [%1];" : "=r"(v) : "l"(counter) : "memory");
-    } while ((v & 0xff) != n);
+    } while (v != n);
     *(volatile uint32_t *) counter = 0; // for the next kernel
-    return v;
 }
 
-// a warp per token, the steps of topk_moe_cuda for a softmax with normalized weights; returns the id with the rank of the lane and its weight
-static __device__ __forceinline__ int moe_router_top(const moe_router_args & a, const int j, const int lane, float & weight) {
+// a warp per token, the steps of topk_moe_cuda for a softmax with normalized weights; returns the id with the rank of the lane
+static __device__ __forceinline__ int moe_router_top(const moe_router_args & a, const int j, const int lane) {
     constexpr int n = MOE_ROUTER_EXPERTS/WARP_SIZE;
 
     float wt[n];
@@ -119,9 +113,8 @@ static __device__ __forceinline__ int moe_router_top(const moe_router_args & a, 
         }
     }
     wt_sum = max(warp_reduce_sum(wt_sum), a.clamp_val);
-    weight = out * (1.0f / wt_sum);
     if (lane < a.n_used) {
-        a.weights[j*a.n_used + lane]       = weight;
+        a.weights[j*a.n_used + lane]       = out * (1.0f / wt_sum);
         a.ids[j*MOE_ROUTER_EXPERTS + lane] = out_id;
     }
     return out_id;
@@ -145,16 +138,6 @@ static __global__ void moe_router(const moe_router_args a) {
 
     __shared__ float s_part[nh][2][8][nv];
     __shared__ float s_next[8][2][nn2];
-
-    // the destinations of the copies in host memory, 0: no copy. They are read now because the way to the host is long
-    __shared__ uint64_t s_want[GGML_CUDA_EARLY_COUNT];
-    const bool early = a.early.want != nullptr;
-    uint64_t want = 0;
-    uint32_t run  = 0;
-    if (early && tid < GGML_CUDA_EARLY_COUNT) {
-        want = *(const volatile uint64_t *) (a.early.want + tid);
-        run  = *(const volatile uint32_t *) a.early.runs + 1;
-    }
 
     // 256 threads share a row of the router
     const int  set = tid / 256;
@@ -232,9 +215,6 @@ static __global__ void moe_router(const moe_router_args a) {
                 s_part[h][set][warp % 8][mmvf_few_sum_of(nv, lane)] = v[0];
             }
         }
-        if (early && tid < GGML_CUDA_EARLY_COUNT) {
-            s_want[tid] = (want >> 48) == (run & 0xffff) ? want & 0xffffffffffffull : 0;
-        }
         __syncthreads();
         const int h = it / nv;
         const int i = it % nv;
@@ -250,23 +230,8 @@ static __global__ void moe_router(const moe_router_args a) {
         }
         __syncthreads();
         if (blockIdx.x > 0 && tid == 0) {
-            moe_router_arrive(a.arrived, 1);
+            moe_router_arrive(a.arrived);
         }
-    }
-
-    // the last blocks have the least work, each copies a token of x
-    uint32_t made = 1; // for the second arrival: the block, and what it copied
-    if (early && s_want[GGML_CUDA_EARLY_X] != 0 && nblk - 1 - (int) blockIdx.x < nt) {
-        if (set == 0) {
-            const size_t   i   = (size_t) (nblk - 1 - blockIdx.x)*(MOE_ROUTER_EMBD/2) + it;
-            const float2 * src = (const float2 *) a.x + i;
-            float2       * dst = (float2 *) s_want[GGML_CUDA_EARLY_X] + i;
-#pragma unroll
-            for (int c = 0; c < nc; ++c) {
-                dst[256*c] = src[256*c];
-            }
-        }
-        made += 1 << 8;
     }
 
     if (has_next) {
@@ -309,23 +274,12 @@ static __global__ void moe_router(const moe_router_args a) {
         if (ib < nt) {
             a.next_out[ib*MOE_ROUTER_EXPERTS + row_next] = s_next[tid/64][0][ib] + s_next[tid/64][1][ib];
         }
-        if (early && s_want[GGML_CUDA_EARLY_NEXT] != 0) {
-            if (tid < 8*nt) {
-                const int k = tid % 8;
-                const int j = tid / 8;
-                ((float *) s_want[GGML_CUDA_EARLY_NEXT])[j*MOE_ROUTER_EXPERTS + 8*((int) blockIdx.x - 1) + k] = s_next[k][0][j] + s_next[k][1][j];
-            }
-            made += 1 << 16;
-        }
         __syncthreads();
     }
 
     if (blockIdx.x > 0) {
-        if (early) {
-            __syncthreads(); // for the threads that wrote to the host
-        }
         if (tid == 0) {
-            moe_router_arrive(a.arrived + 1, made);
+            moe_router_arrive(a.arrived + 1);
         }
         return;
     }
@@ -334,43 +288,17 @@ static __global__ void moe_router(const moe_router_args a) {
         moe_router_wait(a.arrived, nblk - 1);
     }
     __syncthreads();
-    int   id     = 0;
-    float weight = 0.0f;
+    int id = 0;
     if (warp < nt) {
-        id = moe_router_top(a, warp, lane, weight);
-        if (early) {
-            const int i = warp*a.n_used + lane;
-            if (lane < a.n_used && s_want[GGML_CUDA_EARLY_WEIGHTS] != 0) {
-                ((float *) s_want[GGML_CUDA_EARLY_WEIGHTS])[i] = weight;
-            }
-            if (lane < a.n_used && s_want[GGML_CUDA_EARLY_IDS] != 0) {
-                ((int32_t *) s_want[GGML_CUDA_EARLY_IDS])[i] = id;
-            }
-            if (lane < a.n_used && s_want[GGML_CUDA_EARLY_IDS_2] != 0) {
-                ((int32_t *) s_want[GGML_CUDA_EARLY_IDS_2])[i] = id;
-            }
-        }
+        id = moe_router_top(a, warp, lane);
     }
 
     // ids_cont can have the memory of x_q8, which the other blocks read for next
     if (tid == 0) {
-        made = moe_router_wait(a.arrived + 1, nblk - 1);
+        moe_router_wait(a.arrived + 1, nblk - 1);
     }
     __syncthreads();
     if (a.ids_cont != nullptr && warp < nt && lane < a.n_used) {
         a.ids_cont[warp*a.n_used + lane] = id;
-    }
-
-    if (early && tid == 0) {
-        uint32_t copies = 0;
-        for (const int k : { GGML_CUDA_EARLY_WEIGHTS, GGML_CUDA_EARLY_IDS, GGML_CUDA_EARLY_IDS_2 }) {
-            copies |= s_want[k] != 0 ? 1 << k : 0;
-        }
-        copies |= (made >> 8 & 0xff) == nt                 ? 1 << GGML_CUDA_EARLY_X    : 0;
-        copies |= (made >> 16) == MOE_ROUTER_EXPERTS/8     ? 1 << GGML_CUDA_EARLY_NEXT : 0;
-        *a.early.runs = run;
-        // the writes of the other threads are before this fence, through the barriers and the counters
-        __threadfence_system();
-        *(volatile uint32_t *) a.early.flag = run << 8 | copies;
     }
 }

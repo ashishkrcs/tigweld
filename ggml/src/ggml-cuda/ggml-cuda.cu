@@ -29,7 +29,6 @@
 #include "ggml-cuda/cross-entropy-loss.cuh"
 #include "ggml-cuda/cumsum.cuh"
 #include "ggml-cuda/diag.cuh"
-#include "ggml-cuda/early-get.cuh"
 #include "ggml-cuda/fattn.cuh"
 #include "ggml-cuda/fusion.cuh"
 #include "ggml-cuda/fwht.cuh"
@@ -2467,174 +2466,6 @@ static bool ggml_cuda_try_kernel_copy(ggml_backend_cuda_context * ctx, void * ds
     return true;
 }
 
-static void ggml_backend_cuda_synchronize(ggml_backend_t backend);
-
-// TIGWELD_EARLY_GET=1, see early-get.cuh; 2: with a count of the copies in the log
-static int ggml_cuda_early_level() {
-    static const int level = [] {
-        const char * env = getenv("TIGWELD_EARLY_GET");
-        return env != nullptr ? atoi(env) : 0;
-    }();
-    return level;
-}
-
-static constexpr int GGML_CUDA_EARLY_CONTEXTS = 64;
-
-// how many router kernels ran for a backend context
-static __device__ uint32_t ggml_cuda_early_runs[GGML_CUDA_EARLY_CONTEXTS];
-
-// of a backend context
-struct ggml_cuda_early_state {
-    // each member has cache lines of its own
-    struct host_data {
-        alignas(64) uint64_t want[GGML_CUDA_EARLY_COUNT];
-        alignas(64) uint32_t flag;
-    };
-    struct copy {
-        int          item;
-        void       * dst;
-        const void * src;
-        size_t       size;
-    };
-
-    int         index    = -1;
-    host_data * host     = nullptr; // pinned
-    uint32_t    launched = 0;       // like ggml_cuda_early_runs, but counted at the launch
-
-    ggml_cuda_early_router router;  // of the graph that was launched last
-    uint32_t               run = 0; // that makes the copies
-    std::vector<copy>      copies;  // not waited for
-
-    uint64_t n_made    = 0;
-    uint64_t n_missing = 0;
-    uint64_t n_log     = 1024;
-};
-
-// kept when the context is freed: a new context at the same address goes on with the counts
-static ggml_cuda_early_state & ggml_cuda_early_get_state(const ggml_backend_cuda_context * ctx) {
-    static std::mutex mutex;
-    static std::map<std::pair<const ggml_backend_cuda_context *, int>, ggml_cuda_early_state> states;
-    std::lock_guard<std::mutex> lock(mutex);
-    ggml_cuda_early_state & state = states[{ ctx, ctx->device }];
-    if (state.index < 0) {
-        state.index = (int) states.size() - 1;
-    }
-    return state;
-}
-
-void ggml_cuda_early_add(const ggml_backend_cuda_context & ctx, ggml_cuda_early_router router, ggml_cuda_early_args & args) {
-    if (ggml_cuda_early_level() == 0 || ggml_cuda_info().devices[ctx.device].nsm > 255) {
-        return;
-    }
-    ggml_cuda_early_state & state = ggml_cuda_early_get_state(&ctx);
-    if (state.index >= GGML_CUDA_EARLY_CONTEXTS || state.router.active) { // one router per graph
-        return;
-    }
-    if (state.host == nullptr) {
-        CUDA_CHECK(cudaMallocHost((void **) &state.host, sizeof(*state.host)));
-        memset((void *) state.host, 0, sizeof(*state.host));
-    }
-    uint32_t * runs = nullptr;
-    CUDA_CHECK(cudaGetSymbolAddress((void **) &runs, ggml_cuda_early_runs));
-
-    args.want = state.host->want;
-    args.flag = &state.host->flag;
-    args.runs = runs + state.index;
-
-    state.router        = router;
-    state.router.active = true;
-}
-
-static bool ggml_backend_cuda_tensor_get_early(ggml_backend_t backend, const ggml_tensor * tensor, void * data, size_t size) {
-    if (ggml_cuda_early_level() == 0) {
-        return false;
-    }
-    ggml_cuda_early_state & state = ggml_cuda_early_get_state((const ggml_backend_cuda_context *) backend->context);
-    const ggml_cuda_early_router & router = state.router;
-    if (!router.active || size == 0 || (uintptr_t) data % sizeof(float2) != 0 || (uintptr_t) data >> 48 != 0) {
-        return false;
-    }
-    const uint32_t run = state.launched;
-    if (!state.copies.empty() && state.run != run) {
-        return false;
-    }
-
-    int item = 0;
-    for (; item < GGML_CUDA_EARLY_COUNT; ++item) {
-        if (router.src[item] == tensor->data && router.size[item] == size &&
-                std::none_of(state.copies.begin(), state.copies.end(), [&](const ggml_cuda_early_state::copy & c) { return c.item == item; })) {
-            break;
-        }
-    }
-    if (item == GGML_CUDA_EARLY_COUNT) {
-        return false;
-    }
-    cudaPointerAttributes attr;
-    if (cudaPointerGetAttributes(&attr, data) != cudaSuccess || attr.type != cudaMemoryTypeHost || attr.devicePointer != data) {
-        return false;
-    }
-
-    state.run = run;
-    state.copies.push_back({ item, data, tensor->data, size });
-    __atomic_store_n(&state.host->want[item], (uint64_t) (uintptr_t) data | (uint64_t) (run & 0xffff) << 48, __ATOMIC_RELEASE);
-    return true;
-}
-
-static void ggml_backend_cuda_wait_early(ggml_backend_t backend) {
-    if (ggml_cuda_early_level() == 0) {
-        return;
-    }
-    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
-    ggml_cuda_early_state & state = ggml_cuda_early_get_state(cuda_ctx);
-    if (state.copies.empty()) {
-        return;
-    }
-    ggml_cuda_early_state::host_data & host = *state.host;
-    const uint32_t run = state.run & 0xffffff;
-
-    uint32_t flag = __atomic_load_n(&host.flag, __ATOMIC_ACQUIRE);
-    for (uint32_t i = 1; flag >> 8 != run; ++i) {
-#if defined(__x86_64__)
-        __builtin_ia32_pause();
-#endif
-        if (i % (1u << 16) == 0) {
-            // the flag comes before the end of the queue, else there was an error
-            const cudaError_t err = cudaStreamQuery(cuda_ctx->stream());
-            if (err != cudaErrorNotReady) {
-                CUDA_CHECK(err);
-                flag = __atomic_load_n(&host.flag, __ATOMIC_ACQUIRE);
-                GGML_ASSERT(flag >> 8 == run);
-                break;
-            }
-        }
-        flag = __atomic_load_n(&host.flag, __ATOMIC_ACQUIRE);
-    }
-
-    // the kernel is done, later copies of its results are normal ones
-    if (state.launched == state.run) {
-        state.router.active = false;
-    }
-    bool missing = false;
-    for (const auto & c : state.copies) {
-        host.want[c.item] = 0;
-        if ((flag >> c.item & 1) == 0) {
-            CUDA_CHECK(cudaMemcpyAsync(c.dst, c.src, c.size, cudaMemcpyDeviceToHost, cuda_ctx->stream()));
-            missing = true;
-            state.n_missing++;
-        } else {
-            state.n_made++;
-        }
-    }
-    state.copies.clear();
-    if (missing) {
-        ggml_backend_cuda_synchronize(backend);
-    }
-    if (ggml_cuda_early_level() > 1 && state.n_made + state.n_missing >= state.n_log) {
-        GGML_LOG_INFO("%s: %" PRIu64 " copies by router kernels, %" PRIu64 " late ones\n", __func__, state.n_made, state.n_missing);
-        state.n_log *= 2;
-    }
-}
-
 static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
@@ -3320,25 +3151,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
         CUDA_CHECK(cudaStreamBeginCapture(cuda_ctx->stream(), cudaStreamCaptureModeRelaxed));
     }
 
-    ggml_cuda_early_state * early = ggml_cuda_early_level() != 0 ? &ggml_cuda_early_get_state(cuda_ctx) : nullptr;
-    if (early != nullptr) {
-        early->router.active = false;
-    }
-
     ggml_cuda_graph_evaluate_and_capture(cuda_ctx, cgraph, use_cuda_graph, cuda_graph_update_required, graph_key);
-
-    if (early != nullptr) {
-#ifdef USE_CUDA_GRAPH
-        if (use_cuda_graph && cuda_graph_update_required) {
-            graph->early = early->router;
-        } else if (use_cuda_graph) {
-            early->router = graph->early;
-        }
-#endif // USE_CUDA_GRAPH
-        if (early->router.active) {
-            early->launched++;
-        }
-    }
 
     // [TAG_CONVERT_SCRATCH]
     if (!ggml_cuda_convert_keep) {
@@ -4725,12 +4538,6 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     GGML_UNUSED(reg);
     if (strcmp(name, "ggml_backend_graph_continues") == 0) {
         return (void *)ggml_backend_cuda_graph_continues;
-    }
-    if (strcmp(name, "ggml_backend_tensor_get_early") == 0) {
-        return (void *)ggml_backend_cuda_tensor_get_early;
-    }
-    if (strcmp(name, "ggml_backend_wait_early") == 0) {
-        return (void *)ggml_backend_cuda_wait_early;
     }
     if (strcmp(name, "ggml_backend_comm_init") == 0) {
         return (void *)ggml_backend_cuda_comm_init;

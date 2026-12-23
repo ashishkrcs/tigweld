@@ -4896,21 +4896,12 @@ struct llama_moe_cache::impl {
         }
         uint8_t * pinned = small.buf && size_sel + size_pred + size_logits <= small.size ? (uint8_t *) ggml_backend_buffer_get_base(small.buf.get()) : nullptr;
 
-        // a kernel of the last graph can write them to pinned memory itself
-        const auto get = [&](const ggml_tensor * t, void * data, size_t size) {
-            if (pinned != nullptr && ggml_backend_tensor_get_early(backend, t, data, size)) {
-                return true;
-            }
-            ggml_backend_tensor_get_async(backend, t, data, 0, size);
-            return false;
-        };
-
         ids.resize(ggml_nelements(sel));
-        bool early = get(sel, pinned ? (void *) pinned : ids.data(), size_sel);
+        ggml_backend_tensor_get_async(backend, sel, pinned ? (void *) pinned : ids.data(), 0, size_sel);
         ahead.il = -1;
         if (pred != nullptr) {
             ahead.pred.resize(ggml_nelements(pred));
-            early = get(pred, pinned ? (void *) (pinned + size_sel) : ahead.pred.data(), size_pred) && early;
+            ggml_backend_tensor_get_async(backend, pred, pinned ? (void *) (pinned + size_sel) : ahead.pred.data(), 0, size_pred);
             ahead.il       = il;
             ahead.n_tokens = (int32_t) pred->ne[1];
         }
@@ -4918,23 +4909,18 @@ struct llama_moe_cache::impl {
         if (logits != nullptr) {
             ggml_backend_tensor_get_async(backend, logits, pinned ? (void *) (pinned + size_sel + size_pred) : ahead.logits.data(), 0, size_logits);
         }
-        if (n_first > 0 && !early && !small.event) {
+        if (n_first > 0 && !small.event) {
             small.event.reset(ggml_backend_event_new(ggml_backend_get_device(backend)));
         }
-        if (n_first > 0 && (early || small.event)) {
-            if (!early) {
-                ggml_backend_event_record(small.event.get(), backend);
-            }
+        if (n_first > 0 && small.event) {
+            ggml_backend_event_record(small.event.get(), backend);
             if (ggml_backend_graph_compute_first(backend, graph, n_first) != GGML_STATUS_SUCCESS) {
                 GGML_ABORT("failed to compute the first nodes of the experts of layer %d", il);
             }
-            if (!early) {
-                ggml_backend_event_synchronize(small.event.get());
-            }
-        } else if (!early) {
+            ggml_backend_event_synchronize(small.event.get());
+        } else {
             ggml_backend_synchronize(backend);
         }
-        ggml_backend_wait_early(backend);
         if (host_sum_state) {
             ggml_cpu_moe_state_stop_read(host_sum_state.get());
         }

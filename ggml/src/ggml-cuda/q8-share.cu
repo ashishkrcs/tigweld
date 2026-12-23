@@ -1,7 +1,6 @@
 #include "common-context.cuh"
 #include "common-launch.cuh"
 #include "common-reduce.cuh"
-#include "early-get.cuh"
 #include "fusion.cuh"
 #include "gdn-block.cuh"
 #include "hc-mix.cuh"
@@ -761,20 +760,6 @@ static int moe_router_try(ggml_backend_cuda_context & ctx, const ggml_cgraph * c
     a.arrived   = hc_mix_memory(hc_mix_arrived, slot) + 1; // the first one is for hc_mix_q8
     a.n_used    = (int) m.ids->ne[0];
     a.clamp_val = m.clamp_val;
-
-    // the ids of one token have no gaps
-    const ggml_tensor * ids = m.cont != nullptr ? m.cont : nt == 1 ? m.ids : nullptr;
-    ggml_cuda_early_router router;
-    const auto add = [&](const ggml_cuda_early_item item, const ggml_tensor * t) {
-        router.src [item] = t != nullptr ? t->data : nullptr;
-        router.size[item] = t != nullptr ? ggml_nbytes(t) : 0;
-    };
-    add(GGML_CUDA_EARLY_X,       m.x);
-    add(GGML_CUDA_EARLY_WEIGHTS, m.weights);
-    add(GGML_CUDA_EARLY_IDS,     ids);
-    add(GGML_CUDA_EARLY_IDS_2,   ids);
-    add(GGML_CUDA_EARLY_NEXT,    m.next);
-    ggml_cuda_early_add(ctx, router, a.early);
 
     const ggml_cuda_kernel_launch_params params = ggml_cuda_kernel_launch_params(dim3(nsm), dim3(MOE_ROUTER_THREADS), 0, ctx.stream());
     const auto launch = [&](auto type) {
