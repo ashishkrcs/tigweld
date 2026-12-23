@@ -2,11 +2,17 @@
 #include "llama-impl.h"
 #include "llama-memory-hybrid-idx.h"
 #include "llama-memory-recurrent.h"
+#include "llama-moe-cache.h"
 
 #include <algorithm>
 #include <cinttypes>
 #include <cstdlib>
 #include <cstring>
+
+#if defined(__linux__)
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 // bad metadata must be catchable: GGML_ASSERT aborts the whole process
 static void qwen4exp_require_nonzero(const llama_model_loader & ml, llm_kv kid, uint32_t value) {
@@ -502,11 +508,37 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_combine(
     return cur;
 }
 
+// TIGWELD_PARTS=<n>: the graphs that stream the experts take their ubatch through each layer in parts of at most n tokens
+// the number of parts depends only on n_ubatch, so all these graphs have the nodes of the reserved one and use its plan
+static int64_t qwen4exp_n_parts(const llm_graph_context & g) {
+    static const int64_t n_max = [] {
+        const char * env = getenv("TIGWELD_PARTS");
+        return env != nullptr ? std::max<int64_t>(GGML_PAD(atoll(env), 64), 0) : 0;
+    }();
+    if (n_max == 0 || g.ubatch.n_seqs != 1 || !g.ubatch.equal_seqs() || !g.cparams.flash_attn) {
+        return 1;
+    }
+    for (const auto tap : g.cparams.embeddings_layer_inp) {
+        if (tap) {
+            return 1;
+        }
+    }
+    const int64_t n_parts = (g.cparams.n_ubatch + n_max - 1)/n_max;
+    const int64_t n_small = g.moe_cache != nullptr ? g.moe_cache->elastic_max_tokens() : 0;
+    // each part needs more than 64 tokens for the row lists of long batches
+    return g.n_tokens > std::max<int64_t>(n_small, 128*n_parts) ? n_parts : 1;
+}
+
 llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
     llm_build_delta_net_base(params) {
     const int64_t hc = hparams.dsv4_hc_mult;
 
     GGML_ASSERT(hparams.n_embd_head_v() == hparams.n_embd_head_k());
+
+    if (const int64_t n_parts = qwen4exp_n_parts(*this); n_parts > 1) {
+        build_parts(params, n_parts);
+        return;
+    }
 
     auto * inp = build_inp_mem_hybrid();
 
@@ -614,6 +646,12 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
         cb(res_hc, "l_last", il);
     }
 
+    build_output(res_hc, inp_out_ids);
+}
+
+void llama_model_qwen4exp::graph::build_output(ggml_tensor * res_hc, ggml_tensor * inp_out_ids) {
+    const int64_t hc = hparams.dsv4_hc_mult;
+
     // the MTP head reads the hc-wide residual, before the final mixer
     res->t_h_nextn = ggml_reshape_2d(ctx0, res_hc, n_embd*hc, res_hc->ne[2]);
     cb(res->t_h_nextn, "h_nextn", -1);
@@ -681,6 +719,14 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     // the draft memory has no recurrent layer, but its input still has to be allocated
     ggml_build_forward_expand(gf, inp_hyb->get_recr()->s_copy);
 
+    // TIGWELD_MTP_STORE=1: a prompt batch reads no row of the draft layer, only its caches must follow
+    static const bool mtp_store = [] {
+        const char * e = getenv("TIGWELD_MTP_STORE");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    store_only = mtp_store && n_outputs == 0 && mctx_hyb->get_idx() && hparams.indexer_kpool > 0 && hparams.dsv4_compress_ratios[il] > 0 &&
+        cparams.embeddings_nextn_masked && !cparams.embeddings;
+
     llm_graph_input_kpool * inp_kpool = nullptr;
     if (mctx_hyb->get_idx() && hparams.indexer_kpool > 0) {
         GGML_ASSERT(mctx_hyb->get_idx()->get_n_kv() == mctx_hyb->get_attn()->get_n_kv() &&
@@ -689,7 +735,7 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     }
 
     ggml_tensor * inp_pos     = build_inp_pos();
-    ggml_tensor * inp_out_ids = build_inp_out_ids();
+    ggml_tensor * inp_out_ids = store_only ? nullptr : build_inp_out_ids();
 
     ggml_tensor * h_norm = build_norm(h, layer.nextn.hnorm, nullptr, LLM_NORM_RMS, il);
     h_norm = ggml_reshape_3d(ctx0, h_norm, n_embd, hc, n_tokens);
@@ -708,6 +754,9 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     hc_mix attn_mix = build_hc_mix(res_hc, layer.hc_attn_norm, layer.hc_attn_down, layer.hc_attn_up, layer.hc_attn_inject, layer.hc_attn_down_inject, il);
     ggml_tensor * cur    = attn_mix.cur;
     cur    = build_layer_attn(inp_hyb->get_attn(), mctx_hyb, inp_kpool, cur, inp_pos, il);
+    if (store_only) {
+        return;
+    }
 
     // TIGWELD_SPEC_MERGE=1 (common/speculative.cpp): the KV and indexer rows are written, so only the output rows
     // go on, like the crop of the main graph. the reserve graph (n_outputs_max rows) then sizes the cropped graph
@@ -881,7 +930,6 @@ public:
 
         res &= k_idxs->ne[0]     == params.ubatch.n_tokens;
         res &= pool_cells->ne[0] == mctx->get_n_kpool();
-        res &= pool_mask->ne[1]  == params.ubatch.n_tokens;
         res &= tail_idxs->ne[1]  == params.ubatch.n_tokens;
         // the scatter mask shape follows n_kv
         res &= n_kv              == idx->get_n_kv();
@@ -914,7 +962,7 @@ public:
     ggml_tensor * k_idxs        = nullptr; // I64 [n_tokens]
     ggml_tensor * pool_cells    = nullptr; // I32 [n_pool]         cell caching each block's pooled key
     ggml_tensor * pool_idxs     = nullptr; // I32 [kpool, n_pool]  member cells per block, n_kv sentinel for the padded blocks
-    ggml_tensor * pool_mask     = nullptr; // F16 [n_pool, n_tokens]
+    ggml_tensor * pool_mask     = nullptr; // F16 [n_pool, n_tokens] or I32 [2, n_tokens], see ggml_lightning_indexer
     ggml_tensor * tail_idxs     = nullptr; // I32 [kpool - 1, n_tokens]
     ggml_tensor * new_pool_idxs = nullptr; // I32 [kpool, n_new]   members of the blocks to re-pool this ubatch
     ggml_tensor * new_pool_flat = nullptr; // I32 [kpool*n_new]    view of new_pool_idxs, shared by the QSA layers
@@ -941,17 +989,28 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     inp->k_idxs     = mctx_idx->build_input_k_idxs(ctx0, ubatch);
     inp->pool_cells = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_pool);
     inp->pool_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, n_pool);
-    inp->pool_mask  = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_pool, n_tokens);
+    // TIGWELD_POOL_RANGE=1: large batches take the interval of the visible blocks in place of a mask with 2 bytes per block and token
+    static const bool pool_range = [] {
+        const char * e = getenv("TIGWELD_POOL_RANGE");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    if (!store_only) {
+        inp->pool_mask = pool_range && n_tokens > 64 ? ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, 2, n_tokens) : ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_pool, n_tokens);
+    }
     inp->tail_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool - 1, n_tokens);
     ggml_set_input(inp->pool_cells);
     ggml_set_input(inp->pool_idxs);
-    ggml_set_input(inp->pool_mask);
+    if (inp->pool_mask) {
+        ggml_set_input(inp->pool_mask);
+    }
     ggml_set_input(inp->tail_idxs);
 
     // set_input fills them all, so keep them allocated even when no op reads them
     ggml_build_forward_expand(gf, inp->pool_cells);
     ggml_build_forward_expand(gf, inp->pool_idxs);
-    ggml_build_forward_expand(gf, inp->pool_mask);
+    if (inp->pool_mask) {
+        ggml_build_forward_expand(gf, inp->pool_mask);
+    }
     ggml_build_forward_expand(gf, inp->tail_idxs);
 
     inp->n_kv  = mctx_idx->get_n_kv();
@@ -1092,6 +1151,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     // scatter the fresh pooled keys into their rep rows, then gather all n_pool of them by cell:
     // the older pools come from the rows earlier ubatches wrote
     ggml_build_forward_expand(gf, kpool_cache.scatter_pooled(pooled_new, inp_kpool->new_pool_rep));
+    if (store_only) {
+        return nullptr;
+    }
     ggml_tensor * pooled = kpool_cache.gather_pooled(inp_kpool->pool_cells);
     pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, 1, n_pool);
     cb(pooled, "indexer_k", il);
@@ -1280,7 +1342,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
     // these nodes are added to the graph together so that they are not reordered
     // by doing so, the number of splits in the graph is reduced
     // expand k later to enable rope fusion which directly writes into k-v cache
-    ggml_build_forward_expand(gf, q_cur);
+    if (!store_only) {
+        ggml_build_forward_expand(gf, q_cur);
+    }
     ggml_build_forward_expand(gf, v_cur);
     ggml_build_forward_expand(gf, k_cur);
 
@@ -1293,6 +1357,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
 
         ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, k_cur, k_idxs, il));
         ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il));
+    }
+    if (store_only) {
+        return nullptr;
     }
 
     ggml_tensor * q = q_cur;
@@ -1401,8 +1468,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
         Kcur = ggml_pad(ctx0, Kcur, 0, 0, n_kv_pad, 0);
         Vcur = ggml_pad(ctx0, Vcur, 0, 0, n_kv_pad, 0);
         cur = build_attn_mha(Qcur, Kcur, Vcur, sel, nullptr, nullptr, nullptr, nullptr, nullptr, 0, kq_scale, il);
-    } else if (sel) {
+    } else if (qsa) {
         cur = build_attn_qsa(inp, Qcur, Kcur, Vcur, sel, sel_rows, inp_kpool->n_sel, kq_scale, il);
+        if (store_only) {
+            return nullptr;
+        }
     } else {
         cur = build_attn(inp,
                     nullptr, nullptr,
@@ -1669,6 +1739,24 @@ static void qwen4exp_ple_rows(const llama_hparams & hparams, const llama_token *
     }
 }
 
+// map the pages of the rows, else the graph has a page fault for each of them
+static void qwen4exp_map_rows(const ggml_tensor * t, const std::vector<int32_t> & rows) {
+#if defined(__linux__) && defined(MADV_POPULATE_READ)
+    const uintptr_t page = sysconf(_SC_PAGESIZE);
+    const size_t    size = ggml_row_size(t->type, t->ne[0]);
+    for (const int32_t r : rows) {
+        const uintptr_t row   = (uintptr_t) t->data + (size_t) r*t->nb[1];
+        const uintptr_t first = row/page*page;
+        if (madvise((void *) first, row + size - first, MADV_POPULATE_READ) != 0) {
+            return;
+        }
+    }
+#else
+    GGML_UNUSED(t);
+    GGML_UNUSED(rows);
+#endif
+}
+
 void llama_model_qwen4exp::prefetch_tokens(const llama_token * tokens, int32_t n_prev, int32_t n_tokens) const {
     if (hparams.ple_n_heads == 0 || !can_prefetch.count(per_layer_tok_embd)) {
         return;
@@ -1682,6 +1770,19 @@ void llama_model_qwen4exp::prefetch_tokens(const llama_token * tokens, int32_t n
         qwen4exp_ple_rows(hparams, t, idx.data() + (size_t) i * hparams.ple_n_heads);
     }
     llama_prefetch_rows(per_layer_tok_embd, idx.data(), idx.size());
+    {
+        std::lock_guard<std::mutex> lock(ahead_mutex);
+        ahead_rows = idx;
+    }
+
+    // TIGWELD_PLE_AHEAD=2
+    static const bool map = [] {
+        const char * e = getenv("TIGWELD_PLE_AHEAD");
+        return e != nullptr && atoi(e) >= 2;
+    }();
+    if (map) {
+        qwen4exp_map_rows(per_layer_tok_embd, idx);
+    }
 }
 
 class llm_graph_input_qwen4exp_ple : public llm_graph_input_i {
@@ -1764,7 +1865,11 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
     {
         ggml_tensor * ple = model.per_layer_tok_embd;
 
-        const bool prefetch = model.can_prefetch.count(ple);
+        bool prefetch = model.can_prefetch.count(ple);
+        if (const auto * m = dynamic_cast<const llama_model_qwen4exp *>(&model); prefetch && m != nullptr) {
+            std::lock_guard<std::mutex> lock(m->ahead_mutex);
+            prefetch = m->ahead_rows != idx;
+        }
         if (prefetch) {
             llama_prefetch_rows(ple, idx.data(), idx.size());
         }
@@ -1922,4 +2027,290 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
     cb(conv_out, "ple_conv_out", il);
 
     return ggml_add(ctx0, hidden, ggml_add(ctx0, gated, conv_out));
+}
+
+// the positions of the tokens [t0, t0 + n) of an ubatch of n_all tokens
+class llm_graph_input_pos_part : public llm_graph_input_pos {
+public:
+    llm_graph_input_pos_part(const llama_hparams & hparams, int64_t t0, int64_t n, int64_t n_all) :
+        llm_graph_input_pos(hparams.n_pos_per_embd(), hparams.rope_section_order), t0(t0), n(n), n_all(n_all) {}
+    virtual ~llm_graph_input_pos_part() = default;
+
+    void set_input(const llama_ubatch * ubatch) override {
+        if (ubatch->pos == nullptr) {
+            return;
+        }
+        GGML_ASSERT(ubatch->n_tokens == n_all);
+
+        data.resize(n*n_pos_per_embd);
+        for (uint32_t s = 0; s < n_pos_per_embd; ++s) {
+            std::copy_n(ubatch->pos + s*n_all + t0, n, data.begin() + s*n);
+        }
+
+        llama_ubatch ub = *ubatch;
+        ub.n_tokens = n;
+        ub.pos      = data.data();
+        ub.token    = ub.token ? ub.token + t0 : nullptr;
+        ub.type     = ub.type  ? ub.type  + t0 : nullptr;
+        llm_graph_input_pos::set_input(&ub);
+    }
+
+    bool can_reuse(const llm_graph_params & params) override {
+        return params.ubatch.n_tokens == n_all;
+    }
+
+    const int64_t t0;
+    const int64_t n;
+    const int64_t n_all;
+
+    std::vector<llama_pos> data;
+};
+
+// the recurrent states for the later parts of an ubatch: they are in its cells, no pending token is left
+class llm_graph_input_rs_cont : public llm_graph_input_rs {
+public:
+    llm_graph_input_rs_cont(const llm_graph_input_rs & first) : llm_graph_input_rs(first) {
+        cont = true;
+    }
+    virtual ~llm_graph_input_rs_cont() = default;
+
+    void set_input(const llama_ubatch * ubatch) override {
+        GGML_UNUSED(ubatch);
+
+        const auto fill = [&](ggml_tensor * t, const auto & value) {
+            if (t == nullptr || t->buffer == nullptr) {
+                return;
+            }
+            data.resize(ggml_nelements(t));
+            for (int64_t i = 0; i < (int64_t) data.size(); ++i) {
+                data[i] = value(i);
+            }
+            ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
+        };
+        fill(s_copy,   [&](int64_t i) { return (int32_t) (head + i); });
+        fill(rep_n,    [&](int64_t  ) { return 0; });
+        fill(rep_cols, [&](int64_t i) { return (int32_t) (i % n_conv); });
+    }
+
+    bool can_reuse(const llm_graph_params & params) override {
+        mctx = static_cast<const llama_memory_hybrid_context *>(params.mctx)->get_recr();
+        return s_copy->ne[0] == params.ubatch.n_seqs && head == mctx->get_head();
+    }
+
+    std::vector<int32_t> data;
+};
+
+// the tokens [t0, t0 + n) of an ubatch, with a graph object that builds only these
+struct llama_model_qwen4exp::graph::part {
+    int64_t t0 = 0;
+    int64_t n  = 0;
+
+    llm_graph_params       params; // the graph object refers to its ubatch and cparams
+    std::unique_ptr<graph> g;
+
+    std::unique_ptr<llm_graph_input_attn_kv> attn;  // these two are views of the inputs of the whole ubatch
+    std::unique_ptr<llm_graph_input_kpool>   kpool;
+    llm_graph_input_rs *                     rs = nullptr;
+
+    ggml_tensor * pos     = nullptr;
+    ggml_tensor * ple_emb = nullptr;
+
+    ggml_tensor * res_hc = nullptr;
+    hc_mix        mix    = {}; // the input of the next block
+};
+
+// part p of a layer needs only what the parts before it stored in this layer: the K/V rows, the pooled keys and the recurrent
+// states. all blocks are causal, so the result is the one of consecutive ubatches of the size of the parts
+void llama_model_qwen4exp::graph::build_parts(const llm_graph_params & params, int64_t n_parts) {
+    const int64_t hc = hparams.dsv4_hc_mult;
+
+    auto * inp = build_inp_mem_hybrid();
+
+    const auto * mctx_hyb = static_cast<const llama_memory_hybrid_idx_context *>(inp->mctx);
+    const auto * mctx_idx = mctx_hyb->get_idx();
+    GGML_ASSERT(!mctx_idx || mctx_idx->get_n_kv() == inp->mctx->get_attn()->get_n_kv());
+
+    ggml_tensor * ple_emb = nullptr;
+    if (hparams.ple_n_heads > 0) {
+        ple_emb = build_inp_ple(mctx_hyb);
+        ggml_build_forward_expand(gf, ple_emb);
+    }
+
+    ggml_tensor * inpL = build_inp_embd(model.tok_embd);
+    cb(inpL, "model.input_embed", -1);
+    ggml_build_forward_expand(gf, inpL);
+
+    llm_graph_input_kpool * inp_kpool = mctx_idx && hparams.indexer_kpool > 0 ? build_inp_kpool(mctx_hyb) : nullptr;
+
+    ggml_tensor * inp_out_ids = build_inp_out_ids();
+
+    llm_graph_input_attn_kv * inp_attn = inp->get_attn();
+    llm_graph_input_rs *      inp_rs   = inp->get_recr();
+    GGML_ASSERT(inp_attn->self_v_idxs->ne[0] == n_tokens);
+
+    // the same tensors with constant values
+    llm_graph_input_rs * inp_cont = nullptr;
+    {
+        auto cont = std::make_unique<llm_graph_input_rs_cont>(*inp_rs);
+        const int64_t n_seqs = ubatch.n_seqs;
+
+        cont->s_copy = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_seqs);
+        ggml_set_input(cont->s_copy);
+        ggml_set_name(cont->s_copy, "rs_s_copy_cont");
+        cont->s_copy_main = ggml_view_1d(ctx0, cont->s_copy, n_seqs, 0);
+        cont->s_copy_tail = ggml_view_1d(ctx0, cont->s_copy, n_seqs - 1, cont->s_copy->nb[0]);
+        cont->s_copy_rows = ggml_view_1d(ctx0, cont->s_copy, 0, 0);
+
+        if (cont->has_rep) {
+            cont->rep_cols = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, cont->n_conv, n_seqs);
+            ggml_set_input(cont->rep_cols);
+            ggml_set_name(cont->rep_cols, "rs_rep_cols_cont");
+            for (ggml_tensor ** t : { &cont->rep_cols_r, &cont->rep_cols_p }) {
+                if (*t != nullptr) {
+                    *t = (*t)->ne[0] == cont->n_conv ? cont->rep_cols : ggml_view_2d(ctx0, cont->rep_cols, (*t)->ne[0], n_seqs, cont->rep_cols->nb[1], 0);
+                }
+            }
+
+            cont->rep_n = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_seqs);
+            ggml_set_input(cont->rep_n);
+            ggml_set_name(cont->rep_n, "rs_rep_n_cont");
+        }
+        inp_cont = (llm_graph_input_rs *) res->add_input(std::move(cont));
+    }
+
+    // the columns [t0, t0 + n) of a matrix, or the elements of a vector
+    const auto cols = [&](ggml_tensor * t, const part & pt) {
+        return t->ne[1] == n_tokens ? ggml_view_2d(ctx0, t, t->ne[0], pt.n, t->nb[1], pt.t0*t->nb[1]) : ggml_view_1d(ctx0, t, pt.n, pt.t0*t->nb[0]);
+    };
+
+    std::vector<part> parts(n_parts);
+    for (int64_t ip = 0; ip < n_parts; ++ip) {
+        part & pt = parts[ip];
+        // no part is larger than the same part of a full ubatch
+        const auto start = [&](int64_t i) { return std::min<int64_t>(GGML_PAD((n_tokens*i + n_parts - 1)/n_parts, 64), n_tokens); };
+        pt.t0 = start(ip);
+        pt.n  = start(ip + 1) - pt.t0;
+        GGML_ASSERT(pt.n > 64);
+
+        pt.params = params;
+        llama_ubatch & ub = pt.params.ubatch;
+        ub.n_tokens     = pt.n;
+        ub.n_seq_tokens = pt.n;
+        ub.token        = ub.token    ? ub.token    + pt.t0 : nullptr;
+        ub.n_seq_id     = ub.n_seq_id ? ub.n_seq_id + pt.t0 : nullptr;
+        ub.seq_id       = ub.seq_id   ? ub.seq_id   + pt.t0 : nullptr;
+        ub.output       = ub.output   ? ub.output   + pt.t0 : nullptr;
+        ub.type         = ub.type     ? ub.type     + pt.t0 : nullptr;
+        ub.pos          = nullptr; // sections, see llm_graph_input_pos_part
+
+        // the graph has the banks of the MoE cache already
+        pt.params.moe_cache = nullptr;
+        pt.g.reset(new graph(pt.params, no_build{}));
+        pt.g->moe_cache       = moe_cache;
+        pt.g->n_tokens_ubatch = n_tokens;
+
+        pt.attn = std::make_unique<llm_graph_input_attn_kv>(*inp_attn);
+        pt.attn->self_k_idxs = cols(inp_attn->self_k_idxs, pt);
+        pt.attn->self_v_idxs = cols(inp_attn->self_v_idxs, pt);
+
+        if (inp_kpool) {
+            // each part pools all new blocks again, the ones with members in a later part are masked until then
+            pt.kpool = std::make_unique<llm_graph_input_kpool>(*inp_kpool);
+            pt.kpool->k_idxs    = cols(inp_kpool->k_idxs,    pt);
+            pt.kpool->pool_mask = cols(inp_kpool->pool_mask, pt);
+            pt.kpool->tail_idxs = cols(inp_kpool->tail_idxs, pt);
+        }
+
+        pt.rs = ip == 0 ? inp_rs : inp_cont;
+
+        auto pos = std::make_unique<llm_graph_input_pos_part>(hparams, pt.t0, pt.n, n_tokens);
+        pos->pos = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, pt.n*hparams.n_pos_per_embd());
+        ggml_set_input(pos->pos);
+        cb(pos->pos, "inp_pos", -1);
+        pt.pos = pos->pos;
+        res->add_input(std::move(pos));
+
+        if (ple_emb) {
+            pt.ple_emb = cols(ple_emb, pt);
+        }
+
+        pt.res_hc = ggml_repeat_4d(ctx0, ggml_reshape_3d(ctx0, cols(inpL, pt), n_embd, 1, pt.n), n_embd, hc, pt.n, 1);
+        cb(pt.res_hc, "hc_init", -1);
+        ggml_build_forward_expand(gf, pt.res_hc);
+    }
+    // the graph objects of the parts have set their own
+    res->set_params(params);
+
+    // the residual after a block and the mixer of the next block follow each other in the graph, so that they can be fused
+    const auto mix_attn = [&](part & pt, int il) {
+        const auto & layer = model.layers[il];
+        if (hparams.is_ple(il)) {
+            pt.res_hc = pt.g->build_ple(pt.rs, pt.ple_emb, pt.res_hc, il);
+        }
+        pt.mix = pt.g->build_hc_mix(pt.res_hc, layer.hc_attn_norm, layer.hc_attn_down, layer.hc_attn_up, layer.hc_attn_inject, layer.hc_attn_down_inject, il);
+        ggml_build_forward_expand(gf, pt.mix.cur);
+    };
+    const auto build_ffn_block = [&](graph & g, ggml_tensor * res_hc, ggml_tensor * cur, ggml_tensor * inject, int il) {
+        const auto & layer = model.layers[il];
+        res_hc = g.build_hc_combine(res_hc, cur, inject, il);
+        hc_mix ffn_mix = g.build_hc_mix(res_hc, layer.hc_ffn_norm, layer.hc_ffn_down, layer.hc_ffn_up, layer.hc_ffn_inject, layer.hc_ffn_down_inject, il);
+        cur = g.build_layer_ffn(ffn_mix.cur, il);
+        cb(cur, "ffn_out", il);
+        res_hc = g.build_hc_combine(res_hc, cur, ffn_mix.inject, il);
+        res_hc = g.build_cvec(res_hc, il);
+        cb(res_hc, "l_last", il);
+        return res_hc;
+    };
+
+    const bool crop = crop_before_nextn(inp_out_ids);
+
+    std::vector<ggml_tensor *> last(n_parts);
+    for (int il = 0; il < n_layer; ++il) {
+        for (int64_t ip = 0; ip < n_parts; ++ip) {
+            part & pt = parts[ip];
+            if (il == 0) {
+                mix_attn(pt, il);
+            }
+            ggml_tensor * cur = hparams.is_recr(il) ?
+                pt.g->build_layer_attn_linear(pt.rs, pt.mix.cur, il) :
+                pt.g->build_layer_attn(pt.attn.get(), mctx_hyb, pt.kpool.get(), pt.mix.cur, pt.pos, il);
+
+            if (il == n_layer - 1 && crop) {
+                ggml_build_forward_expand(gf, cur);
+                last[ip] = cur;
+                continue;
+            }
+
+            pt.res_hc = build_ffn_block(*pt.g, pt.res_hc, cur, pt.mix.inject, il);
+            if (il + 1 < n_layer) {
+                mix_attn(pt, il + 1);
+            } else {
+                ggml_build_forward_expand(gf, pt.res_hc);
+            }
+        }
+    }
+
+    // the parts one after the other
+    const auto join = [&](const auto & get, int dim) {
+        ggml_tensor * t = get(0);
+        for (int64_t ip = 1; ip < n_parts; ++ip) {
+            t = ggml_concat(ctx0, t, get(ip), dim);
+        }
+        return t;
+    };
+    ggml_tensor * res_hc = join([&](int64_t ip) { return parts[ip].res_hc; }, 2);
+
+    if (crop) {
+        // everything below is per token, so drop the rows that produce no output
+        ggml_tensor * cur    = ggml_get_rows(ctx0, join([&](int64_t ip) { return last[ip]; },             1), inp_out_ids);
+        ggml_tensor * inject = ggml_get_rows(ctx0, join([&](int64_t ip) { return parts[ip].mix.inject; }, 1), inp_out_ids);
+
+        res_hc = ggml_reshape_2d(ctx0, res_hc, n_embd*hc, res_hc->ne[2]);
+        res_hc = ggml_get_rows(ctx0, res_hc, inp_out_ids);
+        res_hc = ggml_reshape_3d(ctx0, res_hc, n_embd, hc, res_hc->ne[1]);
+
+        res_hc = build_ffn_block(*this, res_hc, cur, inject, n_layer - 1);
+    }
+
+    build_output(res_hc, inp_out_ids);
 }

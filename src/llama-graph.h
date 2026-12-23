@@ -374,6 +374,9 @@ public:
 
     // rows to gather, shared by all layers; empty when rs_in_place
     ggml_tensor * s_copy_rows; // I32 [n_rs] or [0]
+
+    // a later part of the ubatch: the part before it left the states in the cells of the ubatch, nothing is moved or cleared
+    bool cont = false;
 };
 
 class llm_graph_input_cross_embd : public llm_graph_input_i {
@@ -1178,6 +1181,9 @@ struct llm_graph_context {
     const int64_t n_tokens;
     const int64_t n_outputs;
     const int32_t n_ctx_orig; // yarn
+
+    // the tokens of the whole ubatch, more than n_tokens if this object builds a part of it
+    int64_t n_tokens_ubatch;
 
     const enum llama_pooling_type pooling_type;
     const enum llama_rope_type    rope_type;

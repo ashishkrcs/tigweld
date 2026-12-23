@@ -7,6 +7,8 @@
 // note: almost all graphs require at least sqrtf, so include cmath globally
 #include <cmath>
 #include <map>
+#include <mutex>
+#include <vector>
 
 class llama_memory_hybrid_idx_context;
 
@@ -3233,6 +3235,10 @@ struct llama_model_qwen4exp : public llama_model_base {
     memory_layers get_memory_layers(const llama_memory_params & params, const llama_cparams & cparams) const override;
     void prefetch_tokens(const llama_token * tokens, int32_t n_prev, int32_t n_tokens) const override;
 
+    // the rows of the n-gram table that the last prefetch_tokens() has read
+    mutable std::mutex           ahead_mutex;
+    mutable std::vector<int32_t> ahead_rows;
+
     // if false, the derived model does not use the LM head and builds its own output
     virtual bool has_lm_head() const { return true; }
 
@@ -3243,6 +3249,16 @@ struct llama_model_qwen4exp : public llama_model_base {
         struct no_build {};
         graph(const llm_graph_params & params, no_build) :
             llm_build_delta_net_base(params) {}
+
+        // a large ubatch goes through each layer in parts, one after the other: one upload of the experts serves them all
+        struct part;
+        void build_parts(const llm_graph_params & params, int64_t n_parts);
+
+        // the tail of the graph: the residual for the MTP head, the final mixer and the logits
+        void build_output(ggml_tensor * res_hc, ggml_tensor * inp_out_ids);
+
+        // the attention layers only write their K/V and indexer rows and return null, for a batch that nobody reads
+        bool store_only = false;
 
         // HC replaces every layer norm: residual is [n_embd, hc, n_tokens]
         struct hc_mix {

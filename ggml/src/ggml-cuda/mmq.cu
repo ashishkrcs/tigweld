@@ -3,6 +3,7 @@
 #include "mmq-config.cuh"
 #include "quantize.cuh"
 #include "mmid.cuh"
+#include "pp.cuh"
 
 #include <climits>
 #include <cstdint>
@@ -181,6 +182,10 @@ void ggml_cuda_mul_mat_q(
     GGML_ASSERT(        src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16);
     GGML_ASSERT(        dst->type  == GGML_TYPE_F32 || dst->type  == GGML_TYPE_BF16);
     GGML_ASSERT(!ids || ids->type  == GGML_TYPE_I32); // Optional, used for batched GGML_MUL_MAT_ID.
+
+    if (!fusion && (ids ? ggml_cuda_pp_mul_mat_id(ctx, src0, src1, ids, dst) : ggml_cuda_pp_mul_mat(ctx, src0, src1, dst))) {
+        return;
+    }
 
     // Fused gate/up/GLU: src0 is the up weight, dst the GLU output.
     // Fused scale (no gate): dst is the MUL_MAT whose attached weight scale is applied.

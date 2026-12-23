@@ -48,6 +48,19 @@ bool ggml_op_can_inplace(enum ggml_op op) {
     }
 }
 
+// TIGWELD_PARTS: the residual of a large batch is updated in place, without a mixing matrix each value only depends on its old value
+static bool ggml_node_can_inplace(const struct ggml_tensor * node) {
+    if (node->op == GGML_OP_DSV4_HC_POST) {
+        static int enabled = -1;
+        if (enabled < 0) {
+            const char * env = getenv("TIGWELD_PARTS");
+            enabled = env != NULL && atoi(env) > 0;
+        }
+        return enabled && node->src[3] == NULL && node->ne[2] > 64;
+    }
+    return ggml_op_can_inplace(node->op);
+}
+
 static size_t aligned_offset(const void * buffer, size_t offset, size_t alignment) {
     assert(alignment && !(alignment & (alignment - 1))); // power of 2
     size_t align = (alignment - (((uintptr_t)buffer + offset) % alignment)) % alignment;
@@ -699,7 +712,7 @@ static void ggml_gallocr_allocate_node(ggml_gallocr_t galloc, struct ggml_tensor
         assert(hn->addr.offset == 0);
 
         // try to reuse a parent's buffer (inplace)
-        if (ggml_op_can_inplace(node->op)) {
+        if (ggml_node_can_inplace(node)) {
             for (int i = 0; i < GGML_MAX_SRC; i++) {
                 struct ggml_tensor * parent = node->src[i];
                 if (parent == NULL) {

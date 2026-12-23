@@ -9,6 +9,7 @@
 #include "mmq-few.cuh"
 #include "mmvf.cuh"
 #include "mmvq.cuh"
+#include "pp.cuh"
 
 #include <cctype>
 #include <cstring>
@@ -437,6 +438,9 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     GGML_TENSOR_BINARY_OP_LOCALS
 
     if (ggml_cuda_op_mul_mat_use_fwht(dst) && ggml_cuda_op_fwht(ctx, src1, dst)) {
+        return false;
+    }
+    if (ggml_cuda_pp_mul_mat_float(ctx, src0, src1, dst)) {
         return false;
     }
 

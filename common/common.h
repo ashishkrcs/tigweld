@@ -1367,6 +1367,11 @@ enum ggml_opt_optimizer_type common_opt_get_optimizer(const char *);
 // prompt utils
 //
 
+// pinned host memory for large state data, null if it is switched off (TIGWELD_PIN_STATE=1 switches it on)
+// a copy from the device to new memory has to pin the memory first, which takes longer than the copy, so freed blocks are used again
+void * common_pinned_alloc(size_t size);
+bool   common_pinned_free (void * ptr, size_t size);
+
 // leave default-inserted elements uninitialized; callers must fill them before use
 template <typename T>
 struct common_no_init_allocator : std::allocator<T> {
@@ -1389,6 +1394,17 @@ struct common_no_init_allocator : std::allocator<T> {
 
     void deallocate(T * p, size_t n) {
         munmap(p, n * sizeof(T));
+    }
+#else
+    T * allocate(size_t n) {
+        void * p = common_pinned_alloc(n * sizeof(T));
+        return p ? (T *) p : std::allocator<T>::allocate(n);
+    }
+
+    void deallocate(T * p, size_t n) {
+        if (!common_pinned_free(p, n * sizeof(T))) {
+            std::allocator<T>::deallocate(p, n);
+        }
     }
 #endif
 };

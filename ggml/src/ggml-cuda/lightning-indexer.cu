@@ -507,11 +507,42 @@ static __global__ void lightning_indexer_kernel_tile(
         );                                                                                  \
     } else
 
+// the mask for the intervals {first visible key, number of visible keys}
+static __global__ void lightning_indexer_range_kernel(const char * range, const size_t nbr1, const size_t nbr3, half * mask, const int64_t n_kv, const int64_t n_batch) {
+    const int64_t i = (int64_t) blockIdx.x*blockDim.x + threadIdx.x;
+    if (i < n_kv) {
+        const int2 r = *(const int2 *) (range + blockIdx.y*nbr1 + blockIdx.z*nbr3);
+        mask[(blockIdx.z*n_batch + blockIdx.y)*n_kv + i] = __float2half(i >= r.x && i < (int64_t) r.x + r.y ? 0.0f : -INFINITY);
+    }
+}
+
 void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * q = dst->src[0];
     const ggml_tensor * k = dst->src[1];
     const ggml_tensor * w = dst->src[2]; // weights
     const ggml_tensor * m = dst->src[3]; // mask
+
+    if (m->type == GGML_TYPE_I32) {
+        // the kernels take a mask
+        ggml_cuda_pool_alloc<half> full(ctx.pool(), k->ne[2]*m->ne[1]*m->ne[3]);
+        lightning_indexer_range_kernel<<<dim3((k->ne[2] + 255)/256, m->ne[1], m->ne[3]), 256, 0, ctx.stream()>>>(
+            (const char *) m->data, m->nb[1], m->nb[3], full.get(), k->ne[2], m->ne[1]);
+        CUDA_CHECK(cudaGetLastError());
+
+        ggml_tensor mask = *m;
+        mask.type  = GGML_TYPE_F16;
+        mask.ne[0] = k->ne[2];
+        mask.nb[0] = sizeof(half);
+        mask.nb[1] = mask.nb[0]*mask.ne[0];
+        mask.nb[2] = mask.nb[1]*mask.ne[1];
+        mask.nb[3] = mask.nb[2];
+        mask.data  = full.get();
+
+        ggml_tensor res = *dst;
+        res.src[3] = &mask;
+        ggml_cuda_lightning_indexer(ctx, &res);
+        return;
+    }
 
     GGML_ASSERT(dst->type == GGML_TYPE_F32);
     GGML_ASSERT(  q->type == GGML_TYPE_F32);

@@ -2357,6 +2357,16 @@ static size_t ggml_cuda_kernel_copy_max() {
     return res;
 }
 
+// TIGWELD_KERNEL_COPY_LARGE=<n>: copies of n bytes to 64 MiB run as a kernel too, 0: none
+// n is larger than a tensor of one expert: only the inputs of large batches, which would wait for the experts queued before them
+static bool ggml_cuda_kernel_copy_large(size_t size) {
+    static const size_t min_size = [] {
+        const char * env = getenv("TIGWELD_KERNEL_COPY_LARGE");
+        return env ? (size_t) std::max(0, atoi(env)) : (size_t) 0;
+    }();
+    return min_size > 0 && size >= min_size && size <= 64*1024*1024;
+}
+
 static __global__ void ggml_cuda_kernel_copy(uint32_t * __restrict__ dst, const uint32_t * __restrict__ src, int n) {
     for (int i = blockIdx.x*blockDim.x + threadIdx.x; i < n; i += gridDim.x*blockDim.x) {
         dst[i] = src[i];
@@ -2409,7 +2419,7 @@ static bool ggml_cuda_copies_overlap(const ggml_backend_cuda_context::small_copi
 // the copy engine runs the copies of all streams in order, so a small copy waits for the large uploads queued before it
 // a kernel reads or writes the pinned host memory itself
 static bool ggml_cuda_try_kernel_copy(ggml_backend_cuda_context * ctx, void * dst, const void * src, const void * host, size_t size) {
-    if (size == 0 || size > ggml_cuda_kernel_copy_max() || (size | (uintptr_t) dst | (uintptr_t) src) % sizeof(uint32_t) != 0) {
+    if (size == 0 || (size > ggml_cuda_kernel_copy_max() && !ggml_cuda_kernel_copy_large(size)) || (size | (uintptr_t) dst | (uintptr_t) src) % sizeof(uint32_t) != 0) {
         return false;
     }
     cudaPointerAttributes attr;

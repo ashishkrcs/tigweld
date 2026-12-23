@@ -26,6 +26,7 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <mutex>
 #include <random>
 #include <regex>
 #include <sstream>
@@ -2898,6 +2899,98 @@ bool common_prompt_batch_decode(
     }
 
     return true;
+}
+
+struct common_pinned_pool {
+    static constexpr size_t min_size   = 4*1024*1024;
+    static constexpr size_t max_size   = 256*1024*1024;
+    static constexpr int    n_free_max = 3;
+
+    struct block {
+        ggml_backend_buffer_t buf;
+        void *                base;
+        size_t                size;
+        bool                  used;
+    };
+
+    std::mutex                 mutex;
+    std::vector<block>         blocks;
+    ggml_backend_buffer_type_t buft = nullptr;
+
+    common_pinned_pool() {
+        const char * env = getenv("TIGWELD_PIN_STATE");
+        if (env == nullptr || atoi(env) == 0) {
+            return;
+        }
+        for (size_t i = 0; i < ggml_backend_dev_count() && buft == nullptr; ++i) {
+            ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+            if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+                buft = ggml_backend_dev_host_buffer_type(dev);
+            }
+        }
+    }
+
+    void * alloc(size_t size) {
+        std::lock_guard<std::mutex> lock(mutex);
+
+        block * best = nullptr;
+        for (auto & cur : blocks) {
+            if (!cur.used && cur.size >= size && cur.size <= size + size/4 && (best == nullptr || cur.size < best->size)) {
+                best = &cur;
+            }
+        }
+        if (best == nullptr) {
+            ggml_backend_buffer_t buf = ggml_backend_buft_alloc_buffer(buft, size);
+            if (buf == nullptr) {
+                return nullptr;
+            }
+            blocks.push_back({ buf, ggml_backend_buffer_get_base(buf), size, false });
+            best = &blocks.back();
+        }
+        best->used = true;
+        return best->base;
+    }
+
+    bool free(void * ptr) {
+        std::lock_guard<std::mutex> lock(mutex);
+
+        const auto it = std::find_if(blocks.begin(), blocks.end(), [&](const block & cur) { return cur.base == ptr; });
+        if (it == blocks.end()) {
+            return false;
+        }
+        it->used = false;
+
+        const auto n_free = std::count_if(blocks.begin(), blocks.end(), [](const block & cur) { return !cur.used; });
+        if (n_free > n_free_max) {
+            // the oldest free block goes, its size may no longer be in use
+            const auto old = std::find_if(blocks.begin(), blocks.end(), [](const block & cur) { return !cur.used; });
+            ggml_backend_buffer_free(old->buf);
+            blocks.erase(old);
+        }
+        return true;
+    }
+
+    // never destroyed, the device may be gone at exit
+    static common_pinned_pool & get() {
+        static common_pinned_pool * pool = new common_pinned_pool();
+        return *pool;
+    }
+};
+
+void * common_pinned_alloc(size_t size) {
+    if (size < common_pinned_pool::min_size || size > common_pinned_pool::max_size) {
+        return nullptr;
+    }
+    auto & pool = common_pinned_pool::get();
+    return pool.buft ? pool.alloc(size) : nullptr;
+}
+
+bool common_pinned_free(void * ptr, size_t size) {
+    if (size < common_pinned_pool::min_size || size > common_pinned_pool::max_size) {
+        return false;
+    }
+    auto & pool = common_pinned_pool::get();
+    return pool.buft && pool.free(ptr);
 }
 
 size_t common_prompt_checkpoint::size() const {

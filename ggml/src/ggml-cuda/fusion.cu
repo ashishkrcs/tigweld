@@ -14,6 +14,7 @@
 #include "mmvq.cuh"
 #include "moe-weighted-reduction.cuh"
 #include "norm.cuh"
+#include "pp.cuh"
 #include "qsa-select.cuh"
 #include "rope.cuh"
 #include "snake.cuh"
@@ -1451,6 +1452,12 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
     return false;
 }
 
+// more than 32 tokens need the kernels of pp.cu, for one sequence
+static bool ggml_cuda_ssm_conv_long(const ggml_tensor * x, const ggml_tensor * w, const ggml_tensor * silu) {
+    return ggml_cuda_pp_enabled(GGML_CUDA_PP_CONV, x->ne[1]) && x->ne[2] == 1 && ggml_cuda_is_aligned(x, 16) && ggml_cuda_is_aligned(silu, 16) &&
+        ggml_is_contiguous(w) && (uintptr_t) w->data % 16 == 0;
+}
+
 // conv history of a recurrent layer (build_conv_state_replay):
 // GET_ROWS(hist, cols) -> CONCAT(win, x) -> the store (VIEW, RESHAPE, VIEW, CPY) -> TRANSPOSE -> CONT -> SSM_CONV -> SILU
 static int ggml_cuda_try_fuse_ssm_conv_hist(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
@@ -1501,14 +1508,14 @@ static int ggml_cuda_try_fuse_ssm_conv_hist(ggml_backend_cuda_context * cuda_ctx
         }
     }
     // the kernel takes d_conv 4 and one thread per channel in blocks of 128
-    if (n_conv != 3 || w->ne[0] != n_conv + 1 || w->ne[1] != C || C % 128 != 0 || n_t < 1 || n_t > 32 || cat->ne[3] != 1 ||
+    if (n_conv != 3 || w->ne[0] != n_conv + 1 || w->ne[1] != C || C % 128 != 0 || n_t < 1 || (n_t > 32 && !ggml_cuda_ssm_conv_long(x, w, silu)) || cat->ne[3] != 1 ||
         hist->ne[0] != C || hist->ne[2] != S || cols->ne[0] != n_conv || cols->ne[1] != S || cols->nb[0] != sizeof(int32_t) ||
         x->ne[0] != C || x->ne[2] != S || !ggml_is_contiguous(cat) || !ggml_is_contiguous(silu) ||
         silu->ne[0] != C || silu->ne[1] != n_t || silu->ne[2] != S) {
         return 0;
     }
     // the store keeps the last n_dst columns
-    if (n_dst < 1 || n_dst > n_conv + n_t || tail->ne[0] != C || tail->ne[2] != S || tail->nb[1] != cat->nb[1] ||
+    if (n_dst < 1 || n_dst > n_conv + n_t || (n_t > 32 && n_dst > n_t) || tail->ne[0] != C || tail->ne[2] != S || tail->nb[1] != cat->nb[1] ||
         tail->nb[2] != cat->nb[2] || tail->view_offs != (size_t) (n_conv + n_t - n_dst)*cat->nb[1] || !ggml_are_same_shape(tail, store)) {
         return 0;
     }
@@ -1599,7 +1606,7 @@ static int ggml_cuda_try_fuse_ssm_conv_state(ggml_backend_cuda_context * cuda_ct
         }
     }
     // the kernel takes d_conv 4 and one thread per channel in blocks of 128
-    if (n_conv != 3 || w->ne[0] != n_conv + 1 || w->ne[1] != C || C % 128 != 0 || n_t < 1 || n_t > 32 || cat->ne[3] != 1 ||
+    if (n_conv != 3 || w->ne[0] != n_conv + 1 || w->ne[1] != C || C % 128 != 0 || n_t < 1 || (n_t > 32 && !ggml_cuda_ssm_conv_long(x, w, silu)) || cat->ne[3] != 1 ||
         state->ne[1] != C || state->ne[2] != S || x->ne[0] != C || x->ne[2] != S || !ggml_is_contiguous(cat) ||
         !ggml_is_contiguous(silu) || silu->ne[0] != C || silu->ne[1] != n_t || silu->ne[2] != S) {
         return 0;
@@ -1845,8 +1852,17 @@ static int ggml_cuda_try_fuse_gdn_prologue(ggml_backend_cuda_context * cuda_ctx,
 
     // only together with the stores, and only where the kernel with the prologue runs
     ggml_cuda_gated_delta_net_fused_cache cache;
-    const int skip = ggml_cuda_try_gdn_cache_fusion(cgraph, i + n - 1, cache);
-    if (skip == 0 || !ggml_cuda_gated_delta_net_prologue_supported(cuda_ctx->device, gdn, cache)) {
+    int skip = ggml_cuda_try_gdn_cache_fusion(cgraph, i + n - 1, cache);
+
+    // the kernels for large batches, a large batch stores only its first tokens as pending
+    const bool pp = skip > 0 && cache.in_dst[0] == nullptr && ggml_cuda_pp_gated_delta_net_supported(gdn);
+    ggml_cuda_pp_gdn_store pp_st[4] = {};
+    int64_t pp_n_st = 0;
+    if (pp && gdn->src[6] != nullptr) {
+        skip = ggml_cuda_pp_match_gdn_stores(cgraph, i + n - 1, skip, pp_st, pp_n_st);
+    }
+
+    if (skip == 0 || (!pp && !ggml_cuda_gated_delta_net_prologue_supported(cuda_ctx->device, gdn, cache))) {
         return 0;
     }
 
@@ -1902,6 +1918,11 @@ static int ggml_cuda_try_fuse_gdn_prologue(ggml_backend_cuda_context * cuda_ctx,
     pro.alpha    = (const float *) alpha->data;
     pro.dt       = (const float *) dt->data;
     pro.a        = (const float *) a->data;
+
+    if (pp) {
+        ggml_cuda_pp_gated_delta_net(*cuda_ctx, gdn, cache.data, pro, pp_st, pp_n_st);
+        return n - 1 + skip;
+    }
 
     ggml_cuda_op_gated_delta_net_prologue(*cuda_ctx, gdn, cache, pro);
     return n - 1 + skip;
@@ -2098,6 +2119,9 @@ static int ggml_cuda_try_fuse_qsa_select(ggml_backend_cuda_context * cuda_ctx, g
 }
 
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    if (int n = ggml_cuda_try_fuse_pp(cuda_ctx, cgraph, i)) {
+        return n;
+    }
     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
         return n;
     }

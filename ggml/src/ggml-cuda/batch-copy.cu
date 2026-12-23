@@ -146,6 +146,12 @@ static bool ggml_cuda_copy_tensor_n(int device, cudaMemcpyKind direction,
     if (end - begin > payload_bytes && end - begin - payload_bytes > payload_bytes) {
         return false;
     }
+    // Memory that is pinned already needs no registration, the caller copies tensor by tensor.
+    cudaPointerAttributes attr = {};
+    if (cudaPointerGetAttributes(&attr, (void *) begin) == cudaSuccess && attr.type == cudaMemoryTypeHost) {
+        return false;
+    }
+    (void) cudaGetLastError();
     // Register and map the CPU span for direct kernel access.
     ggml_cuda_batch_copy_mapping mapping((void *) begin, end - begin);
     if (!mapping.host) {

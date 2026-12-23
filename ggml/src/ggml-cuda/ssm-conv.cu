@@ -1,6 +1,7 @@
 #include "common-context.cuh"
 #include "common-launch.cuh"
 #include "convert.cuh"
+#include "pp.cuh"
 #include "ssm-conv.cuh"
 #include "unary.cuh"
 
@@ -199,6 +200,11 @@ void ggml_cuda_op_ssm_conv_state(ggml_backend_cuda_context & ctx, const ggml_cud
     const int64_t nr  = silu_dst->ne[0];
     const int64_t n_t = silu_dst->ne[1];
     const int64_t n_s = silu_dst->ne[2];
+
+    if (n_t > 32) {
+        ggml_cuda_pp_ssm_conv_state(ctx, args, conv_w, silu_dst);
+        return;
+    }
 
     const int threads = 128;
 

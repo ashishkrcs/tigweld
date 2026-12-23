@@ -9,6 +9,7 @@
 #include "fattn-vec.cuh"
 #include "fattn-gqa.cuh"
 #include "fattn.cuh"
+#include "pp.cuh"
 
 template <int ncols1>
 __launch_bounds__(FATTN_KQ_STRIDE/2, 1)
@@ -1193,7 +1194,7 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
     GGML_ASSERT(K != nullptr);
     GGML_ASSERT(V != nullptr);
 
-    const best_fattn_kernel kernel = ggml_cuda_get_best_fattn_kernel(device, dst);
+    const best_fattn_kernel kernel = ggml_cuda_pp_flash_attn_supported(device, dst) ? BEST_FATTN_KERNEL_NONE : ggml_cuda_get_best_fattn_kernel(device, dst);
 
     bool need_f16_K = false;
     bool need_f16_V = false;
@@ -1224,6 +1225,10 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
 
 void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ggml_cuda_set_device(ctx.device);
+    if (ggml_cuda_pp_flash_attn_supported(ctx.device, dst)) {
+        ggml_cuda_pp_flash_attn(ctx, dst);
+        return;
+    }
     switch (ggml_cuda_get_best_fattn_kernel(ggml_cuda_get_device(), dst)) {
         case BEST_FATTN_KERNEL_NONE:
             GGML_ABORT("fatal error");

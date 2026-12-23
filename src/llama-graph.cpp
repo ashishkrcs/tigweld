@@ -1799,6 +1799,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     n_tokens         (ubatch.n_tokens),
     n_outputs        (params.n_outputs),
     n_ctx_orig       (cparams.n_ctx_orig_yarn),
+    n_tokens_ubatch  (ubatch.n_tokens),
     pooling_type     (cparams.pooling_type),
     rope_type        (hparams.rope_type),
     sched            (params.sched),
@@ -2040,7 +2041,7 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
     // the experts in the MoE cache are selected by their slots
     ggml_tensor * res = slots == nullptr ?
         ggml_mul_mat_id_ext(ctx0, w, cur_mm, ids, w_s, x_s) :
-        ggml_mul_mat_id_ext(ctx0, cached ? moe_cache->get_experts(w, il, ubatch.n_tokens) : w, cur_mm, slots,
+        ggml_mul_mat_id_ext(ctx0, cached ? moe_cache->get_experts(w, il, n_tokens_ubatch) : w, cur_mm, slots,
             w_s ? (cached ? moe_cache->get_scales(w, LLAMA_MOE_CACHE_SCALE_WEIGHT, il) : w_s) : nullptr,
             x_s ? (cached ? moe_cache->get_scales(w, LLAMA_MOE_CACHE_SCALE_INPUT,  il) : x_s) : nullptr);
 
@@ -4424,7 +4425,7 @@ ggml_tensor * llm_graph_context::build_rs(
                bool   gathered) const {
     const auto * kv_state = inp->mctx;
 
-    const bool in_place = inp->rs_in_place && !get_state_rows && !gathered;
+    const bool in_place = (inp->rs_in_place || inp->cont) && !get_state_rows && !gathered;
 
     // the snapshot mode is fixed per context, so the graph shape is stable
     const bool from_cache = !gathered && !kv_state->get_rs_snapshots();
@@ -4435,7 +4436,8 @@ ggml_tensor * llm_graph_context::build_rs(
     ggml_tensor * state_copy = get_state_rows ? inp->s_copy_tail : from_cache ? inp->s_copy_rows : inp->s_copy;
 
     return build_rs(s, state_copy, inp->s_copy_main, state_size, n_seqs,
-                    kv_state->get_n_rs(), kv_state->get_head(), kv_state->get_size(), kv_state->get_rs_z(),
+                    inp->cont ? n_seqs : kv_state->get_n_rs(), kv_state->get_head(), kv_state->get_size(),
+                    inp->cont ? -1 : kv_state->get_rs_z(),
                     get_state_rows, in_place, from_cache);
 }
 
