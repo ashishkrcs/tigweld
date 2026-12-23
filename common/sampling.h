@@ -4,6 +4,7 @@
 
 #include "common.h"
 
+#include <random>
 #include <string>
 #include <vector>
 
@@ -90,6 +91,14 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sample
 
 // as above, but verifies by rejection sampling; draft_q holds the draft's candidates per token
 std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, const std::vector<std::vector<llama_token_data>> & draft_q, bool grammar_first = false);
+
+// as above, but accepts or rejects the draft tokens together (block verification, arXiv 2403.10444), which accepts more of them
+std::vector<llama_token> common_sampler_sample_and_accept_n_block(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, const std::vector<std::vector<llama_token_data>> & draft_q);
+
+// the rule of the block verification: p[i] is the distribution of the target after i draft tokens, q[i] the one that draft[i] was drawn from
+// the sum of q[i] may be below 1, the rest is the chance that the drafter gives no token at place i; q may have one more entry than the draft: the place without a token
+// returns the number of accepted tokens, next is the token after them. entries of p behind a token with p = 0 are not read
+size_t common_sampler_verify_block(const std::vector<std::vector<llama_token_data>> & p, const std::vector<std::vector<llama_token_data>> & q, const llama_tokens & draft, std::mt19937 & rng, llama_token & next);
 
 // assume idxs == [ 0, 1, 2, ..., draft.size() ]
 std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sampler * gsmpl, struct llama_context * ctx, const llama_tokens & draft, bool grammar_first = false);

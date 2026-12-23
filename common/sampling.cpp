@@ -15,6 +15,8 @@
 #include <cmath>
 #include <cstring>
 #include <random>
+#include <set>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -948,6 +950,149 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct com
 
         result.push_back(id);
     }
+
+    return result;
+}
+
+using common_token_law = std::vector<llama_token_data>;
+
+// the law of the target at one output, without the tokens that the grammar rejects. id: a token drawn from it
+static void common_sampler_law(struct common_sampler * gsmpl, struct llama_context * ctx, int idx, common_token_law & law, llama_token & id) {
+    id = common_sampler_sample(gsmpl, ctx, idx, false);
+
+    const auto * cur_p = common_sampler_get_candidates(gsmpl, false);
+    law.assign(cur_p->data, cur_p->data + cur_p->size);
+
+    if (!grammar_should_apply(gsmpl)) {
+        return;
+    }
+
+    llama_token_data_array arr = { law.data(), law.size(), -1, false };
+    llama_sampler_apply(gsmpl->grmr, &arr);
+
+    float sum = 0.0f;
+    for (auto & t : law) {
+        t.p = t.logit == -INFINITY ? 0.0f : t.p;
+        sum += t.p;
+    }
+    for (auto & t : law) {
+        t.p = sum > 0.0f ? t.p/sum : (t.id == id ? 1.0f : 0.0f);
+    }
+}
+
+// sum of max(0, c*p - q), with rng: also draws a token from it
+static float common_law_residual(const common_token_law & p, const common_token_law * q, float c, std::mt19937 * rng, llama_token & id) {
+    auto rest = [&](const llama_token_data & t) {
+        return std::max(0.0f, c*t.p - (q ? prob_of(q->data(), q->size(), t.id) : 0.0f));
+    };
+
+    float sum = 0.0f;
+    for (const auto & t : p) {
+        sum += rest(t);
+    }
+    if (!rng || sum <= 0.0f) {
+        return sum;
+    }
+
+    float u = std::uniform_real_distribution<float>(0.0f, 1.0f)(*rng)*sum;
+    for (const auto & t : p) {
+        const float r = rest(t);
+        if (r > 0.0f) {
+            id = t.id;
+            u -= r;
+            if (u <= 0.0f) {
+                break;
+            }
+        }
+    }
+    return sum;
+}
+
+size_t common_sampler_verify_block(const std::vector<common_token_law> & p, const std::vector<common_token_law> & q, const llama_tokens & draft, std::mt19937 & rng, llama_token & next) {
+    std::uniform_real_distribution<float> uni(0.0f, 1.0f);
+
+    // c[i]: chance that the first i tokens are accepted, given that they were drafted
+    // h[i]: chance that the step ends after i tokens, given that it does not go further
+    std::vector<float> c = { 1.0f };
+    std::vector<float> h;
+    for (size_t i = 0; ; ++i) {
+        const float s = common_law_residual(p[i], i < q.size() ? &q[i] : nullptr, c[i], nullptr, next);
+        h.push_back(s > 0.0f ? s/(s + 1.0f - c[i]) : 0.0f);
+        if (i == draft.size()) {
+            break;
+        }
+        const float p_x = prob_of(p[i].data(), p[i].size(), draft[i]);
+        const float q_x = prob_of(q[i].data(), q[i].size(), draft[i]);
+        c.push_back(q_x > 0.0f ? std::min(1.0f, c[i]*p_x/q_x) : 0.0f);
+        if (c.back() <= 0.0f) {
+            c.pop_back();
+            break;
+        }
+    }
+
+    size_t n = h.size() - 1;
+    while (n > 0 && uni(rng) >= h[n]) {
+        --n;
+    }
+    if (common_law_residual(p[n], n < q.size() ? &q[n] : nullptr, c[n], &rng, next) <= 0.0f) {
+        // rounding, the chance of this case is 0
+        common_law_residual(p[n], nullptr, 1.0f, &rng, next);
+    }
+    return n;
+}
+
+// true if a sampler reads the accepted tokens, so that the law of a row depends on more than its logits
+static bool common_sampler_has_state(const struct common_sampler * gsmpl) {
+    if (gsmpl->grmr || gsmpl->rbudget) {
+        return true;
+    }
+    static const std::set<std::string> fixed = { "logit-bias", "top-k", "top-p", "min-p", "typical", "temp", "temp-ext", "dist", "greedy" };
+    for (int i = 0; i < llama_sampler_chain_n(gsmpl->chain); ++i) {
+        const char * name = llama_sampler_name(llama_sampler_chain_get(gsmpl->chain, i));
+        if (name[0] != '?' && !fixed.count(name)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+std::vector<llama_token> common_sampler_sample_and_accept_n_block(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, const std::vector<common_token_law> & draft_q) {
+    const size_t n = draft.size();
+
+    GGML_ASSERT(idxs.size() == n + 1);
+    GGML_ASSERT(draft_q.size() == n);
+
+    // samplers with a state would have to go along the whole draft and come back, the copy costs more than this rule gains
+    if (common_sampler_has_state(gsmpl)) {
+        return common_sampler_sample_and_accept_n_rejection(gsmpl, ctx, idxs, draft, draft_q);
+    }
+
+    std::vector<common_token_law> p(n + 1);
+    llama_token next = LLAMA_TOKEN_NULL;
+
+    for (size_t i = 0; i <= n; ++i) {
+        common_sampler_law(gsmpl, ctx, idxs[i], p[i], next);
+        if (i == n || prob_of(p[i].data(), p[i].size(), draft[i]) <= 0.0f) {
+            break;
+        }
+    }
+
+    const size_t n_acc = common_sampler_verify_block(p, draft_q, draft, gsmpl->rng, next);
+
+    std::vector<llama_token> result;
+
+    const llama_vocab * vocab = llama_model_get_vocab(llama_get_model(ctx));
+    for (size_t i = 0; i < n_acc; ++i) {
+        common_sampler_accept(gsmpl, draft[i], true);
+        result.push_back(draft[i]);
+        // do not accept draft tokens after an EOG - they are not output but would stay in the context
+        if (llama_vocab_is_eog(vocab, draft[i]) && i + 1 < n) {
+            return result;
+        }
+    }
+
+    common_sampler_accept(gsmpl, next, true);
+    result.push_back(next);
 
     return result;
 }
