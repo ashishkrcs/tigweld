@@ -2410,6 +2410,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         cache->elastic_compute(arena.range.base != nullptr && !cparams.training ? &arena.range : nullptr, ubatch.n_tokens);
         if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && !sched_child && !cparams.training) {
             cache->stream_begin(ubatch.n_tokens);
+            cache->read_first(ubatch.token, ubatch.n_tokens);
         }
     }
 

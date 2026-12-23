@@ -2397,6 +2397,26 @@ static void ggml_backend_sched_prefetch_inputs(ggml_backend_sched_t sched, int s
     }
 }
 
+// the scheduler and the split whose host weights are copied in this thread
+static thread_local ggml_backend_sched_t ggml_backend_sched_copy_sched = NULL;
+static thread_local int                  ggml_backend_sched_copy_split = 0;
+
+// for the copy callback: the graph of the next split, if it is on the host and all its inputs are in its memory after a synchronize of the backend of this split
+// not in ggml-backend.h, the callback declares it
+GGML_API struct ggml_cgraph * ggml_backend_sched_next_host_graph(void);
+struct ggml_cgraph * ggml_backend_sched_next_host_graph(void) {
+    ggml_backend_sched_t sched = ggml_backend_sched_copy_sched;
+    const int split_id = ggml_backend_sched_copy_split;
+    if (sched == NULL || sched->callback_eval || sched->n_prefetched == 0 || sched->prefetch_split != split_id + 1) {
+        return NULL;
+    }
+    struct ggml_backend_sched_split * next = &sched->splits[split_id + 1];
+    if (next->n_inputs != sched->n_prefetched || ggml_backend_dev_type(ggml_backend_get_device(sched->backends[next->backend_id])) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+        return NULL;
+    }
+    return &next->graph;
+}
+
 // ---- timers and traces of the graph computation ----
 // TIGWELD_TRACE: per-phase timing of graph computation (compute per backend,
 // input copies, waits for the previous split's backend, tail synchronization).
@@ -2560,12 +2580,15 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         // after the copies above, which may read host memory reused by the copies of the next split
         // before the weights, whose copy callback may queue large uploads
         ggml_backend_sched_prefetch_inputs(sched, split_id);
+        ggml_backend_sched_copy_sched = sched;
+        ggml_backend_sched_copy_split = split_id;
         for (int input_id = 0; input_id < split->n_inputs; input_id++) {
             struct ggml_tensor * input = split->inputs[input_id].tensor;
             if (ggml_backend_sched_is_host_weight(input) && ggml_backend_sched_split_input_requires_copy(sched, &split->inputs[input_id])) {
                 ggml_backend_sched_copy_input(sched, split, input_id);
             }
         }
+        ggml_backend_sched_copy_sched = NULL;
         if (FT_TRACE) ftw_copy += ft_ms(ft_t_copy);
 
         // this split can write the host memory that the other backend reads

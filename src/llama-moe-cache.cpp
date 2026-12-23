@@ -45,6 +45,8 @@
 #include <io.h>
 #endif
 
+struct ggml_cgraph * ggml_backend_sched_next_host_graph(void); // in ggml-backend.cpp, for copy callbacks
+
 namespace {
 
 // ClassLRU: one LRU list per frequency class, over the experts of a group of layers
@@ -1271,6 +1273,7 @@ struct llama_moe_cache::impl {
         int32_t budget = 4;  // uploads per layer
 
         std::vector<float> pred;          // [n_expert*n_tokens] of the layer that runs
+        std::vector<float> logits;        // [n_expert*n_tokens] of the router of the layer that runs, for memory
         int32_t il       = -1;            // the layer of pred, -1 if none
         int32_t n_tokens = 0;
         int32_t next     = -1;            // the layer that experts are for
@@ -1284,9 +1287,11 @@ struct llama_moe_cache::impl {
     } ahead;
 
     // TIGWELD_LATE_FILL=1: the CPU computes all misses of a small ubatch, those that enter the cache are uploaded on the second stream next to it
+    // =2: they start with the lookup of the next layer, so that the CPU has the RAM alone
     struct late_fills {
         static constexpr int n_events = 16;
         bool    enabled = false;
+        bool    defer   = false;
         bool    pending = false;          // the device may not have finished the uploads
         int32_t il      = -1;             // the layer of todo
         std::vector<moe_cache_lru::fill> todo;
@@ -1309,10 +1314,24 @@ struct llama_moe_cache::impl {
         std::vector<guess>   top, todo;
         std::vector<uint8_t> likely;
 
+        // TIGWELD_NEXT_MEMORY=<n>: the errors of the predictions at the last n tokens correct the next ones
+        std::unique_ptr<ggml_cpu_moe_next, void (*)(ggml_cpu_moe_next *)> memory{ nullptr, ggml_cpu_moe_next_free };
+        std::vector<float>   logits;      // of the router of layer il
+        std::vector<uint8_t> cached;      // [n_expert]
+        int32_t il_predicted = -1;        // the last layer with a prediction, its router has not run
+
         size_t n_cpu  = 0;                // experts computed on the CPU after a prediction
         size_t n_seen = 0;                // of these, predicted
         size_t n_job  = 0;
     } reading;
+
+    // TIGWELD_L3_FIRST=<file>: the experts that the first layer most likely selects for each token, no layer before it predicts them
+    // int32 n_vocab, k, then [n_vocab][k] x (uint8 expert, int8 margin*8), best first
+    struct {
+        int32_t n_vocab = 0;
+        int32_t k       = 0;
+        std::vector<uint8_t> data;
+    } first;
 
     struct binding {
         int32_t id;           // device
@@ -1795,6 +1814,10 @@ struct llama_moe_cache::impl {
             const size_t  budget    = forced[ig] ? alloc_size(g, n_expert_used) :
                 dev_host[g.id] > 0 ? (size_t) (dev_budget[g.id]*g.host_bytes/dev_host[g.id]) : 0;
             const int32_t max_slots = g.layers.size()*n_expert;
+            // TIGWELD_POOL_MIN_SLOTS=<n>: a pool gets at least n slots, also if that is more than its part of the budget
+            if (const char * env = getenv("TIGWELD_POOL_MIN_SLOTS"); env != nullptr && g.stride > 0) {
+                g.n_slots = std::min(max_slots, std::max(0, atoi(env)));
+            }
             while (g.n_slots < max_slots && alloc_size(g, g.n_slots + 1) <= budget) {
                 g.n_slots++;
             }
@@ -2245,6 +2268,30 @@ struct llama_moe_cache::impl {
         }
     }
 
+    void init_first(const char * path) {
+        FILE * f = ggml_fopen(path, "rb");
+        int32_t head[2] = { 0, 0 };
+        bool ok = f != nullptr && fread(head, sizeof(int32_t), 2, f) == 2 && head[0] > 0 && head[0] <= (1 << 24) && head[1] > 0 && head[1] <= 256;
+        if (ok) {
+            first.data.resize((size_t) 2*head[0]*head[1]);
+            ok = fread(first.data.data(), 1, first.data.size(), f) == first.data.size();
+            for (size_t i = 0; ok && i < first.data.size(); i += 2) {
+                ok = first.data[i] < layers[0].slots.size();
+            }
+        }
+        if (f != nullptr) {
+            fclose(f);
+        }
+        if (!ok) {
+            LLAMA_LOG_WARN("llama_moe_cache: cannot use %s, the experts of the first layer are not read ahead\n", path);
+            first.data.clear();
+            return;
+        }
+        first.n_vocab = head[0];
+        first.k       = head[1];
+        LLAMA_LOG_INFO("llama_moe_cache: the first %d experts of each token are read ahead for the first layer\n", first.k);
+    }
+
     void init_ahead(const char * path) {
         gguf_init_params gp = { false, nullptr };
         ggml_context * ctx_file = nullptr;
@@ -2301,6 +2348,7 @@ struct llama_moe_cache::impl {
         }
         if (const char * env = getenv("TIGWELD_LATE_FILL")) {
             late.enabled = atoi(env) != 0;
+            late.defer   = atoi(env) == 2;
             for (auto & e : late.events) {
                 e.reset(late.enabled ? ggml_backend_event_new(dev) : nullptr);
                 late.enabled = late.enabled && e != nullptr;
@@ -2309,6 +2357,18 @@ struct llama_moe_cache::impl {
         }
         if (const char * env = getenv("TIGWELD_L3_READ")) {
             reading.n_per_domain = std::max(0, std::min(4, atoi(env)));
+        }
+        if (const char * env = getenv("TIGWELD_NEXT_MEMORY"); env != nullptr && atoi(env) > 0 && reading.n_per_domain > 0) {
+            size_t n_expert = 0;
+            for (const auto & b : ahead.bias) {
+                n_expert = std::max(n_expert, b.size());
+            }
+            if (std::all_of(ahead.bias.begin(), ahead.bias.end(), [&](const auto & b) { return b.empty() || b.size() == n_expert; })) {
+                reading.memory.reset(ggml_cpu_moe_next_new((int) layers.size(), (int) n_expert, n_expert_used, std::min(atoi(env), 4096)));
+            }
+        }
+        if (const char * env = getenv("TIGWELD_L3_FIRST"); env != nullptr && *env != '\0' && reading.n_per_domain > 0) {
+            init_first(env);
         }
         LLAMA_LOG_INFO("llama_moe_cache: the experts of %zu layers are uploaded ahead, up to %d per layer from the top %d of each token, %.1f MiB of maps\n",
             todo.size(), ahead.budget, ahead.k, ggml_backend_buffer_get_size(ahead.buf.get())/1024.0/1024.0);
@@ -2602,6 +2662,31 @@ struct llama_moe_cache::impl {
         }
     }
 
+    // the router of layer reading.il has run: the errors of the prediction for it go to the memory, then the best guesses for the next layer
+    int predict_memory(int32_t * experts, int n_max) {
+        auto & r = reading;
+        const auto & bias = ahead.bias[r.il];
+        learn_memory(r.il, r.logits);
+        r.cached.resize(bias.size());
+        for (size_t e = 0; e < bias.size(); ++e) {
+            r.cached[e] = r.slots[e] < r.n_slots;
+        }
+        const int n = ggml_cpu_moe_next_predict(r.memory.get(), r.il + 1, r.pred.data(), bias.data(), r.n_tokens, r.cached.data(), experts, std::min(n_max, 16));
+        r.il_predicted = r.il + 1;
+        r.todo.clear();
+        for (int i = 0; i < n; ++i) {
+            r.todo.push_back({ 0.0f, experts[i] });
+        }
+        return n;
+    }
+
+    void learn_memory(int32_t il, const std::vector<float> & logits) {
+        if (!logits.empty() && reading.il_predicted == il) {
+            ggml_cpu_moe_next_learn(reading.memory.get(), il, logits.data(), (int) (logits.size()/layers[il].slots.size()));
+        }
+        reading.il_predicted = -1;
+    }
+
     // the threads of the host sum read the predicted experts of the next layer into the L3 cache
     void read_ahead(int32_t il) {
         auto & r = reading;
@@ -2617,9 +2702,14 @@ struct llama_moe_cache::impl {
         r.il       = il;
         r.il_job   = il;
         r.n_job++;
+        r.logits.swap(ahead.logits);
+        ahead.logits.clear();
         const ggml_cpu_moe_read_job job = { { l.host[0], l.host[1], l.host[2] }, [](void * data, int32_t * experts, int n_max) {
             auto & self = *(impl *) data;
             auto & r    = self.reading;
+            if (r.memory) {
+                return self.predict_memory(experts, n_max);
+            }
             self.predict(r.pred.data(), self.ahead.bias[r.il], r.n_tokens, r.slots.data(), r.n_slots, r.top, r.todo, r.likely);
             const int n = std::min((int) r.todo.size(), n_max);
             for (int i = 0; i < n; ++i) {
@@ -2628,6 +2718,50 @@ struct llama_moe_cache::impl {
             return n;
         }, this };
         ggml_cpu_moe_state_read(host_sum_state.get(), &job);
+    }
+
+    // a small ubatch starts: wakes the threads of the host sum, they read the experts of the first layer while the device computes what comes before them
+    void read_first(const int32_t * tokens, uint32_t n_tokens) {
+        auto & r = reading;
+        if (!host_sum_state || n_tokens == 0 || n_tokens > max_ahead || first.data.empty()) {
+            return;
+        }
+        ggml_cpu_moe_state_wake(host_sum_state.get());
+        const layer & l = layers[0];
+        if (tokens == nullptr || l.ig < 0 || !l.host_sum || !ggml_cpu_moe_state_can_read(host_sum_state.get())) {
+            return;
+        }
+        r.todo.clear();
+        for (uint32_t it = 0; it < n_tokens; ++it) {
+            if (tokens[it] < 0 || tokens[it] >= first.n_vocab) {
+                continue;
+            }
+            const uint8_t * p = &first.data[(size_t) 2*tokens[it]*first.k];
+            for (int32_t i = 0; i < first.k; ++i) {
+                const guess c = { (int8_t) p[2*i + 1]/8.0f, p[2*i] };
+                if (l.slots[c.e] < groups[l.ig].n_slots) {
+                    continue;
+                }
+                const auto it_e = std::find_if(r.todo.begin(), r.todo.end(), [&](const guess & b) { return b.e == c.e; });
+                if (it_e == r.todo.end()) {
+                    r.todo.push_back(c);
+                } else {
+                    it_e->score = std::max(it_e->score, c.score);
+                }
+            }
+        }
+        std::sort(r.todo.begin(), r.todo.end(), [](const guess & a, const guess & b) { return a.score != b.score ? a.score > b.score : a.e < b.e; });
+        const ggml_cpu_moe_read_job job = { { l.host[0], l.host[1], l.host[2] }, [](void * data, int32_t * experts, int n_max) {
+            const auto & todo = ((impl *) data)->reading.todo;
+            const int n = std::min((int) todo.size(), n_max);
+            for (int i = 0; i < n; ++i) {
+                experts[i] = todo[i].e;
+            }
+            return n;
+        }, this };
+        if (ggml_cpu_moe_state_read(host_sum_state.get(), &job)) {
+            ggml_cpu_moe_state_start_read(host_sum_state.get());
+        }
     }
 
     // uploads the experts that ahead.pred predicts for the next layer
@@ -3971,6 +4105,20 @@ struct llama_moe_cache::impl {
         return n;
     }
 
+    // the host sum of the layer starts before the device computes its experts, if its inputs are here
+    bool start_host_sum(const layer & l) {
+        ggml_cgraph * next = ggml_backend_sched_next_host_graph();
+        for (int i = 0; next != nullptr && i < ggml_graph_n_nodes(next); ++i) {
+            ggml_tensor * node = ggml_graph_node(next, i);
+            if (node->op == GGML_OP_CUSTOM && node->src[2] != nullptr && node->src[2]->data == l.cpu_map->data) {
+                // no node of the split computes them
+                const bool ready = std::all_of(node->src, node->src + 4, [](const ggml_tensor * t) { return (t->view_src ? t->view_src : t)->op == GGML_OP_NONE && t->data != nullptr; });
+                return ready && ggml_cpu_moe_state_start(host_sum_state.get(), node);
+            }
+        }
+        return false;
+    }
+
     bool copy(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph) {
         if (const auto it = stream.of_map.find(src); it != stream.of_map.end()) {
             GGML_ASSERT(ggml_backend_get_device(backend) == ggml_backend_get_device(devices[0].backend));
@@ -3990,6 +4138,9 @@ struct llama_moe_cache::impl {
 
         // the slots are in use again, also in a graph that started without elastic_compute
         stream_end();
+        if (late.defer) {
+            late_upload();
+        }
 
         // the contexts that share the cache wait for each other before each batch, see llama_context::sched_sync_family
         GGML_ASSERT(ggml_backend_get_device(backend) == ggml_backend_get_device(devices[g.id].backend));
@@ -4029,14 +4180,16 @@ struct llama_moe_cache::impl {
 
         // small reads go to pinned memory, a copy to other memory is slower
         const ggml_tensor * pred = lookup->src[2];
-        const size_t size_sel  = ggml_nbytes(sel);
-        const size_t size_pred = pred ? ggml_nbytes(pred) : 0;
+        const ggml_tensor * logits = lookup->src[3];
+        const size_t size_sel    = ggml_nbytes(sel);
+        const size_t size_pred   = pred   ? ggml_nbytes(pred)   : 0;
+        const size_t size_logits = logits ? ggml_nbytes(logits) : 0;
         if (!small.tried) {
             small.tried = true;
             ggml_backend_buffer_type_t buft_host = ggml_backend_dev_host_buffer_type(ggml_backend_get_device(backend));
             small.buf.reset(buft_host ? ggml_backend_buft_alloc_buffer(buft_host, small.size) : nullptr);
         }
-        uint8_t * pinned = small.buf && size_sel + size_pred <= small.size ? (uint8_t *) ggml_backend_buffer_get_base(small.buf.get()) : nullptr;
+        uint8_t * pinned = small.buf && size_sel + size_pred + size_logits <= small.size ? (uint8_t *) ggml_backend_buffer_get_base(small.buf.get()) : nullptr;
 
         ids.resize(ggml_nelements(sel));
         ggml_backend_tensor_get_async(backend, sel, pinned ? (void *) pinned : ids.data(), 0, size_sel);
@@ -4047,6 +4200,10 @@ struct llama_moe_cache::impl {
             ahead.il       = il;
             ahead.n_tokens = (int32_t) pred->ne[1];
         }
+        ahead.logits.resize(size_logits/sizeof(float));
+        if (logits != nullptr) {
+            ggml_backend_tensor_get_async(backend, logits, pinned ? (void *) (pinned + size_sel + size_pred) : ahead.logits.data(), 0, size_logits);
+        }
         ggml_backend_synchronize(backend);
         if (host_sum_state) {
             ggml_cpu_moe_state_stop_read(host_sum_state.get());
@@ -4055,6 +4212,9 @@ struct llama_moe_cache::impl {
             memcpy(ids.data(), pinned, size_sel);
             if (pred != nullptr) {
                 memcpy(ahead.pred.data(), pinned + size_sel, size_pred);
+            }
+            if (logits != nullptr) {
+                memcpy(ahead.logits.data(), pinned + size_sel + size_pred, size_logits);
             }
         }
         if (ahead.pending) {
@@ -4120,6 +4280,9 @@ struct llama_moe_cache::impl {
                     cpu_map[f.expert] = f.expert;
                     l.cpu_experts.push_back(f.expert);
                 }
+            }
+            if (host_sum_state && l.host_sum && !start_host_sum(l)) {
+                ggml_cpu_moe_state_want(host_sum_state.get(), &l.host[0], &l.host[1], &l.host[2], l.cpu_experts.data(), (int) l.cpu_experts.size());
             }
         }
         if (late.todo.empty()) {
@@ -4202,6 +4365,8 @@ struct llama_moe_cache::impl {
 
         if (ahead.il >= 0) {
             read_ahead(il);
+        } else if (!ahead.logits.empty() && host_sum_state && ggml_cpu_moe_state_can_read(host_sum_state.get())) {
+            learn_memory(il, ahead.logits); // the last layer
         }
         // else the host sum of the layer starts them, the uploads after the scheduler has launched the experts of the device
         if (!(has_cpu && l.host_sum)) {
@@ -4786,6 +4951,10 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
         ggml_build_forward_expand(g.gf, layer.next);
         slots->src[2] = layer.next;
     }
+    if (pimpl->reading.memory && layer.logits != nullptr && il > 0 && il <= (int32_t) pimpl->ahead.map.size() && pimpl->ahead.map[il - 1] != nullptr &&
+            selected_experts->ne[1] <= impl::max_ahead && layer.logits->type == GGML_TYPE_F32 && ggml_is_contiguous(layer.logits)) {
+        slots->src[3] = layer.logits;
+    }
     ggml_backend_sched_set_tensor_backend(g.sched, slots, pimpl->backend(g, il));
     g.cb(slots, "ffn_moe_slots", il);
 
@@ -4852,7 +5021,13 @@ ggml_tensor * llama_moe_cache::build_host_sum(const llm_graph_context & g, const
         pimpl->host_sum_dims[0] = gate->ne[0];
         pimpl->host_sum_dims[1] = gate->ne[1];
         pimpl->host_sum_state.reset(ggml_cpu_moe_state_new(gate->ne[0], gate->ne[1], impl::max_lookup(), impl::max_lookup()*pimpl->n_expert_used));
-        ggml_cpu_moe_state_set_side(pimpl->host_sum_state.get(), [](void * data) { ((impl *) data)->late_upload(); ((impl *) data)->ahead_upload(); }, pimpl.get());
+        ggml_cpu_moe_state_set_side(pimpl->host_sum_state.get(), [](void * data) {
+            auto & self = *(impl *) data;
+            if (!self.late.defer) {
+                self.late_upload();
+            }
+            self.ahead_upload();
+        }, pimpl.get());
         auto & r = pimpl->reading;
         if (r.n_per_domain > 0 && !ggml_cpu_moe_state_init_read(pimpl->host_sum_state.get(), r.n_per_domain)) {
             LLAMA_LOG_WARN("llama_moe_cache: the L3 caches are not known, no experts are read into them\n");
@@ -4875,7 +5050,8 @@ ggml_tensor * llama_moe_cache::build_host_sum(const llm_graph_context & g, const
     }
 
     ggml_tensor * args[] = { cur, lookup.sel, lookup.cpu_map, weights, gate, up, down };
-    ggml_tensor * res = ggml_custom_4d(g.ctx0, GGML_TYPE_F32, cur->ne[0], lookup.sel->ne[1], 1, 1, args, 7, ggml_cpu_moe_experts, GGML_N_TASKS_MAX, pimpl->host_sum_state.get());
+    const int n_tasks = ggml_cpu_moe_state_n_tasks(pimpl->host_sum_state.get(), gate, up, lookup.sel->ne[0], lookup.sel->ne[1]);
+    ggml_tensor * res = ggml_custom_4d(g.ctx0, GGML_TYPE_F32, cur->ne[0], lookup.sel->ne[1], 1, 1, args, 7, ggml_cpu_moe_experts, n_tasks, pimpl->host_sum_state.get());
     g.cb(res, "ffn_moe_host_sum", lookup.il);
 
     return res;
@@ -5088,4 +5264,8 @@ size_t llama_get_memory_available() {
 
 uint32_t llama_model_moe_cache_borrow_n_tokens(const llama_model * model, ggml_backend_dev_t dev) {
     return llama_moe_cache::borrow_n_tokens(*model, dev);
+}
+
+void llama_moe_cache::read_first(const int32_t * tokens, uint32_t n_tokens) {
+    pimpl->read_first(tokens, n_tokens);
 }
