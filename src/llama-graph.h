@@ -915,6 +915,7 @@ struct llm_graph_params {
     ggml_tensor * h_nextn_dev   = nullptr; // own h_nextn device buffer (write)
     ggml_tensor * h_nextn_src   = nullptr; // ctx_state_src's h_nextn device buffer (read)
     const llama_weight_scales * w_scales = nullptr;
+    int host_ab = 0;                       // see llama_moe_cache::host_ab
 
     std::map<llama_seq_id, llama_sampler *> samplers;
 
@@ -1012,6 +1013,7 @@ struct llm_graph_params {
             layer_inp_src == other.layer_inp_src &&
             h_nextn_dev   == other.h_nextn_dev   &&
             h_nextn_src   == other.h_nextn_src   &&
+            host_ab       == other.host_ab       &&
             model == other.model &&
             gtype == other.gtype &&
             cvec  == other.cvec  &&

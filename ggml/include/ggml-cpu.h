@@ -150,6 +150,24 @@ extern "C" {
     GGML_BACKEND_API void    ggml_cpu_moe_state_start_read(struct ggml_cpu_moe_state * state);
     GGML_BACKEND_API void    ggml_cpu_moe_state_stop_read (struct ggml_cpu_moe_state * state);
     GGML_BACKEND_API int64_t ggml_cpu_moe_state_bytes_read(const struct ggml_cpu_moe_state * state);
+    // the experts of the next op, after stop_read and before the job for the layer after it: the threads read those that they do not have yet
+    GGML_BACKEND_API void    ggml_cpu_moe_state_want(struct ggml_cpu_moe_state * state, const struct ggml_tensor * gate, const struct ggml_tensor * up, const struct ggml_tensor * down, const int32_t * experts, int n);
+    // work comes soon: the threads that sleep wake up
+    GGML_BACKEND_API void    ggml_cpu_moe_state_wake(struct ggml_cpu_moe_state * state);
+    // or start the next op, its inputs are in host memory: the readers and helpers work on it until the threads of the graph come. false if it cannot start early
+    GGML_BACKEND_API bool    ggml_cpu_moe_state_start(struct ggml_cpu_moe_state * state, struct ggml_tensor * op);
+    // the number of tasks of the op: 1 if the threads of the state do the work
+    GGML_BACKEND_API int     ggml_cpu_moe_state_n_tasks(const struct ggml_cpu_moe_state * state, const struct ggml_tensor * gate, const struct ggml_tensor * up, int64_t n_used, int64_t n_tokens);
+    // another TIGWELD_HOST_FAST, not above the one of the start; between two graphs, the next graph must be a new one. for tests
+    GGML_BACKEND_API void    ggml_cpu_moe_state_set_mode(struct ggml_cpu_moe_state * state, int mode);
+    // a memory of the errors of predicted router logits, for better predictions. for one thread at a time
+    struct ggml_cpu_moe_next;
+    GGML_BACKEND_API struct ggml_cpu_moe_next * ggml_cpu_moe_next_new (int n_layer, int n_expert, int n_used, int n_tokens);
+    GGML_BACKEND_API void                       ggml_cpu_moe_next_free(struct ggml_cpu_moe_next * next);
+    // logits + offset: [n_rows][n_expert] the prediction for a layer. finds the n_best most likely experts with skip[e] == 0, best first, returns their number
+    GGML_BACKEND_API int                        ggml_cpu_moe_next_predict(struct ggml_cpu_moe_next * next, int il, const float * logits, const float * offset, int n_rows, const uint8_t * skip, int32_t * best, int n_best);
+    // logits: [n_rows][n_expert] of the router of the layer, for the tokens of the last prediction
+    GGML_BACKEND_API void                       ggml_cpu_moe_next_learn  (struct ggml_cpu_moe_next * next, int il, const float * logits, int n_rows);
     // with readers the op pins its threads; the thread that computes graphs calls this after a graph, so that the threads it creates later are free
     GGML_BACKEND_API void    ggml_cpu_moe_unpin_thread(void);
     GGML_BACKEND_API bool ggml_cpu_moe_experts_supported(const struct ggml_tensor * gate, const struct ggml_tensor * up, const struct ggml_tensor * down);
