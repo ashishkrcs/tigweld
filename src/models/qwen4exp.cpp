@@ -719,14 +719,6 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     // the draft memory has no recurrent layer, but its input still has to be allocated
     ggml_build_forward_expand(gf, inp_hyb->get_recr()->s_copy);
 
-    // TIGWELD_MTP_STORE=1: a prompt batch reads no row of the draft layer, only its caches must follow
-    static const bool mtp_store = [] {
-        const char * e = getenv("TIGWELD_MTP_STORE");
-        return e != nullptr && atoi(e) != 0;
-    }();
-    store_only = mtp_store && n_outputs == 0 && mctx_hyb->get_idx() && hparams.indexer_kpool > 0 && hparams.dsv4_compress_ratios[il] > 0 &&
-        cparams.embeddings_nextn_masked && !cparams.embeddings;
-
     llm_graph_input_kpool * inp_kpool = nullptr;
     if (mctx_hyb->get_idx() && hparams.indexer_kpool > 0) {
         GGML_ASSERT(mctx_hyb->get_idx()->get_n_kv() == mctx_hyb->get_attn()->get_n_kv() &&
@@ -735,7 +727,7 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     }
 
     ggml_tensor * inp_pos     = build_inp_pos();
-    ggml_tensor * inp_out_ids = store_only ? nullptr : build_inp_out_ids();
+    ggml_tensor * inp_out_ids = build_inp_out_ids();
 
     ggml_tensor * h_norm = build_norm(h, layer.nextn.hnorm, nullptr, LLM_NORM_RMS, il);
     h_norm = ggml_reshape_3d(ctx0, h_norm, n_embd, hc, n_tokens);
@@ -754,9 +746,6 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     hc_mix attn_mix = build_hc_mix(res_hc, layer.hc_attn_norm, layer.hc_attn_down, layer.hc_attn_up, layer.hc_attn_inject, layer.hc_attn_down_inject, il);
     ggml_tensor * cur    = attn_mix.cur;
     cur    = build_layer_attn(inp_hyb->get_attn(), mctx_hyb, inp_kpool, cur, inp_pos, il);
-    if (store_only) {
-        return;
-    }
 
     // TIGWELD_SPEC_MERGE=1 (common/speculative.cpp): the KV and indexer rows are written, so only the output rows
     // go on, like the crop of the main graph. the reserve graph (n_outputs_max rows) then sizes the cropped graph
@@ -994,23 +983,17 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
         const char * e = getenv("TIGWELD_POOL_RANGE");
         return e != nullptr && atoi(e) != 0;
     }();
-    if (!store_only) {
-        inp->pool_mask = pool_range && n_tokens > 64 ? ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, 2, n_tokens) : ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_pool, n_tokens);
-    }
+    inp->pool_mask = pool_range && n_tokens > 64 ? ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, 2, n_tokens) : ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_pool, n_tokens);
     inp->tail_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool - 1, n_tokens);
     ggml_set_input(inp->pool_cells);
     ggml_set_input(inp->pool_idxs);
-    if (inp->pool_mask) {
-        ggml_set_input(inp->pool_mask);
-    }
+    ggml_set_input(inp->pool_mask);
     ggml_set_input(inp->tail_idxs);
 
     // set_input fills them all, so keep them allocated even when no op reads them
     ggml_build_forward_expand(gf, inp->pool_cells);
     ggml_build_forward_expand(gf, inp->pool_idxs);
-    if (inp->pool_mask) {
-        ggml_build_forward_expand(gf, inp->pool_mask);
-    }
+    ggml_build_forward_expand(gf, inp->pool_mask);
     ggml_build_forward_expand(gf, inp->tail_idxs);
 
     inp->n_kv  = mctx_idx->get_n_kv();
@@ -1151,9 +1134,6 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     // scatter the fresh pooled keys into their rep rows, then gather all n_pool of them by cell:
     // the older pools come from the rows earlier ubatches wrote
     ggml_build_forward_expand(gf, kpool_cache.scatter_pooled(pooled_new, inp_kpool->new_pool_rep));
-    if (store_only) {
-        return nullptr;
-    }
     ggml_tensor * pooled = kpool_cache.gather_pooled(inp_kpool->pool_cells);
     pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, 1, n_pool);
     cb(pooled, "indexer_k", il);
@@ -1317,6 +1297,21 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
     return sel;
 }
 
+// the CUDA backend runs independent kernels side by side (see graph-dag.cuh): build them so that they do not reuse the memory of each other
+static bool qwen4exp_graph_dag() {
+    static const bool res = [] {
+        const char * env = getenv("TIGWELD_GRAPH_DAG");
+        return env != nullptr && (atoi(env) & 1) != 0;
+    }();
+    return res;
+}
+
+// the CUDA backend can run the front of an attention layer as one kernel (see attn-front.cuh), that kernel needs the usual order of the nodes
+static bool qwen4exp_graph_dag_attn() {
+    static const bool fuse = getenv("TIGWELD_ATTN_FUSE") != nullptr && atoi(getenv("TIGWELD_ATTN_FUSE")) != 0;
+    return qwen4exp_graph_dag() && !fuse;
+}
+
 // Dense GQA self-attention over the cells that the QSA mask keeps.
 ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
         llm_graph_input_attn_kv * inp,
@@ -1342,7 +1337,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
     // these nodes are added to the graph together so that they are not reordered
     // by doing so, the number of splits in the graph is reduced
     // expand k later to enable rope fusion which directly writes into k-v cache
-    if (!store_only) {
+    const bool q_last = qwen4exp_graph_dag_attn();
+    if (!q_last) {
         ggml_build_forward_expand(gf, q_cur);
     }
     ggml_build_forward_expand(gf, v_cur);
@@ -1358,8 +1354,14 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
         ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, k_cur, k_idxs, il));
         ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il));
     }
-    if (store_only) {
-        return nullptr;
+
+    if (q_last) {
+        // K, V and the selection do not wait for the tensors of Q
+        if (sel_rows) {
+            ggml_build_forward_expand(gf, sel_rows);
+        }
+        ggml_build_forward_expand(gf, sel);
+        ggml_build_forward_expand(gf, q_cur);
     }
 
     ggml_tensor * q = q_cur;
@@ -1415,10 +1417,18 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     // indexer reads the same block input as q/k/v; no cache or no ratio means dense
     const bool qsa = inp_kpool != nullptr && hparams.dsv4_compress_ratios[il] > 0;
 
+    // the matmul of Q first: its result is allocated before the tensors of the indexer, which can then run beside it
+    const bool q_first = qwen4exp_graph_dag_attn();
+
     ggml_tensor * sel_rows = nullptr;
     ggml_tensor * sel = nullptr;
-    if (qsa) {
-        sel = mctx_hyb ? build_qsa_sel(mctx_hyb, inp_kpool, cur, inp_pos, &sel_rows, il) : build_qsa_sel_no_mem(inp_kpool, cur, inp_pos, il);
+    const auto build_sel = [&]() {
+        if (qsa) {
+            sel = mctx_hyb ? build_qsa_sel(mctx_hyb, inp_kpool, cur, inp_pos, &sel_rows, il) : build_qsa_sel_no_mem(inp_kpool, cur, inp_pos, il);
+        }
+    };
+    if (!q_first) {
+        build_sel();
     }
 
     // Each query head packs the query and gate together.
@@ -1430,6 +1440,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     cb(Qcur_full, "Qcur_full", il);
     cb(Kcur, "Kcur", il);
     cb(Vcur, "Vcur", il);
+
+    if (q_first) {
+        ggml_build_forward_expand(gf, Qcur_full);
+        build_sel();
+    }
 
     ggml_tensor * Qcur = ggml_view_3d(ctx0, Qcur_full, n_embd_head, n_head, n_tokens,
         ggml_element_size(Qcur_full) * n_embd_head * 2,
@@ -1470,9 +1485,6 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
         cur = build_attn_mha(Qcur, Kcur, Vcur, sel, nullptr, nullptr, nullptr, nullptr, nullptr, 0, kq_scale, il);
     } else if (qsa) {
         cur = build_attn_qsa(inp, Qcur, Kcur, Vcur, sel, sel_rows, inp_kpool->n_sel, kq_scale, il);
-        if (store_only) {
-            return nullptr;
-        }
     } else {
         cur = build_attn(inp,
                     nullptr, nullptr,
@@ -1526,6 +1538,12 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
         // beta and alpha read the same input: one matmul, then the beta rows and the alpha rows
         ggml_tensor * ba = build_lora_mm(model.layers[il].ssm_beta_alpha_cat, cur);
         cb(ba, "beta_alpha", il);
+        // the CUDA backend can run the layer as one kernel, for that the matmul stays where its result is read
+        static const bool gdn_fuse = getenv("TIGWELD_GDN_FUSE") != nullptr && atoi(getenv("TIGWELD_GDN_FUSE")) != 0;
+        if (qwen4exp_graph_dag() && !gdn_fuse) {
+            ggml_build_forward_expand(gf, qkv_mixed);
+            ggml_build_forward_expand(gf, ba);
+        }
 
         beta  = ggml_view_4d(ctx0, ba, 1, num_v_heads, n_seq_tokens, n_seqs,
                 ggml_element_size(ba), ba->nb[1], ba->nb[1] * n_seq_tokens, 0);

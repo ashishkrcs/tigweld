@@ -13,6 +13,22 @@ void ggml_cuda_q8_share_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opt
 // the chains, returns the number of nodes to skip
 int ggml_cuda_try_fuse_q8_share(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i);
 
+// TIGWELD_GDN_FUSE: a recurrent layer between its two big matmuls as one kernel (gdn-block.cuh), returns the number of nodes to skip
+int ggml_cuda_try_fuse_gdn_block(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i);
+
+// called from graph_optimize: what this kernel reads stays allocated until its result
+void ggml_cuda_gdn_block_add_alloc_deps(ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params);
+
+// device memory for the counter of the barrier of a kernel, it stays 0 between the kernels. Null: too many contexts
+// 0: hc_mix_q8, 1: moe_router, 8 to 23: gdn_block, 24: attn_front
+uint32_t * ggml_cuda_barrier_counter(const ggml_backend_cuda_context & ctx, int index);
+
+// TIGWELD_ATTN_FUSE: the front of an attention layer with a block index as one kernel (attn-front.cuh), returns the number of nodes to skip
+int ggml_cuda_try_fuse_attn_front(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i);
+
+// called from graph_optimize: puts the nodes of this kernel next to each other, what it reads stays allocated until its last result
+void ggml_cuda_attn_front_optimize(ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params);
+
 // single ops that can write the q8_1 rows, false if the usual kernel must run
 bool ggml_cuda_op_dsv4_hc_pre_q8(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 bool ggml_cuda_op_swiglu_q8(ggml_backend_cuda_context & ctx, ggml_tensor * dst);

@@ -3257,9 +3257,6 @@ struct llama_model_qwen4exp : public llama_model_base {
         // the tail of the graph: the residual for the MTP head, the final mixer and the logits
         void build_output(ggml_tensor * res_hc, ggml_tensor * inp_out_ids);
 
-        // the attention layers only write their K/V and indexer rows and return null, for a batch that nobody reads
-        bool store_only = false;
-
         // HC replaces every layer norm: residual is [n_embd, hc, n_tokens]
         struct hc_mix {
             ggml_tensor * cur;     // the mixed [n_embd, T] stream

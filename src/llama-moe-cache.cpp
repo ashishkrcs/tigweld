@@ -7,6 +7,7 @@
 #include "llama-mmap.h"
 #include "llama-model.h"
 
+#include "ggml-backend-first.h"
 #include "ggml-cpp.h"
 #include "ggml-cpu.h"
 
@@ -1469,6 +1470,7 @@ struct llama_moe_cache::impl {
     struct small_reads {
         static constexpr size_t size = 64*1024;
         ggml_backend_buffer_ptr buf;
+        ggml_backend_event_ptr  event; // after the reads
         bool tried = false;
     } small;
     std::vector<moe_cache_lru::fill> fills;
@@ -4255,6 +4257,21 @@ struct llama_moe_cache::impl {
         return false;
     }
 
+    // TIGWELD_SHEXP_GAP=1: the number of nodes before the lookup of the slots that the device can compute while the host plans, 0 if they have no matmul
+    // graph_optimize of the backend puts them there
+    static int count_first(ggml_cgraph * graph, int i_lookup) {
+        static const bool enabled = getenv("TIGWELD_SHEXP_GAP") != nullptr && atoi(getenv("TIGWELD_SHEXP_GAP")) != 0;
+        bool work = false;
+        for (int i = 0; i < i_lookup && enabled; ++i) {
+            const ggml_op op = ggml_graph_node(graph, i)->op;
+            if (op == GGML_OP_MUL_MAT_ID || op == GGML_OP_GET_ROWS) {
+                return 0;
+            }
+            work = work || op == GGML_OP_MUL_MAT;
+        }
+        return work ? i_lookup : 0;
+    }
+
     bool copy(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph) {
         if (const auto it = stream.of_map.find(src); it != stream.of_map.end()) {
             GGML_ASSERT(ggml_backend_get_device(backend) == ggml_backend_get_device(devices[0].backend));
@@ -4286,10 +4303,12 @@ struct llama_moe_cache::impl {
         // the get_rows that looks up the slots of the selected experts
         const int n_nodes = ggml_graph_n_nodes(graph);
         const ggml_tensor * lookup = nullptr;
+        int n_first = 0;
         for (int i = 0; i < n_nodes && lookup == nullptr; ++i) {
             const ggml_tensor * node = ggml_graph_node(graph, i);
             if (node->op == GGML_OP_GET_ROWS && node->src[0] == dst) {
-                lookup = node;
+                lookup  = node;
+                n_first = count_first(graph, i);
             }
         }
         GGML_ASSERT(lookup != nullptr);
@@ -4324,12 +4343,21 @@ struct llama_moe_cache::impl {
         }
         uint8_t * pinned = small.buf && size_sel + size_pred + size_logits <= small.size ? (uint8_t *) ggml_backend_buffer_get_base(small.buf.get()) : nullptr;
 
+        // a kernel of the last graph can write them to pinned memory itself
+        const auto get = [&](const ggml_tensor * t, void * data, size_t size) {
+            if (pinned != nullptr && ggml_backend_tensor_get_early(backend, t, data, size)) {
+                return true;
+            }
+            ggml_backend_tensor_get_async(backend, t, data, 0, size);
+            return false;
+        };
+
         ids.resize(ggml_nelements(sel));
-        ggml_backend_tensor_get_async(backend, sel, pinned ? (void *) pinned : ids.data(), 0, size_sel);
+        bool early = get(sel, pinned ? (void *) pinned : ids.data(), size_sel);
         ahead.il = -1;
         if (pred != nullptr) {
             ahead.pred.resize(ggml_nelements(pred));
-            ggml_backend_tensor_get_async(backend, pred, pinned ? (void *) (pinned + size_sel) : ahead.pred.data(), 0, size_pred);
+            early = get(pred, pinned ? (void *) (pinned + size_sel) : ahead.pred.data(), size_pred) && early;
             ahead.il       = il;
             ahead.n_tokens = (int32_t) pred->ne[1];
         }
@@ -4337,7 +4365,23 @@ struct llama_moe_cache::impl {
         if (logits != nullptr) {
             ggml_backend_tensor_get_async(backend, logits, pinned ? (void *) (pinned + size_sel + size_pred) : ahead.logits.data(), 0, size_logits);
         }
-        ggml_backend_synchronize(backend);
+        if (n_first > 0 && !early && !small.event) {
+            small.event.reset(ggml_backend_event_new(ggml_backend_get_device(backend)));
+        }
+        if (n_first > 0 && (early || small.event)) {
+            if (!early) {
+                ggml_backend_event_record(small.event.get(), backend);
+            }
+            if (ggml_backend_graph_compute_first(backend, graph, n_first) != GGML_STATUS_SUCCESS) {
+                GGML_ABORT("failed to compute the first nodes of the experts of layer %d", il);
+            }
+            if (!early) {
+                ggml_backend_event_synchronize(small.event.get());
+            }
+        } else if (!early) {
+            ggml_backend_synchronize(backend);
+        }
+        ggml_backend_wait_early(backend);
         if (host_sum_state) {
             ggml_cpu_moe_state_stop_read(host_sum_state.get());
         }
