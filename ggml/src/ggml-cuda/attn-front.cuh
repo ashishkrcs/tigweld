@@ -4,7 +4,7 @@
 //   index query, K, V, index key = matmuls of the input of the layer with BF16 matrices,
 //   Q and K = Hadamard transform(rope(RMS norm * gamma)), V = Hadamard transform(V), K and V go to the Q8_0 cache,
 //   index query = rope(RMS norm * gamma), index key: goes to the Q8_0 cache of the index,
-//   pooled keys = rope(RMS norm(mean of 4 index keys) * gamma), go to the second half of the rows of the index.
+//   pooled keys = rope(RMS norm(mean of 4 index keys) * gamma), go to the second half of the rows of the index or to rows of their own.
 // As 4 matmuls and 20 small kernels, half of the time goes to starts and ends. Here each block does its part of the matmuls,
 // then each warp makes a row of a result as soon as the input of this row is complete.
 // The operations and their order are the same as in the separate kernels, so the results have the same bits.
@@ -46,7 +46,8 @@ struct attn_front_args {
     const float   * gamma_k;
     const float   * gamma_iq;   // [idx]
     const float   * gamma_ik;
-    char          * cache_i;    // Q8_0 rows [2*idx]: index key, pooled key
+    char          * cache_i;    // Q8_0 rows [2*idx]: index key, pooled key or zeros
+    char          * cache_p;    // Q8_0 rows [idx]: pooled keys, in the rows of cache_i or after them
     char          * cache_k;    // Q8_0 rows [head*KV]
     char          * cache_v;
     const int64_t * cells_i;    // [nt] rows of the caches for the tokens
@@ -60,6 +61,7 @@ struct attn_front_args {
     int64_t         stride_q;   // values
     int64_t         stride_qt;
     int64_t         stride_i;   // bytes
+    int64_t         stride_p;
     int64_t         stride_k;
     int64_t         stride_v;
     uint64_t        rope_part;  // 2 bits per angle: which of its 4 positions a token uses
@@ -263,7 +265,7 @@ static __device__ __forceinline__ void attn_front_index_key(const attn_front_arg
     // or a pooled key of this batch, another warp writes it
     bool pooled = false;
     for (int j = 0; j < a.n_new; ++j) {
-        pooled |= a.pool_dst[j] == cell;
+        pooled |= a.cache_p + a.pool_dst[j]*a.stride_p == dst + ATTN_FRONT_KEY_BYTES;
     }
     if (!pooled) {
         for (int i = lane; i < ATTN_FRONT_KEY_BYTES/4; i += WARP_SIZE) {
@@ -339,7 +341,7 @@ static __device__ __forceinline__ void attn_front_pooled_key(const attn_front_ar
 
     const float d  = warp_reduce_max<8>(amax) / ((1 << 7) - 1);
     const float id = d ? 1.0f/d : 0.0f;
-    block_q8_0 & b  = ((block_q8_0 *) (a.cache_i + a.pool_dst[j]*a.stride_i + ATTN_FRONT_KEY_BYTES))[ib];
+    block_q8_0 & b  = ((block_q8_0 *) (a.cache_p + a.pool_dst[j]*a.stride_p))[ib];
     char2      * qs = (char2 *) b.qs + iq;
     qs[0] = make_char2((int) roundf(s[0]*id), (int) roundf(s[1]*id));
     qs[1] = make_char2((int) roundf(s[2]*id), (int) roundf(s[3]*id));

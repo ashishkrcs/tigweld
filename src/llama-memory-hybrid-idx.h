@@ -66,6 +66,8 @@ public:
     void seq_add (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, llama_pos shift) override;
     void seq_div (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, int d) override;
 
+    bool get_can_shift() const override;
+
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const override;
 
     // state write/load
@@ -96,6 +98,27 @@ public:
 
     // true when the layout also keeps the graph inputs of its pools (TIGWELD_KPOOL_LISTS)
     bool kpool_keep_lists() const;
+
+    // TIGWELD_KPOOL_PACK=1: another layout of the indexer cache, for one sequence in order mode that changes only at its end.
+    // A raw key is read only by the ubatch that completes its pool, so the K tensor of a layer holds a ring of raw keys,
+    // some pooled keys for the padded entries of a graph, then one pooled key per pool of the sequence
+    // the rest of the tensor is free for others, see llama_kv_cache::lend_cells
+    struct kpool_pack {
+        uint32_t n_ring = 0; // rows [raw key | zeros], the row of a cell is cell % n_ring. 0: the layout is off
+        uint32_t n_pad  = 0; // pooled keys of no pool, each padded entry of a graph writes its own
+
+        // the cells with a valid raw key in the ring
+        uint32_t raw_begin = 0;
+        uint32_t raw_end   = 0;
+    };
+
+    // choose the layout, once and before the first use
+    void kpool_pack_init(uint32_t n_ubatch);
+
+    const kpool_pack & kpool_pack_get() const { return pack; }
+
+    // the ubatch writes the raw keys of the cells [c0, c1)
+    void kpool_pack_apply(uint32_t c0, uint32_t c1);
 
     // the marks of the last batch context: they are as large as the cache, a new batch must not clear them
     struct kpool_marks {
@@ -144,6 +167,24 @@ private:
     // unique_ptr because kpool_layout is incomplete here
     std::unique_ptr<kpool_layout> kpool_lay;
 
+    kpool_pack pack;
+
+    // the number of cells that are left after the removal of [p0, p1), false if cells after the removed ones stay
+    bool kpool_pack_cut(llama_seq_id seq_id, llama_pos p0, llama_pos p1, uint32_t & n_left) const;
+
+    // true if the ring has the raw keys of the open pool of a sequence with n_cells cells
+    bool kpool_pack_has_open(uint32_t n_cells) const;
+
+    // an open pool without raw keys is an error, but a draft context can go on: one pooled key is wrong, that costs drafts and no text
+    bool kpool_pack_can_lose() const;
+
+    // true if the ubatches go to the end of the sequence, cell by cell
+    bool kpool_pack_fits(const llama_kv_cache::slot_info_vec_t & sinfos) const;
+
+    // the pooled keys and the last raw keys, after the state of the indexer cache
+    void kpool_pack_write(llama_io_write_i & io, llama_state_seq_flags flags) const;
+    void kpool_pack_read (llama_io_read_i  & io, llama_state_seq_flags flags, const llama_kv_cache::slot_info_vec_t & sinfos);
+
     // seq_id < 0 stales every sequence, p0 < 0 stales the sequence from its first position
     void mem_idx_stale_set(llama_seq_id seq_id, llama_pos p0);
 
@@ -163,6 +204,8 @@ class llama_memory_hybrid_idx_context : public llama_memory_hybrid_context {
 public:
     class kpool_access {
     public:
+        // the per-token rows of a ubatch, nullptr if they go to the cache with cpy_k
+        ggml_tensor * scatter_rows(ggml_tensor * values, ggml_tensor * idxs) const;
         ggml_tensor * gather_key_gate(ggml_tensor * idxs) const;
         ggml_tensor * scatter_pooled(ggml_tensor * values, ggml_tensor * idxs) const;
         ggml_tensor * gather_pooled(ggml_tensor * idxs) const;
@@ -170,9 +213,10 @@ public:
     private:
         friend class llama_memory_hybrid_idx_context;
 
-        kpool_access(ggml_context * ctx, ggml_tensor * k, int64_t n_embd);
+        kpool_access(ggml_context * ctx, ggml_tensor * k, int64_t n_embd, const llama_memory_hybrid_idx & mem);
 
         ggml_context * ctx;
+        ggml_tensor  * rows = nullptr; // only with kpool_pack
         ggml_tensor  * key_gate;
         ggml_tensor  * pooled;
     };
@@ -223,6 +267,8 @@ public:
     uint32_t get_n_kpool    () const; // Padded pool count, where the last pool is always unused.
     uint32_t get_n_kpool_new() const; // Pools to re-pool this ubatch, padded to a stable bound, never below 1.
     kpool_access get_kpool_access(ggml_context * ctx, int32_t il, int64_t n_embd) const;
+    // the rows of the per-token part for the tokens of the ubatch
+    void set_input_kpool_k_idxs(ggml_tensor * dst, const llama_ubatch * ubatch) const;
     // sel_mask (F32 [n_sel, 1, 1, n_tokens], can be null): 0 for the live selection slots, -inf for the dead ones
     // new_pool_pos (I32 [4*n_new]): M-RoPE position of each new pool's first member, for pooled keys rotated at pooling time
     void set_input_kpool(ggml_tensor * pool_cells, ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,

@@ -3137,7 +3137,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
 
     if (layers.use_idx) {
         // sparse attention over a per-token indexer cache, in its own memory type
-        return new llama_memory_hybrid_idx(
+        auto * res = new llama_memory_hybrid_idx(
             /* model             */ *this,
             /* no_alloc          */ params.no_alloc,
             /* attn_type_k       */ params.type_k,
@@ -3157,6 +3157,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
             /* filter_attn       */ std::move(layers.attn),
             /* filter_recr       */ std::move(layers.recr),
             /* filter_idx        */ std::move(layers.idx));
+        res->kpool_pack_init(cparams.n_ubatch);
+        return res;
     }
 
     return new llama_memory_hybrid(

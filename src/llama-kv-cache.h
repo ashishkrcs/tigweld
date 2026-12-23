@@ -170,11 +170,22 @@ public:
     std::vector<uint32_t> get_layer_ids() const;
     ggml_tensor * get_k_storage(int32_t il) const;
 
+    // the owner of the cache gives K a layout of its own: fixed bytes, then row bytes per cell
+    // the cache keeps the cells, but it does not read, write or clear the data of K (see llama_memory_hybrid_idx::kpool_pack)
+    void set_k_layout(size_t fixed, size_t row);
+
+    // a tensor of the cache: the first fixed bytes are always in use, then row bytes per cell
+    struct lent_tensor {
+        ggml_tensor * tensor;
+        size_t        fixed;
+        size_t        row;
+    };
+
     // lend the memory of the free cells at the end to another user (see llama_moe_cache::elastic)
     // use(n, shrink) is called before the first n cells are used, shrink: the data of the other cells is not needed
-    // returns the tensors with one row per cell, none if the cache cannot lend them
+    // returns no tensors if the cache cannot lend them
     using use_cells_cb = std::function<void(uint32_t n, bool shrink)>;
-    std::vector<ggml_tensor *> lend_cells(use_cells_cb use);
+    std::vector<lent_tensor> lend_cells(use_cells_cb use);
 
     const llama_kv_cells & get_cells(llama_seq_id seq_id) const;
 
@@ -354,6 +365,10 @@ private:
 
     // see lend_cells
     use_cells_cb use_cells_fn;
+
+    // see set_k_layout, k_row == 0: one row of K per cell
+    size_t k_fixed = 0;
+    size_t k_row   = 0;
 
     std::shared_ptr<llama_kv_cells_vec> v_cells_impl;
 

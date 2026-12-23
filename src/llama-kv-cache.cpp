@@ -428,7 +428,8 @@ void llama_kv_cache::clear(bool data) {
     }
 
     if (data) {
-        use_cells(get_size(), false);
+        // the clear writes the whole buffer, also the part of K that no cell uses (see set_k_layout)
+        use_cells(UINT32_MAX, false);
         for (auto & [_, buf] : ctxs_bufs) {
             ggml_backend_buffer_clear(buf.get(), 0);
         }
@@ -1319,8 +1320,17 @@ uint32_t llama_kv_cache::get_stream(llama_seq_id seq_id) const {
     return seq_to_stream[seq_id];
 }
 
-std::vector<ggml_tensor *> llama_kv_cache::lend_cells(use_cells_cb use) {
-    std::vector<ggml_tensor *> res;
+void llama_kv_cache::set_k_layout(size_t fixed, size_t row) {
+    GGML_ASSERT(!other && n_stream == 1 && row > 0);
+    for (const auto & layer : layers) {
+        GGML_ASSERT(fixed + row*get_size() <= ggml_nbytes(layer.k));
+    }
+    k_fixed = fixed;
+    k_row   = row;
+}
+
+std::vector<llama_kv_cache::lent_tensor> llama_kv_cache::lend_cells(use_cells_cb use) {
+    std::vector<lent_tensor> res;
     if (other || n_stream != 1 || v_trans) {
         return res;
     }
@@ -1328,7 +1338,11 @@ std::vector<ggml_tensor *> llama_kv_cache::lend_cells(use_cells_cb use) {
         for (ggml_tensor * t : { layer.k, layer.v }) {
             if (t != nullptr) {
                 GGML_ASSERT(t->ne[1] == (int64_t) get_size() && t->ne[2] == 1);
-                res.push_back(t);
+                if (t == layer.k && k_row > 0) {
+                    res.push_back({ t, k_fixed, k_row });
+                } else {
+                    res.push_back({ t, 0, t->nb[1] });
+                }
             }
         }
     }
@@ -1540,6 +1554,8 @@ ggml_tensor * llama_kv_cache::get_v_scale(int32_t il) const {
 
 ggml_tensor * llama_kv_cache::cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * k_idxs, int32_t il, const slot_info & sinfo) const {
     GGML_UNUSED(sinfo);
+
+    GGML_ASSERT(k_row == 0);
 
     const int32_t ikv = map_layer_ids.at(il);
 
@@ -2644,8 +2660,12 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
         io.write(&k_type_i, sizeof(k_type_i));
 
         // Write row size of key
-        const uint64_t k_size_row = ggml_row_size(k->type, n_embd_k_gqa);
+        const uint64_t k_size_row = k_row > 0 ? k_row : ggml_row_size(k->type, n_embd_k_gqa);
         io.write(&k_size_row, sizeof(k_size_row));
+
+        if (k_row > 0) {
+            continue;
+        }
 
         // Read each range of cells of k_size length and write out
         for (const auto & range : cr.data) {
@@ -2975,10 +2995,14 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
         // Read row size of key
         uint64_t k_size_row_ref;
         io.read(&k_size_row_ref, sizeof(k_size_row_ref));
-        const size_t k_size_row = ggml_row_size(k->type, n_embd_k_gqa);
+        const size_t k_size_row = k_row > 0 ? k_row : ggml_row_size(k->type, n_embd_k_gqa);
         if (k_size_row != k_size_row_ref) {
             LLAMA_LOG_ERROR("%s: mismatched key row size (%zu != %zu, layer %d)\n", __func__, k_size_row, (size_t) k_size_row_ref, il);
             return false;
+        }
+
+        if (k_row > 0) {
+            continue;
         }
 
         for (const auto & r : runs) {
@@ -3121,6 +3145,10 @@ void llama_kv_cache::state_clear(llama_seq_id seq_id, uint32_t strm, const slot_
 
     for (const auto & layer : layers) {
         const uint32_t il = layer.il;
+
+        if (k_row > 0) {
+            break;
+        }
 
         const uint32_t n_embd_k_gqa = hparams.n_embd_k_gqa(il);
 

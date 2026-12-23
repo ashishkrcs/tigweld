@@ -1240,6 +1240,7 @@ struct llama_moe_cache::impl {
         int32_t   ig    = -1;         // the pool with its slots
         int32_t   first = 0;          // the slots are in the order of their addresses
         int32_t   n     = 0;
+        size_t    fixed = 0;          // bytes before the first row
     };
 
     // TIGWELD_MOE_CACHE_ELASTIC, see init_pools
@@ -3057,12 +3058,13 @@ struct llama_moe_cache::impl {
         }
     }
 
-    void elastic_add(const void * owner, ggml_tensor * t) {
+    void elastic_add(const void * owner, ggml_tensor * t, size_t fixed, size_t row) {
         if (el.level < 3 || t == nullptr || t->data == nullptr || ggml_backend_buffer_get_type(t->buffer) != devices[0].buft) {
             return;
         }
         GGML_ASSERT(ggml_is_contiguous(t));
-        el.regions.push_back({ owner, t, (uint8_t *) t->data, ggml_nbytes(t), t->nb[1], ggml_nbytes(t) });
+        el.regions.push_back({ owner, t, (uint8_t *) t->data, ggml_nbytes(t), row, ggml_nbytes(t) });
+        el.regions.back().fixed = fixed;
         el.placed = false;
     }
 
@@ -3087,7 +3089,7 @@ struct llama_moe_cache::impl {
             if (r.owner != owner) {
                 continue;
             }
-            const size_t mark = std::min(r.size, n_rows*r.row);
+            const size_t mark = std::min(r.size, r.fixed + n_rows*r.row);
             // rows come and go in small steps, so a lower mark waits until it is worth it
             if (mark == r.mark || (mark < r.mark && (!shrink || r.mark - mark < 1024*r.row))) {
                 continue;
@@ -3105,7 +3107,7 @@ struct llama_moe_cache::impl {
     bool spare_grows(uint32_t n_tokens, bool draft) {
         size_t n_cells = 1;
         for (const region & r : el.regions) {
-            n_cells = std::max(n_cells, r.mark/r.row);
+            n_cells = std::max(n_cells, std::min((size_t) r.tensor->ne[1], (r.mark - std::min(r.mark, r.fixed))/r.row));
         }
         const uint64_t work = (uint64_t) n_tokens*n_cells;
         if (work <= spare.max_work[draft]) {
@@ -5392,8 +5394,8 @@ uint32_t llama_moe_cache::elastic_max_tokens() const {
     return (uint32_t) (pimpl->el.level > 0 ? impl::max_lookup() : impl::max_batch);
 }
 
-void llama_moe_cache::elastic_add(const void * owner, ggml_tensor * t) {
-    pimpl->elastic_add(owner, t);
+void llama_moe_cache::elastic_add(const void * owner, ggml_tensor * t, size_t fixed, size_t row) {
+    pimpl->elastic_add(owner, t, fixed, row);
 }
 
 void llama_moe_cache::elastic_remove(const void * owner) {

@@ -165,8 +165,8 @@ public:
     // the largest ubatch that reads its experts from the pools, and from the host experts on the CPU
     uint32_t elastic_max_tokens() const;
 
-    // a tensor of the owner with one row per cell, the owner uses all of it until the first elastic_use
-    void elastic_add(const void * owner, ggml_tensor * t);
+    // a tensor of the owner: fixed bytes that are always in use, then row bytes per cell. The owner uses all of it until the first elastic_use
+    void elastic_add(const void * owner, ggml_tensor * t, size_t fixed, size_t row);
 
     // the tensors of the owner are about to be freed
     void elastic_remove(const void * owner);

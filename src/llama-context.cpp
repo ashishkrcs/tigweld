@@ -1254,8 +1254,8 @@ void llama_context::sched_reserve() {
                 }
                 cache->elastic_use(kv, n, shrink);
             };
-            for (ggml_tensor * t : kv->lend_cells(use)) {
-                cache->elastic_add(kv, t);
+            for (const auto & t : kv->lend_cells(use)) {
+                cache->elastic_add(kv, t.tensor, t.fixed, t.row);
             }
         }
     }

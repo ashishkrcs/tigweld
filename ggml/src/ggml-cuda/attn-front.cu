@@ -205,8 +205,10 @@ static bool attn_front_match(const ggml_cgraph * cgraph, const int i, attn_front
             ggml_get_op_params_f32(rope, 7) != 0.0f || ggml_get_op_params_i32(rope, 15) != 0 || nd[24]->src[1] != m.pos || nd[31]->src[1] != m.pos) {
         return no(__LINE__);
     }
-    if (nd[13]->src[0] != nd[12] || !is_norm_rope(13, 3, I, 1, n_new) || !is_store(m.store_p, nd[15], I, n_new) || root(m.store_p) != root(m.store_i) ||
-            m.store_p->view_offs != m.store_i->view_offs + ggml_row_size(GGML_TYPE_Q8_0, I) || m.store_p->nb[1] != m.store_i->nb[1]) {
+    // the pooled keys are the second half of the rows of the index keys, or they have rows of their own after these
+    const bool side_by_side = m.store_p->view_offs == m.store_i->view_offs + ggml_row_size(GGML_TYPE_Q8_0, I) && m.store_p->nb[1] == m.store_i->nb[1];
+    const bool apart        = m.store_p->view_offs >= m.store_i->view_offs + ggml_nbytes(m.store_i);
+    if (nd[13]->src[0] != nd[12] || !is_norm_rope(13, 3, I, 1, n_new) || !is_store(m.store_p, nd[15], I, n_new) || root(m.store_p) != root(m.store_i) || !(side_by_side || apart)) {
         return no(__LINE__);
     }
 
@@ -302,9 +304,11 @@ int ggml_cuda_try_fuse_attn_front(ggml_backend_cuda_context * cuda_ctx, ggml_cgr
     a.eps_iq     = m.eps[2];
     a.eps_ik     = m.eps[3];
     a.cache_i    = (char *) m.store_i->data;
+    a.cache_p    = (char *) m.store_p->data;
     a.cache_k    = (char *) m.store_k->data;
     a.cache_v    = (char *) m.store_v->data;
     a.stride_i   = m.store_i->nb[1];
+    a.stride_p   = m.store_p->nb[1];
     a.stride_k   = m.store_k->nb[1];
     a.stride_v   = m.store_v->nb[1];
     a.cells_i    = (const int64_t *) m.store_i->src[1]->data;
