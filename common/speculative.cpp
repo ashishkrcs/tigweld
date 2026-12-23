@@ -2121,6 +2121,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
     int32_t n_embd = 0;
 
+    // the last tokens of each sequence with those of its draft
+    std::vector<llama_tokens> windows; // [n_seq]
+
     // One MTP draft driver, three modes (set once in the ctor):
     //   is_mem_shared (gemma4): shares the target KV, runs all heads in one graph.
     //   chain_heads (step35): n_mtp_layers trained heads, one per draft step.
@@ -2651,8 +2654,22 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         return true;
     }
 
+    // TIGWELD_PLE_DRAFTS=1: the check needs rows of a lazy token table for each token of the draft, the disk can deliver them while the draft goes on
+    void read_ahead(llama_seq_id seq_id, llama_token id) {
+        static const bool enabled = getenv("TIGWELD_PLE_DRAFTS") != nullptr && atoi(getenv("TIGWELD_PLE_DRAFTS")) != 0;
+        if (!enabled) {
+            return;
+        }
+
+        auto & w = windows[seq_id];
+        w.push_back(id);
+        llama_prefetch_tokens(params.ctx_tgt, w.data(), (int32_t) w.size() - 1, 1);
+    }
+
     void draft(common_speculative_draft_params_vec & dparams) override {
         auto & ctx_dft = params.ctx_dft;
+
+        windows.resize(n_seq);
 
         if (ad.on) {
             ad.decay_step();
@@ -2702,6 +2719,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
             n_drafting++;
             drafting[seq_id] = true;
+
+            windows[seq_id].assign(dp.prompt->end() - std::min<size_t>(dp.prompt->size(), 8), dp.prompt->end());
+            read_ahead(seq_id, dp.id_last);
+
             // greedy drafting leaves no candidates behind, so the verifier falls back to sample-and-match
             if (!params.probabilistic) {
                 dp.result_q = nullptr;
@@ -2832,6 +2853,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
                     continue;
                 }
+
+                read_ahead(seq_id, id);
 
                 common_sampler_accept(smpl, id, true);
 

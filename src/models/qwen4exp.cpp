@@ -5,9 +5,11 @@
 #include "llama-moe-cache.h"
 
 #include <algorithm>
+#include <array>
 #include <cinttypes>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 
 #if defined(__linux__)
 #include <sys/mman.h>
@@ -1775,19 +1777,59 @@ static void qwen4exp_map_rows(const ggml_tensor * t, const std::vector<int32_t> 
 #endif
 }
 
+// the last n-gram windows that another thread has read the rows of, only a hint: set_input does not ask for these rows again
+struct qwen4exp_ple_ready {
+    using window = std::array<llama_token, LLAMA_MAX_PLE_NGRAM>;
+
+    std::mutex mutex;
+    std::array<window, 16> windows;
+    size_t n = 0;
+
+    void add(const window & w) {
+        std::lock_guard<std::mutex> lock(mutex);
+        windows[n++ % windows.size()] = w;
+    }
+
+    bool has(const window & w) {
+        std::lock_guard<std::mutex> lock(mutex);
+        const auto end = windows.begin() + std::min(n, windows.size());
+        return std::find(windows.begin(), end, w) != end;
+    }
+};
+
+static qwen4exp_ple_ready qwen4exp_ready;
+
+// waits until the row is in memory
+static void qwen4exp_ple_touch(const ggml_tensor * table, int32_t row) {
+    const volatile uint8_t * data = (const uint8_t *) table->data + row*table->nb[1];
+    (void) data[0];
+    (void) data[table->nb[1] - 1];
+}
+
 void llama_model_qwen4exp::prefetch_tokens(const llama_token * tokens, int32_t n_prev, int32_t n_tokens) const {
     if (hparams.ple_n_heads == 0 || !can_prefetch.count(per_layer_tok_embd)) {
         return;
     }
     std::vector<int32_t> idx((size_t) hparams.ple_n_heads * n_tokens);
-    llama_token t[LLAMA_MAX_PLE_NGRAM];
+    qwen4exp_ple_ready::window t;
+    t.fill(LLAMA_TOKEN_NULL);
     for (int32_t i = 0; i < n_tokens; ++i) {
         for (int32_t s = 0; s < (int32_t) hparams.ple_ngram_size; ++s) {
             t[s] = n_prev + i >= s ? tokens[n_prev + i - s] : LLAMA_TOKEN_NULL;
         }
-        qwen4exp_ple_rows(hparams, t, idx.data() + (size_t) i * hparams.ple_n_heads);
+        qwen4exp_ple_rows(hparams, t.data(), idx.data() + (size_t) i * hparams.ple_n_heads);
     }
     llama_prefetch_rows(per_layer_tok_embd, idx.data(), idx.size());
+
+    // a drafted token: with the rows in memory the next batch neither asks for them nor faults
+    if (n_tokens == 1) {
+        for (const int32_t row : idx) {
+            qwen4exp_ple_touch(per_layer_tok_embd, row);
+        }
+        qwen4exp_ready.add(t);
+        return;
+    }
+
     {
         std::lock_guard<std::mutex> lock(ahead_mutex);
         ahead_rows = idx;
@@ -1870,14 +1912,22 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
         }
     }
 
+    // the rows that nobody has read ahead
+    std::vector<int32_t> todo;
+    todo.reserve(idx.size());
+
     for (int64_t i = 0; i < n_tokens; ++i) {
         // prev[] is oldest-first, missing entries are LLAMA_TOKEN_NULL
-        llama_token t[LLAMA_MAX_PLE_NGRAM];
+        qwen4exp_ple_ready::window t;
+        t.fill(LLAMA_TOKEN_NULL);
         t[0] = tok_of(i);
         for (int64_t s = 1; s < n_gram; ++s) {
             t[s] = prev[i*n_prev + (n_prev - s)];
         }
-        qwen4exp_ple_rows(hparams, t, idx.data() + i*n_heads);
+        qwen4exp_ple_rows(hparams, t.data(), idx.data() + i*n_heads);
+        if (n_tokens > 32 || !qwen4exp_ready.has(t)) {
+            todo.insert(todo.end(), idx.begin() + i*n_heads, idx.begin() + (i + 1)*n_heads);
+        }
     }
 
     {
@@ -1889,7 +1939,7 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
             prefetch = m->ahead_rows != idx;
         }
         if (prefetch) {
-            llama_prefetch_rows(ple, idx.data(), idx.size());
+            llama_prefetch_rows(ple, todo.data(), todo.size());
         }
     }
 

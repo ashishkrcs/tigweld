@@ -400,6 +400,10 @@ private:
     std::unique_ptr<llama_draft_vocab> draft_vocab; // of a draft context, nullptr if none
     std::future<void> prefetching; // see llama_prefetch_tokens
 
+    // the threads that read the rows of single tokens, only with TIGWELD_PLE_DRAFTS
+    struct rows_reader;
+    std::unique_ptr<rows_reader> reader;
+
     // decode output (2-dimensional array: [n_outputs][n_vocab])
     buffer_view<float> logits = {nullptr, 0};
 

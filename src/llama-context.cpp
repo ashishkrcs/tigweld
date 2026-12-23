@@ -20,11 +20,14 @@
 #include <algorithm>
 #include <cinttypes>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
+#include <deque>
 #include <limits>
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <unordered_map>
 
 //
@@ -702,11 +705,73 @@ llama_context::llama_context(
     }
 }
 
+// a thread waits for the disk, so one token does not hold up the next one
+struct llama_context::rows_reader {
+    static constexpr int n_threads = 4;
+
+    struct job {
+        std::vector<llama_token> tokens;
+        int32_t n_prev;
+    };
+
+    const llama_model & model;
+
+    std::mutex mutex;
+    std::condition_variable cv;
+    std::deque<job> jobs;
+    bool stop = false;
+
+    std::vector<std::thread> threads;
+
+    rows_reader(const llama_model & model) : model(model) {
+        for (int i = 0; i < n_threads; ++i) {
+            threads.emplace_back([this] { run(); });
+        }
+    }
+
+    ~rows_reader() {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            stop = true;
+        }
+        cv.notify_all();
+        for (auto & t : threads) {
+            t.join();
+        }
+    }
+
+    void push(const llama_token * tokens, int32_t n_prev, int32_t n_tokens) {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            jobs.push_back({ std::vector<llama_token>(tokens, tokens + n_prev + n_tokens), n_prev });
+        }
+        cv.notify_one();
+    }
+
+    void run() {
+        while (true) {
+            job j;
+            {
+                std::unique_lock<std::mutex> lock(mutex);
+                cv.wait(lock, [this] { return stop || !jobs.empty(); });
+                if (stop) {
+                    return;
+                }
+                j = std::move(jobs.front());
+                jobs.pop_front();
+            }
+            model.prefetch_tokens(j.tokens.data(), j.n_prev, (int32_t) j.tokens.size() - j.n_prev);
+        }
+    }
+};
+
 llama_context::~llama_context() {
     if (moe_cache) {
         std::lock_guard<std::mutex> lock(g_moe_cache_mutex);
         g_moe_cache_ctxs.erase(std::remove(g_moe_cache_ctxs.begin(), g_moe_cache_ctxs.end(), this), g_moe_cache_ctxs.end());
     }
+
+    reader.reset();
 
     // wait for any pending asynchronous copies into the output buffers before they are freed
     synchronize();
@@ -1514,6 +1579,14 @@ void llama_context::logits_top_release() {
 
 void llama_context::prefetch_tokens(const llama_token * tokens, int32_t n_prev, int32_t n_tokens) {
     static const bool enabled = getenv("TIGWELD_PLE_AHEAD") != nullptr && atoi(getenv("TIGWELD_PLE_AHEAD")) != 0;
+    static const bool drafts  = getenv("TIGWELD_PLE_DRAFTS") != nullptr && atoi(getenv("TIGWELD_PLE_DRAFTS")) != 0;
+    if (drafts && n_tokens == 1) {
+        if (!reader) {
+            reader = std::make_unique<rows_reader>(model);
+        }
+        reader->push(tokens, n_prev, n_tokens);
+        return;
+    }
     if (!enabled || n_tokens <= 0) {
         return;
     }
