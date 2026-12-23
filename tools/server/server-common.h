@@ -332,6 +332,11 @@ struct server_loop_guard {
     size_t n_window = 4096; // number of last tokens that count
     size_t n_min    = 3277; // that many of them are repeated in a loop. Normal text stays below half of it
 
+    void set_window(size_t n) {
+        n_window = n;
+        n_min    = (4*n + 4)/5;
+    }
+
     // returns true if the text is in a loop
     bool push(llama_token tok);
 

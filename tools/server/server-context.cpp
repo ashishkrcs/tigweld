@@ -1442,7 +1442,7 @@ private:
 
     size_t spec_n_prompt = 0; // the drafters read only this many tokens at the end of the prompt, 0 = all
 
-    bool use_loop_guard = false; // env: TIGWELD_LOOP_GUARD, ends a thinking that repeats itself
+    int32_t n_loop_guard = 0; // env: TIGWELD_LOOP_GUARD, ends a thinking that repeats itself, 1 = on, > 1 = on with this window
 
     int32_t checkpoint_keep_step = 0; // env: TIGWELD_CKPT_KEEP, distance of the old checkpoints that are kept, 0 = checkpoint_min_step
 
@@ -1833,9 +1833,9 @@ private:
             }
 
             const char * guard = getenv("TIGWELD_LOOP_GUARD");
-            use_loop_guard = guard && atoi(guard) != 0;
-            if (use_loop_guard) {
-                SRV_WRN("%s", "TIGWELD_LOOP_GUARD = 1\n");
+            n_loop_guard = guard ? atoi(guard) : 0;
+            if (n_loop_guard > 0) {
+                SRV_WRN("TIGWELD_LOOP_GUARD = %d\n", n_loop_guard);
             }
 
             const char * keep_step = getenv("TIGWELD_CKPT_KEEP");
@@ -1987,6 +1987,10 @@ private:
 
             slot.mctx                   = mctx;
             slot.prompt.tokens.has_mtmd = mctx != nullptr;
+
+            if (n_loop_guard > 1) {
+                slot.loop_guard.set_window(n_loop_guard);
+            }
 
             if (has_cap_tts()) {
                 slot.tts.ctx.init(ctx_tgt, mctx);
@@ -2630,7 +2634,7 @@ private:
         // initialize samplers
         if (task.need_sampling()) {
             // the loop guard needs the sampler that can end the thinking
-            task.params.sampling.reasoning_control |= use_loop_guard;
+            task.params.sampling.reasoning_control |= n_loop_guard > 0;
 
             try {
                 slot.smpl.reset(common_sampler_init(model_tgt, task.params.sampling));
@@ -2721,7 +2725,7 @@ private:
         if (slot.task->params.return_tokens) {
             slot.generated_tokens.push_back(result.tok);
         }
-        if (use_loop_guard && common_sampler_is_reasoning(slot.smpl.get()) && slot.loop_guard.push(result.tok)) {
+        if (n_loop_guard > 0 && common_sampler_is_reasoning(slot.smpl.get()) && slot.loop_guard.push(result.tok)) {
             SLT_WRN(slot, "the thinking goes in circles, it is ended after %d tokens\n", (int) slot.stats.n_gen);
             common_sampler_reasoning_budget_force(slot.smpl.get());
             slot.loop_guard.clear();
