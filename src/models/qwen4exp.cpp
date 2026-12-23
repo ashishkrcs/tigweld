@@ -1490,7 +1490,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
         // beta and alpha read the same input: one matmul, then the beta rows and the alpha rows
         ggml_tensor * ba = build_lora_mm(model.layers[il].ssm_beta_alpha_cat, cur);
         cb(ba, "beta_alpha", il);
-        if (qwen4exp_graph_dag()) {
+        // the CUDA backend can run the layer as one kernel, for that the matmul stays where its result is read
+        static const bool gdn_fuse = getenv("TIGWELD_GDN_FUSE") != nullptr && atoi(getenv("TIGWELD_GDN_FUSE")) != 0;
+        if (qwen4exp_graph_dag() && !gdn_fuse) {
             ggml_build_forward_expand(gf, qkv_mixed);
             ggml_build_forward_expand(gf, ba);
         }

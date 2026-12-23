@@ -3,14 +3,19 @@
 #include "common-reduce.cuh"
 #include "early-get.cuh"
 #include "fusion.cuh"
+#include "gdn-block.cuh"
 #include "hc-mix.cuh"
 #include "mmvq.cuh"
 #include "moe-router.cuh"
 #include "q8-share.cuh"
+#include "q8-store.cuh"
 #include "unary.cuh"
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <mutex>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
 
@@ -42,26 +47,6 @@ static __device__ __forceinline__ void q8_store(block_q8_1 * y, const int64_t i,
     block_q8_1 & b = y[i / QK8_1];
     b.qs[i % QK8_1] = q;
     if (i % QK8_1 == 0) {
-        b.ds = make_half2(d, d * sum);
-    }
-}
-
-// 4 values per lane, 8 lanes make block i/8
-static __device__ __forceinline__ void q8_store4(block_q8_1 * y, const int64_t i, const float4 v) {
-    float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
-    amax = warp_reduce_max<8>(amax);
-
-    const float d = amax / 127.0f;
-    char4 q;
-    q.x = amax == 0.0f ? 0 : roundf(v.x / d);
-    q.y = amax == 0.0f ? 0 : roundf(v.y / d);
-    q.z = amax == 0.0f ? 0 : roundf(v.z / d);
-    q.w = amax == 0.0f ? 0 : roundf(v.w / d);
-    const int sum = warp_reduce_sum<8>((int) q.x + q.y + q.z + q.w);
-
-    block_q8_1 & b = y[i / 8];
-    ((char4 *) b.qs)[i % 8] = q;
-    if (i % 8 == 0) {
         b.ds = make_half2(d, d * sum);
     }
 }
@@ -806,6 +791,406 @@ static int moe_router_try(ggml_backend_cuda_context & ctx, const ggml_cgraph * c
         launch(nv_bfloat16{});
     }
     return m.end - i;
+}
+
+//
+// a recurrent layer between its two big matmuls as one kernel, see gdn-block.cuh
+//
+
+// TIGWELD_GDN_FUSE: 1 with 16 warps per block, 2 with 8 warps, +4 print what does not match and the number of kernels
+static int gdn_block_mode() {
+    static const int mode = [] {
+        const char * env = getenv("TIGWELD_GDN_FUSE");
+        return env != nullptr ? atoi(env) : 0;
+    }();
+    return mode;
+}
+
+static constexpr int GDN_BLOCK_PEND = 4; // max. number of pending tokens
+
+struct gdn_block_nodes {
+    int end;
+    const ggml_tensor * cur;
+    const ggml_tensor * beta_alpha;
+    const ggml_tensor * x;
+    const ggml_tensor * z;
+    const ggml_tensor * conv;
+    const ggml_tensor * dt;
+    const ggml_tensor * a;
+    const ggml_tensor * gamma;
+    const ggml_tensor * state;
+    const ggml_tensor * state_dst;
+    const ggml_tensor * hist;
+    const ggml_tensor * hist_dst;
+    ggml_tensor *       out;
+    float eps;
+    float qk_scale;
+    float out_eps;
+
+    // replay, else null
+    const ggml_tensor * cols;
+    const ggml_tensor * cell;
+    const ggml_tensor * n_rep;
+    const ggml_tensor * pend[3];
+    const ggml_tensor * pend_dst[4];
+    int  n_pend;
+    bool keep;
+};
+
+// t has the values of src from value offs on, with this shape and these strides (in values)
+static bool is_part_of(const ggml_tensor * t, const ggml_tensor * src, const int64_t offs, const std::array<int64_t, 4> & ne, const std::array<int64_t, 3> & stride) {
+    const auto root = [](const ggml_tensor * v) { return v->view_src != nullptr ? v->view_src : v; };
+    if (!is_f32(t) || root(t) != root(src) || t->view_offs != src->view_offs + offs*sizeof(float)) {
+        return false;
+    }
+    for (int d = 0; d < 4; ++d) {
+        if (t->ne[d] != ne[d] || (d > 0 && ne[d] > 1 && t->nb[d] != stride[d - 1]*sizeof(float))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool is_i32(const ggml_tensor * t, const int64_t n) {
+    return t != nullptr && t->type == GGML_TYPE_I32 && t->nb[0] == sizeof(int32_t) && t->ne[0] == n && ggml_nelements(t) == n;
+}
+
+// no checks of the data pointers
+static bool gdn_block_match(const ggml_cgraph * cgraph, const int i, gdn_block_nodes & m) {
+    static constexpr ggml_op ops[] = {
+        GGML_OP_GET_ROWS, GGML_OP_GET_ROWS, GGML_OP_GET_ROWS,                                          //  0: pending k, v, gates and betas
+        GGML_OP_GET_ROWS, GGML_OP_CONCAT, GGML_OP_CPY, GGML_OP_CONT, GGML_OP_SSM_CONV, GGML_OP_UNARY,  //  3: conv of [window | x], store of the window
+        GGML_OP_MUL_MAT,                                                                               //  9: beta and alpha
+        GGML_OP_RMS_NORM, GGML_OP_SCALE, GGML_OP_RMS_NORM, GGML_OP_SCALE,                              // 10: q and k
+        GGML_OP_ADD, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_UNARY,                                        // 14: gate and beta
+        GGML_OP_GATED_DELTA_NET, GGML_OP_CPY,                                                          // 18: store of the state
+        GGML_OP_CPY, GGML_OP_CPY, GGML_OP_CPY, GGML_OP_CPY,                                            // 20: stores of k, v, gate and beta
+        GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_UNARY, GGML_OP_MUL,                                     // 24: gated norm
+    };
+    constexpr int n_ops = sizeof(ops)/sizeof(ops[0]);
+    constexpr int n_max = 128;
+
+    constexpr int64_t E = GDN_BLOCK_EMBD;
+    constexpr int64_t D = GDN_BLOCK_DIM;
+    constexpr int64_t V = GDN_BLOCK_V;
+    constexpr int64_t K = GDN_BLOCK_K;
+    constexpr int64_t C = GDN_BLOCK_CHANNELS;
+    constexpr int64_t N = GDN_BLOCK_WINDOW;
+
+    const bool replay = cgraph->nodes[i]->op == GGML_OP_GET_ROWS;
+    if ((!replay && cgraph->nodes[i]->op != GGML_OP_CONCAT) || ggml_is_empty(cgraph->nodes[i])) {
+        return false;
+    }
+    int step = 0;
+    const auto no = [&](const int line) {
+        if (step > 9 && (gdn_block_mode() & 4) != 0) {
+            GGML_LOG_INFO("gdn_block: %s: step %d, no match in line %d\n", cgraph->nodes[i]->name, step, line);
+        }
+        return false;
+    };
+
+    int                 idxs[n_max];
+    ggml_op             idx_ops[n_max];
+    int                 outs[n_max];
+    int                 at[n_ops] = {};
+    const ggml_tensor * nd[n_ops] = {};
+    int n      = 0;
+    int n_outs = 0;
+    const auto member = [&](const ggml_tensor * t) {
+        t = t->view_src != nullptr ? t->view_src : t;
+        for (int k = 0; k < n; ++k) {
+            if (cgraph->nodes[idxs[k]] == t) {
+                return true;
+            }
+        }
+        return false;
+    };
+    for (int j = i; step < n_ops; ++j) {
+        while (!replay && (step < 4 || step == 6 || (step >= 20 && step < 24))) {
+            ++step;
+        }
+        if (j >= cgraph->n_nodes || n == n_max) {
+            return no(__LINE__);
+        }
+        const ggml_tensor * node  = cgraph->nodes[j];
+        const bool          store = node->op == GGML_OP_CPY;
+        if (ggml_cuda_is_view_or_noop(node)) {
+            // the views of the results and the stores without rows
+            if (!member(store ? node->src[0] : node)) {
+                continue;
+            }
+        } else {
+            if (node->op != ops[step]) {
+                return no(__LINE__);
+            }
+            nd[step] = node;
+            at[step] = j;
+            ++step;
+        }
+        idxs   [n] = j;
+        idx_ops[n] = node->op;
+        ++n;
+        if (store || step == n_ops) {
+            outs[n_outs++] = j;
+        }
+        m.end = j;
+    }
+
+    // beta and alpha
+    const ggml_tensor * ba = nd[9];
+    const int64_t       nt = ba->ne[1];
+    m.beta_alpha = ba->src[0];
+    m.cur        = ba->src[1];
+    if (!is_f32(ba) || !ggml_is_contiguous(ba) || ba->ne[0] != 2*V || ggml_nelements(ba) != 2*V*nt ||
+            m.beta_alpha->type != GGML_TYPE_BF16 || !ggml_is_contiguous(m.beta_alpha) || m.beta_alpha->ne[0] != E || ggml_nelements(m.beta_alpha) != 2*V*E ||
+            !is_f32(m.cur) || !ggml_is_contiguous(m.cur) || m.cur->ne[0] != E || ggml_nelements(m.cur) != E*nt) {
+        return no(__LINE__);
+    }
+
+    // conv
+    const ggml_tensor * cat  = nd[4];
+    const ggml_tensor * tail = nd[5]->src[0];
+    const ggml_tensor * conv = nd[7];
+    const ggml_tensor * silu = nd[8];
+    m.hist_dst = nd[5]->src[1];
+    m.conv     = conv->src[1];
+    if (replay) {
+        const ggml_tensor * win = nd[3];
+        const ggml_tensor * tr  = nd[6]->src[0];
+        m.hist = win->src[0];
+        m.cols = win->src[1];
+        m.x    = cat->src[1];
+        const int64_t n_dst = tail->ne[1];
+        m.keep = n_dst != N;
+        if (cat->src[0] != win || ggml_get_op_params_i32(cat, 0) != 1 || tr->op != GGML_OP_TRANSPOSE || tr->src[0] != cat || conv->src[0] != nd[6] ||
+                !ggml_is_contiguous(cat) || !ggml_is_contiguous(nd[6]) || (m.keep && n_dst != N + nt) || !is_part_of(tail, cat, (N + nt - n_dst)*C, { C, n_dst, 1, 1 }, { C }) ||
+                !is_f32(m.hist) || m.hist->ne[0] != C || m.hist->ne[2] != 1 || m.hist->ne[3] != 1 || !is_i32(m.cols, N) ||
+                !is_f32(m.hist_dst) || !ggml_are_same_shape(m.hist_dst, tail) || m.hist_dst->nb[1] != m.hist->nb[1]) {
+            return no(__LINE__);
+        }
+    } else {
+        const ggml_tensor * tr = cat->src[1];
+        m.hist = cat->src[0];
+        m.cols = nullptr;
+        m.keep = false;
+        if (ggml_get_op_params_i32(cat, 0) != 0 || tr->op != GGML_OP_TRANSPOSE || conv->src[0] != cat || !ggml_is_contiguous(cat) || !is_part_of(tail, cat, nt, { N, C, 1, 1 }, { N + nt }) ||
+                !is_f32(m.hist) || m.hist->ne[0] != N || ggml_nelements(m.hist) != N*C || !ggml_is_contiguous(m.hist) ||
+                !is_f32(m.hist_dst) || m.hist_dst->ne[0] != N*C || ggml_nelements(m.hist_dst) != N*C) {
+            return no(__LINE__);
+        }
+        m.x = tr->src[0];
+    }
+    if (!is_f32(m.x) || m.x->ne[0] != C || ggml_nelements(m.x) != C*nt || !is_f32(m.conv) || !ggml_is_contiguous(m.conv) || m.conv->ne[0] != N + 1 || ggml_nelements(m.conv) != (N + 1)*C ||
+            !is_unary(silu, GGML_UNARY_OP_SILU) || silu->src[0] != conv || !is_f32(silu) || !ggml_is_contiguous(silu) || silu->ne[0] != C || ggml_nelements(silu) != C*nt) {
+        return no(__LINE__);
+    }
+
+    // q, k, gate and beta
+    const ggml_tensor * gdn = nd[18];
+    const ggml_tensor * q   = nd[11];
+    const ggml_tensor * k   = nd[13];
+    const ggml_tensor * mul = nd[16];
+    m.dt       = nd[14]->src[1];
+    m.a        = mul->src[1];
+    m.eps      = ggml_get_op_params_f32(nd[10], 0);
+    m.qk_scale = ggml_get_op_params_f32(q, 0);
+    if (q->src[0] != nd[10] || k->src[0] != nd[12] || !is_part_of(nd[10]->src[0], silu, 0, { D, K, nt, 1 }, { D, C }) || !is_part_of(nd[12]->src[0], silu, K*D, { D, K, nt, 1 }, { D, C }) ||
+            ggml_get_op_params_f32(nd[12], 0) != m.eps || ggml_get_op_params_f32(k, 0) != m.qk_scale || ggml_get_op_params_f32(q, 1) != 0.0f || ggml_get_op_params_f32(k, 1) != 0.0f) {
+        return no(__LINE__);
+    }
+    if (!is_part_of(nd[14]->src[0], ba, V, { V, nt, 1, 1 }, { 2*V }) || !is_unary(nd[15], GGML_UNARY_OP_SOFTPLUS) || nd[15]->src[0] != nd[14] || mul->src[0] != nd[15] ||
+            !is_f32(m.dt) || !ggml_is_contiguous(m.dt) || m.dt->ne[0] != V || ggml_nelements(m.dt) != V || !is_f32(m.a) || !ggml_is_contiguous(m.a) || m.a->ne[0] != V || ggml_nelements(m.a) != V ||
+            !is_unary(nd[17], GGML_UNARY_OP_SIGMOID) || !is_part_of(nd[17]->src[0], ba, 0, { 1, V, nt, 1 }, { 1, 2*V })) {
+        return no(__LINE__);
+    }
+
+    // delta net and its stores
+    m.state     = gdn->src[5];
+    m.state_dst = nd[19]->src[1];
+    if (!is_f32(gdn) || !is_part_of(gdn->src[0], q, 0, { D, K, nt, 1 }, { D, K*D }) || !is_part_of(gdn->src[1], k, 0, { D, K, nt, 1 }, { D, K*D }) ||
+            !is_part_of(gdn->src[2], silu, 2*K*D, { D, V, nt, 1 }, { D, C }) || !is_part_of(gdn->src[3], mul, 0, { 1, V, nt, 1 }, { 1, V }) || !is_part_of(gdn->src[4], nd[17], 0, { 1, V, nt, 1 }, { 1, V }) ||
+            !is_f32(m.state) || !ggml_is_contiguous(m.state) || m.state->ne[0] != D || m.state->ne[1] != D || ggml_nelements(m.state) != D*D*V || ggml_get_op_params_i32(gdn, 0) > 1 ||
+            (gdn->src[6] != nullptr) != replay || (!is_part_of(nd[19]->src[0], gdn, V*D*nt, { D*D*V, 1, 1, 1 }, {}) && !is_part_of(nd[19]->src[0], gdn, V*D*nt, { D, D, V, 1 }, { D, D*D })) ||
+            !is_f32(m.state_dst) || !ggml_is_contiguous(m.state_dst) || ggml_nelements(m.state_dst) != D*D*V) {
+        return no(__LINE__);
+    }
+    m.cell   = nullptr;
+    m.n_rep  = nullptr;
+    m.n_pend = 0;
+    if (replay) {
+        m.n_rep  = gdn->src[9];
+        m.cell   = nd[0]->src[1];
+        m.n_pend = ggml_get_op_params_i32(gdn, 1);
+        const int64_t P = m.n_pend;
+        if (P < 1 || (ggml_get_op_params_i32(gdn, 2) != 0) != m.keep || !is_i32(m.n_rep, 1) || !is_i32(m.cell, 1) ||
+                !is_part_of(gdn->src[6], nd[0], 0, { D, K, P, 1 }, { D, K*D }) || !is_part_of(gdn->src[7], nd[1], 0, { D, V, P, 1 }, { D, V*D }) || !is_part_of(gdn->src[8], nd[2], 0, { 1, V, 2*P, 1 }, { 1, V })) {
+            return no(__LINE__);
+        }
+        const int64_t n_row[3] = { K*D*P, V*D*P, 2*V*P };
+        for (int j = 0; j < 3; ++j) {
+            m.pend[j] = nd[j]->src[0];
+            if (nd[j]->src[1] != m.cell || !is_f32(m.pend[j]) || !ggml_is_matrix(m.pend[j]) || !ggml_is_contiguous(m.pend[j]) || m.pend[j]->ne[0] != n_row[j]) {
+                return no(__LINE__);
+            }
+        }
+        for (int j = 0; j < 4; ++j) {
+            const ggml_tensor * in  = gdn->src[1 + j];
+            const ggml_tensor * dst = nd[20 + j]->src[1];
+            if (!is_part_of(nd[20 + j]->src[0], in, 0, { in->ne[0], in->ne[1], nt, 1 }, { in->ne[0], (int64_t) (in->nb[2]/sizeof(float)) }) ||
+                    !is_part_of(dst, dst, 0, { in->ne[0], in->ne[1], nt, 1 }, { in->ne[0], in->ne[0]*in->ne[1] })) {
+                return no(__LINE__);
+            }
+            m.pend_dst[j] = dst;
+        }
+    }
+
+    // gated norm
+    q8_chain c;
+    if (!q8_chain_match(cgraph, at[24], c) || c.kind != Q8_CHAIN_NORM_GATE || c.end() != at[27]) {
+        return no(__LINE__);
+    }
+    m.out     = c.out();
+    m.gamma   = c.gamma;
+    m.z       = c.keep[1];
+    m.out_eps = ggml_get_op_params_f32(c.nodes[0], 0);
+    if (!is_part_of(c.keep[0], gdn, 0, { D, V, nt, 1 }, { D, V*D }) || m.z->nb[1] != D*sizeof(float)) {
+        return no(__LINE__);
+    }
+
+    return ggml_can_fuse_subgraph_ext(cgraph, idxs, n, idx_ops, outs, n_outs) || no(__LINE__);
+}
+
+int ggml_cuda_try_fuse_gdn_block(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    const int mode = gdn_block_mode();
+    gdn_block_nodes m;
+    if ((mode & 3) == 0 || cuda_ctx->convert_links.empty() || !gdn_block_match(cgraph, i, m)) {
+        return 0;
+    }
+    ggml_backend_cuda_context & ctx = *cuda_ctx;
+    const auto no = [&](const int line) {
+        if ((mode & 4) != 0) {
+            GGML_LOG_INFO("gdn_block: %s: not possible, line %d\n", m.out->name, line);
+        }
+        return 0;
+    };
+
+    const int64_t nt   = m.cur->ne[1];
+    const bool    rep  = m.cols != nullptr;
+    const int     slot = hc_mix_slot(ctx);
+    if (nt > 4 || m.n_pend > GDN_BLOCK_PEND || ggml_cuda_info().devices[ctx.device].nsm < GDN_BLOCK_V || slot < 0) {
+        return no(__LINE__);
+    }
+    for (const int64_t v : { (int64_t) (uintptr_t) m.conv->data, (int64_t) (uintptr_t) m.z->data, (int64_t) m.z->nb[2], (int64_t) (uintptr_t) m.gamma->data, (int64_t) (uintptr_t) m.out->data }) {
+        if (v % sizeof(float4) != 0) {
+            return no(__LINE__);
+        }
+    }
+    // a block reads its part of the state, the window and the pending rows before it writes them
+    if (m.hist->data != m.hist_dst->data || (m.state->data != m.state_dst->data && ggml_cuda_tensors_overlap(m.state, m.state_dst))) {
+        return no(__LINE__);
+    }
+
+    ggml_tensor * scratch;
+    block_q8_1  * q8 = q8_scratch(ctx, m.out, scratch);
+    if (q8 == nullptr || ggml_cuda_tensors_overlap(m.out, scratch)) {
+        return no(__LINE__);
+    }
+    // other blocks can still read these when a block writes its result
+    for (const ggml_tensor * t : { m.cur, m.x, m.z, m.cols, m.cell, m.n_rep }) {
+        if (t != nullptr && (ggml_cuda_tensors_overlap(m.out, t) || ggml_cuda_tensors_overlap(scratch, t))) {
+            return no(__LINE__);
+        }
+    }
+
+    gdn_block_args a = {};
+    a.cur        = (const float *) m.cur->data;
+    a.beta_alpha = m.beta_alpha->data;
+    a.x          = (const float *) m.x->data;
+    a.z          = (const float *) m.z->data;
+    a.conv       = (const float *) m.conv->data;
+    a.dt         = (const float *) m.dt->data;
+    a.a          = (const float *) m.a->data;
+    a.gamma      = (const float *) m.gamma->data;
+    a.out        = (float *) m.out->data;
+    a.out_q8     = q8;
+    a.state      = (const float *) m.state->data;
+    a.state_out  = (float *) m.state_dst->data;
+    a.hist       = (const float *) m.hist->data;
+    a.hist_out   = (float *) m.hist_dst->data;
+    a.hist_c     = rep ? 1 : GDN_BLOCK_WINDOW;
+    a.hist_j     = rep ? m.hist->nb[1]/sizeof(float) : 1;
+    a.arrived    = hc_mix_memory(hc_mix_arrived, slot) + 8; // the first ones are for hc_mix_q8 and moe_router
+    if (rep) {
+        a.cols  = (const int32_t *) m.cols->data;
+        a.cell  = (const int32_t *) m.cell->data;
+        a.n_rep = (const int32_t *) m.n_rep->data;
+        for (int j = 0; j < 3; ++j) {
+            a.pend[j] = (const float *) m.pend[j]->data;
+        }
+        for (int j = 0; j < 4; ++j) {
+            a.pend_out[j] = (float *) m.pend_dst[j]->data;
+        }
+    }
+    a.n_pend     = m.n_pend;
+    a.keep       = m.keep;
+    a.stride_x   = m.x->nb[1]/sizeof(float);
+    a.stride_z   = m.z->nb[2]/sizeof(float);
+    a.eps        = m.eps;
+    a.qk_scale   = m.qk_scale;
+    a.attn_scale = 1.0f / sqrtf((float) GDN_BLOCK_DIM);
+    a.out_eps    = m.out_eps;
+
+    const auto launch = [&](auto n_tokens, auto n_warps) {
+        constexpr int n  = decltype(n_tokens)::value;
+        constexpr int nw = decltype(n_warps)::value;
+        const ggml_cuda_kernel_launch_params params = ggml_cuda_kernel_launch_params(dim3(GDN_BLOCK_V), dim3(nw*WARP_SIZE), 0, ctx.stream());
+        if (rep) {
+            ggml_cuda_kernel_launch(gdn_block<nv_bfloat16, n, GDN_BLOCK_PEND, nw>, params, a);
+        } else {
+            ggml_cuda_kernel_launch(gdn_block<nv_bfloat16, n, 0, nw>, params, a);
+        }
+    };
+    const auto launch_nt = [&](auto n_warps) {
+        switch (nt) {
+            case 1: launch(std::integral_constant<int, 1>{}, n_warps); break;
+            case 2: launch(std::integral_constant<int, 2>{}, n_warps); break;
+            case 3: launch(std::integral_constant<int, 3>{}, n_warps); break;
+            case 4: launch(std::integral_constant<int, 4>{}, n_warps); break;
+        }
+    };
+    if (mode & 2) {
+        launch_nt(std::integral_constant<int, 8>{});
+    } else {
+        launch_nt(std::integral_constant<int, 16>{});
+    }
+    q8_written(ctx, m.out, scratch);
+
+    if ((mode & 4) != 0) {
+        static std::atomic<int> n_kernels{0};
+        const int n = ++n_kernels;
+        if ((n & (n - 1)) == 0) {
+            GGML_LOG_INFO("gdn_block: %d kernels, the last one for %d tokens, replay %d\n", n, (int) nt, (int) rep);
+        }
+    }
+    return m.end - i;
+}
+
+void ggml_cuda_gdn_block_add_alloc_deps(ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
+    if ((gdn_block_mode() & 3) == 0) {
+        return;
+    }
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        gdn_block_nodes m;
+        if (!gdn_block_match(cgraph, i, m) || m.cur->ne[1] >= 32) {
+            continue; // only the small graphs of a generation step, the plan of the large ones stays as it is
+        }
+        for (const ggml_tensor * t : { m.cur, m.x, m.z, m.cols, m.cell, m.n_rep }) {
+            if (t != nullptr) {
+                params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(t), m.out);
+            }
+        }
+        i = m.end;
+    }
 }
 
 int ggml_cuda_try_fuse_q8_share(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
