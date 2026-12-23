@@ -46,6 +46,8 @@ private:
     std::function<bool(server_task &&, bool)> callback_new_task;
     std::function<void(void)>                 callback_update_slots;
     std::vector<std::function<void(bool)>>    callback_sleeping_state;
+    std::function<void(void)>                 callback_idle;
+    int64_t                                   idle_ms = -1;
 
 public:
     ~server_queue() { worker_stop(); }
@@ -131,6 +133,13 @@ public:
     // Register the function to be called when all slots data is ready to be processed
     void on_update_slots(std::function<void(void)> callback) {
         callback_update_slots = std::move(callback);
+    }
+
+    // Register the function to be called on the main thread when there was no task for this time, it must not take long
+    // note: caller will hold mutex_tasks while calling the callback, and can call it again before the next task
+    void on_idle(int64_t ms, std::function<void(void)> callback) {
+        idle_ms       = ms;
+        callback_idle = std::move(callback);
     }
 
     // Register callback for sleeping state change; multiple callbacks are allowed

@@ -5942,6 +5942,10 @@ bool server_context::load_model(common_params & params) {
 
 void server_context::start_loop() {
     auto & params = impl->params_base;
+    // TIGWELD_SPARE_IDLE_S=<n>: after n seconds without a request the experts give the spare device memory back to other programs
+    if (const char * env = getenv("TIGWELD_SPARE_IDLE_S"); env != nullptr && atoi(env) > 0) {
+        impl->queue_tasks.on_idle((int64_t) atoi(env)*1000, [] { llama_release_spare_memory(); });
+    }
     impl->queue_tasks.start_loop(params.sleep_idle_seconds * 1000);
 }
 
