@@ -33,7 +33,7 @@ struct pp_hc_in_args {
 
 static __device__ __forceinline__ int pp_dp4a(const int a, const int b, const int c) {
     int d;
-    asm("dp4a.s32.s32.s32 %0, %1, %2, %3;" : "=r"(d) : "r"(a), "r"(b), "r"(c));
+    asm("dp4a.s32.s32 %0, %1, %2, %3;" : "=r"(d) : "r"(a), "r"(b), "r"(c));
     return d;
 }
 
