@@ -2858,7 +2858,8 @@ struct llama_moe_cache::impl {
                 r->first = (int32_t) g.pos.size();
                 r->n     = (int32_t) std::max<int64_t>(0, p1 - p0);
                 if (r->n == 0) {
-                    LLAMA_LOG_WARN("llama_moe_cache: elastic: %.2f MiB of device memory are too small or too far away for slots\n", r->size/1024.0/1024.0);
+                    LLAMA_LOG_WARN("llama_moe_cache: elastic: %.2f MiB of device memory are too small or too far away for slots: %.2f GiB from the first position, reach %.2f GiB\n",
+                        r->size/1024.0/1024.0, offs/1024.0/1024.0/1024.0, (double) g.stride*el.max_pos/1024/1024/1024);
                 }
                 for (int64_t p = p0; p < p1; ++p) {
                     g.pos.push_back((int32_t) p);
@@ -2932,6 +2933,8 @@ struct llama_moe_cache::impl {
             const int64_t offs = p.r.base - g.base;
             const int64_t p0   = (offs + (int64_t) g.stride - 1)/(int64_t) g.stride;
             if (offs < 0 || p0 + p.r.n > el.max_pos) {
+                LLAMA_LOG_WARN("llama_moe_cache: elastic: spare memory is too far away for slots: %.2f GiB from the first position, reach %.2f GiB\n",
+                    offs/1024.0/1024.0/1024.0, (double) g.stride*el.max_pos/1024/1024/1024);
                 p.buf.reset();
                 p.dead = true;
                 continue;

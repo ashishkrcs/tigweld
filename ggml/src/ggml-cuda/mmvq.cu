@@ -1838,13 +1838,13 @@ static void mul_mat_vec_q_switch_type(
     }
 }
 
-template <ggml_type type, int ncols, int lanes, int nwarps, bool two_rows>
+template <ggml_type type, int ncols, int lanes, int nwarps>
 static void mul_mat_vec_q_few_launch(
         const void * vx, const void * vy, void * dst, const int32_t * list, const int nrows, const size_t row_size, const int stride_col_y, const int stride_col_dst, cudaStream_t stream) {
     // an SM holds 16 blocks and 32 warps, so a block has at least 2 warps
     constexpr int nsets = nwarps == 1 ? 2 : 1;
     // more rows at a time cost registers, fewer of them cost shuffles
-    constexpr int nr = two_rows ? 2 : std::max(1, std::min(lanes == 8 ? 4 : 8, ncols == 1 ? 4 : 8)/mmvq_few_pow2(ncols));
+    constexpr int nr = std::max(1, std::min(lanes == 8 ? 4 : 8, ncols == 1 ? 4 : 8)/mmvq_few_pow2(ncols));
 
     // a block loads src1 once for its rows, but it needs enough blocks to fill the device
     const int rows_per_set = std::max(nr*32/lanes, nrows >= 4096 ? 16 : nwarps == 8 || nrows >= 2048 ? 8 : 4);
@@ -1870,14 +1870,7 @@ template <ggml_type type, int ncols>
 static bool mul_mat_vec_q_few_switch_width(
         const void * vx, const void * vy, void * dst, const int32_t * list, const int ncols_x, const int nrows, const size_t row_size, const int stride_col_y, const int stride_col_dst, cudaStream_t stream) {
     const auto launch = [&](auto lanes, auto nwarps) {
-        if constexpr (ncols > 4 && decltype(lanes)::value >= 16) {
-            static const bool two_rows = getenv("TIGWELD_FEW_ROWS") && atoi(getenv("TIGWELD_FEW_ROWS")) == 2;
-            if (two_rows) {
-                mul_mat_vec_q_few_launch<type, ncols, decltype(lanes)::value, decltype(nwarps)::value, true>(vx, vy, dst, list, nrows, row_size, stride_col_y, stride_col_dst, stream);
-                return true;
-            }
-        }
-        mul_mat_vec_q_few_launch<type, ncols, decltype(lanes)::value, decltype(nwarps)::value, false>(vx, vy, dst, list, nrows, row_size, stride_col_y, stride_col_dst, stream);
+        mul_mat_vec_q_few_launch<type, ncols, decltype(lanes)::value, decltype(nwarps)::value>(vx, vy, dst, list, nrows, row_size, stride_col_y, stride_col_dst, stream);
         return true;
     };
     // a thread for every 32 values of the row
