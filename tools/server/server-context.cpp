@@ -1440,6 +1440,8 @@ private:
     bool spec_lazy_clone = false;  // env: TIGWELD_SPEC_LAZY_CLONE
     bool spec_trim       = false;  // env: TIGWELD_SPEC_TRIM
 
+    size_t spec_n_prompt = 0; // the drafters read only this many tokens at the end of the prompt, 0 = all
+
     bool use_loop_guard = false; // env: TIGWELD_LOOP_GUARD, ends a thinking that repeats itself
 
     int32_t checkpoint_keep_step = 0; // env: TIGWELD_CKPT_KEEP, distance of the old checkpoints that are kept, 0 = checkpoint_min_step
@@ -2033,6 +2035,14 @@ private:
             spec_trim = trim && atoi(trim) != 0;
             if (spec_trim) {
                 SRV_WRN("%s", "TIGWELD_SPEC_TRIM = 1\n");
+            }
+
+            // the MTP drafter reads the last n-gram, the n-gram drafters search the whole prompt
+            const auto & spec_types = params_base.speculative.types;
+            if (std::all_of(spec_types.begin(), spec_types.end(), [](common_speculative_type t) {
+                    return t == COMMON_SPECULATIVE_TYPE_NONE || t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP;
+                })) {
+                spec_n_prompt = 8;
             }
         }
 
@@ -4536,7 +4546,7 @@ private:
                             slot.spec_ckpt.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
                         }
 
-                        slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
+                        slot.spec_prompt = spec_n_prompt > 0 ? slot.prompt.tokens.get_text_tokens(spec_n_prompt) : slot.prompt.tokens.get_text_tokens();
 
                         const bool spec_reject = slot.use_spec_rejection();
 

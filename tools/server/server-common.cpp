@@ -794,6 +794,17 @@ llama_tokens server_tokens::get_text_tokens() const {
     return res;
 }
 
+llama_tokens server_tokens::get_text_tokens(size_t n_last) const {
+    llama_tokens res;
+    for (auto it = tokens.rbegin(); it != tokens.rend() && res.size() < n_last; ++it) {
+        if (*it != LLAMA_TOKEN_NULL) {
+            res.push_back(*it);
+        }
+    }
+    std::reverse(res.begin(), res.end());
+    return res;
+}
+
 void server_tokens::set_token(llama_pos pos, llama_token id) {
     GGML_ASSERT(!has_mtmd); // only allow this if mtmd is disabled
     tokens[pos] = id;

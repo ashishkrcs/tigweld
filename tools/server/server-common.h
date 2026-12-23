@@ -249,6 +249,7 @@ public:
     const llama_tokens & get_tokens() const;
 
     llama_tokens get_text_tokens() const;
+    llama_tokens get_text_tokens(size_t n_last) const; // only the last n_last of them
 
     std::vector<char> serialize() const;
     static server_tokens deserialize(const llama_tokens & packed, bool has_mtmd);
