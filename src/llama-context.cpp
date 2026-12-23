@@ -2568,6 +2568,82 @@ static bool samplers_have_inputs(const std::map<llama_seq_id, llama_sampler *> &
     return false;
 }
 
+// debug: writes the blocks of 4 cells that the rows of the QSA layers read, see TIGWELD_QSA_TRACE
+// record: layer, tokens, first position, groups, then for each group the number of blocks and the sorted blocks (all int32)
+// more than 8 tokens: one group with the blocks of all tokens, <file>.txt gets the number of different blocks of the first 8, 16, 32 .. tokens
+static void qsa_trace(ggml_backend_sched_t sched, ggml_cgraph * gf, const llama_ubatch & ubatch) {
+    static const std::string name = getenv("TIGWELD_QSA_TRACE");
+    static FILE * file = fopen(name.c_str(), "wb");
+    static FILE * text = fopen((name + ".txt").c_str(), "w");
+    static const char * env_pos = getenv("TIGWELD_QSA_TRACE_POS");
+    static const llama_pos pos_min = env_pos ? atoi(env_pos) : 0;
+
+    if (file == nullptr || text == nullptr || ubatch.pos[ubatch.n_tokens - 1] < pos_min) {
+        return;
+    }
+
+    ggml_backend_sched_synchronize(sched);
+
+    static const std::string prefix = "indexer_sel_rows-";
+
+    for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
+        const ggml_tensor * t = ggml_graph_node(gf, i);
+        if (strncmp(t->name, prefix.c_str(), prefix.size()) != 0) {
+            continue;
+        }
+
+        std::vector<int32_t> cells(ggml_nelements(t));
+        ggml_backend_tensor_get(t, cells.data(), 0, ggml_nbytes(t));
+
+        const int32_t il     = atoi(t->name + prefix.size());
+        const bool    few    = ubatch.n_tokens <= 8;
+        const int32_t head[4] = { il, (int32_t) ubatch.n_tokens, ubatch.pos[0], few ? (int32_t) t->ne[1] : 1 };
+        fwrite(head, sizeof(head), 1, file);
+
+        std::vector<uint8_t> seen;
+        std::vector<int32_t> out;
+        const auto put = [&]() {
+            std::sort(out.begin(), out.end());
+            const int32_t n = (int32_t) out.size();
+            fwrite(&n, sizeof(n), 1, file);
+            fwrite(out.data(), sizeof(int32_t), out.size(), file);
+        };
+        if (!few) {
+            fprintf(text, "%d %u %d:", il, ubatch.n_tokens, ubatch.pos[0]);
+        }
+        for (int64_t g = 0; g < t->ne[1]; ++g) {
+            if (few) {
+                seen.clear();
+                out.clear();
+            }
+            for (int64_t k = 0; k < t->ne[0]; ++k) {
+                const int32_t cell = cells[g*t->ne[0] + k];
+                if (cell < 0) {
+                    continue;
+                }
+                if (seen.size() <= (size_t) cell/4) {
+                    seen.resize(cell/4 + 1024, 0);
+                }
+                if (!seen[cell/4]) {
+                    seen[cell/4] = 1;
+                    out.push_back(cell/4);
+                }
+            }
+            if (few) {
+                put();
+            } else if (((g + 1) & g) == 0 || g + 1 == t->ne[1]) {
+                fprintf(text, " %zu", out.size());
+            }
+        }
+        if (!few) {
+            put();
+            fprintf(text, "\n");
+        }
+    }
+    fflush(file);
+    fflush(text);
+}
+
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
     if (mctx && !mctx->apply()) {
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
@@ -2716,6 +2792,11 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
         ret = status;
         return nullptr;
+    }
+
+    static const bool trace = getenv("TIGWELD_QSA_TRACE") != nullptr;
+    if (trace && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT) {
+        qsa_trace(sched_ub, res->get_gf(), ubatch);
     }
 
     ret = GGML_STATUS_SUCCESS;

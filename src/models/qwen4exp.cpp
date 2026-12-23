@@ -1228,6 +1228,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
         *sel_rows = qsa_top_k_rows(ctx0, top_k, score, inp_kpool->pool_idxs, inp_kpool->tail_idxs,
                 inp_kpool->n_kv, n_res, n_group, GGML_TYPE_I32); // [n_res, n_groups]
         cb(*sel_rows, "indexer_sel_rows", il);
+        static const bool trace = getenv("TIGWELD_QSA_TRACE") != nullptr;
+        if (trace) {
+            // keeps the memory of the lists until the end of the graph
+            ggml_set_output(*sel_rows);
+        }
 
         ggml_tensor * sel = qsa_top_k_rows(ctx0, top_k, score, inp_kpool->pool_idxs, inp_kpool->tail_idxs,
                 inp_kpool->n_kv, n_res, n_group, type_mask); // [n_res, n_groups*n_group]
