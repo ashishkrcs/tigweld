@@ -209,6 +209,44 @@ struct moe_order {
     }
 };
 
+// threads that wait for work spin for 2 ms, then they sleep: during generation the next work comes within a layer
+struct sleepers {
+    std::mutex mtx;
+    std::condition_variable cv;
+    std::atomic<int>      n{0};
+    std::atomic<uint32_t> alarm{0}; // the threads that sleep wake up when it changes
+
+    // after the change that ready() sees
+    void wake() {
+        if (n.load(std::memory_order_seq_cst) > 0) {
+            { std::lock_guard<std::mutex> lock(mtx); }
+            cv.notify_all();
+        }
+    }
+
+    void ring() {
+        alarm.fetch_add(1, std::memory_order_seq_cst);
+        wake();
+    }
+
+    template <typename F>
+    void wait(F && ready) {
+        int64_t  t0   = ggml_time_us();
+        uint32_t rung = alarm.load(std::memory_order_seq_cst);
+        for (int i = 0; !ready(); ++i) {
+            relax();
+            if (i % 256 == 255 && ggml_time_us() - t0 > 2000) {
+                std::unique_lock<std::mutex> lock(mtx);
+                n.fetch_add(1, std::memory_order_seq_cst);
+                cv.wait(lock, [&] { return alarm.load(std::memory_order_seq_cst) != rung || ready(); });
+                n.fetch_sub(1, std::memory_order_seq_cst);
+                t0   = ggml_time_us();
+                rung = alarm.load(std::memory_order_seq_cst);
+            }
+        }
+    }
+};
+
 // threads that read experts into the L3 cache of the cores that will compute them, while the other threads wait for the device
 struct expert_reader {
     const cpu_domains & dom;
@@ -225,8 +263,6 @@ struct expert_reader {
     alignas(64) std::atomic<uint32_t> stopped{0};  // the last job that must stop
     alignas(64) std::atomic<int>      busy{0};
     std::atomic<bool>    quit{false};
-    std::atomic<int>     sleepers{0};
-    std::atomic<uint32_t> alarm{0};                // the threads that sleep wake up when it changes
     std::atomic<int64_t> n_bytes{0};
     int n_read[cpu_domains::max_domains] = {};     // the experts of the last job that are read completely
 
@@ -238,26 +274,28 @@ struct expert_reader {
     alignas(64) std::atomic<uint32_t> want_done{0}; // the op of this order has ended
     alignas(64) std::atomic<int>      want_busy{0};
 
-    // or all threads help with the op: k is the number of the thread in the L3 cache d, those from n_per_domain on do nothing else
-    void (*help)(void * data, int d, int k) = nullptr;
-    void * help_data = nullptr;
-    int    n_help    = 0;                          // more threads per L3 cache for that
-    bool   alone     = false;                      // the graph has no other thread on these cores
+    // with a function, the readers and one thread on each other core compute the op: k is the number of the thread in the L3 cache d, the readers come first
+    using help_t = void (*)(void * data, int d, int k);
+    const help_t help;
+    void * const help_data;
+    const bool   alone;                            // no thread of the graph is on their cores
+    alignas(64) std::atomic<uint32_t> help_gen{0};
+    std::atomic<uint32_t> help_want{0};            // the last want_gen that is a call of help
 
-    std::mutex mtx;
-    std::condition_variable cv;
+    sleepers sleep_read;
+    sleepers sleep_help;
     std::vector<std::thread> threads;
     std::vector<std::thread> helpers;
 
-    expert_reader(const cpu_domains & dom, int n_per_domain, moe_log & log, int n_help, bool alone, void (*help)(void *, int, int), void * help_data) :
-            dom(dom), n_per_domain(n_per_domain), log(log), help(help), help_data(help_data), n_help(n_help), alone(alone) {
+    expert_reader(const cpu_domains & dom, int n_per_domain, moe_log & log, bool alone, help_t help, void * help_data) :
+            dom(dom), n_per_domain(n_per_domain), log(log), help(help), help_data(help_data), alone(alone) {
         experts.resize(1024);
         for (int i = 0; i < dom.n_domains*n_per_domain; ++i) {
             threads.emplace_back([this, i] { run(i); });
         }
         const int per_domain = (int) dom.cores.size()/dom.n_domains;
-        for (int d = 0; d < dom.n_domains; ++d) {
-            for (int k = n_per_domain; k < n_per_domain + n_help && k < per_domain; ++k) {
+        for (int d = 0; d < dom.n_domains && help != nullptr; ++d) {
+            for (int k = n_per_domain; k < per_domain; ++k) {
                 // the first core belongs to the thread that also feeds the device
                 if (d > 0 || k < per_domain - 1) {
                     helpers.emplace_back([this, d, k] { run_help(d, k); });
@@ -268,11 +306,9 @@ struct expert_reader {
 
     ~expert_reader() {
         stop();
-        {
-            std::lock_guard<std::mutex> lock(mtx);
-            quit = true;
-        }
-        cv.notify_all();
+        quit = true;
+        sleep_read.wake();
+        sleep_help.wake();
         for (auto & t : threads) {
             t.join();
         }
@@ -286,7 +322,7 @@ struct expert_reader {
     }
 
     void start() {
-        started.store(gen.load(std::memory_order_relaxed), std::memory_order_release);
+        started.store(gen.load(std::memory_order_seq_cst), std::memory_order_release);
     }
 
     // false if the threads still leave the last job
@@ -300,20 +336,14 @@ struct expert_reader {
         }
         busy.store((int) threads.size(), std::memory_order_relaxed);
         gen.fetch_add(1, std::memory_order_seq_cst);
-        wake();
+        sleep_read.wake();
         return true;
     }
 
-    void wake() {
-        if (sleepers.load(std::memory_order_seq_cst) > 0) {
-            { std::lock_guard<std::mutex> lock(mtx); }
-            cv.notify_all();
-        }
-    }
-
+    // work comes soon
     void ring() {
-        alarm.fetch_add(1, std::memory_order_seq_cst);
-        wake();
+        sleep_read.ring();
+        sleep_help.ring();
     }
 
     // the experts of the next op, after stop() and before submit() of the job for the layer after it
@@ -335,7 +365,7 @@ struct expert_reader {
         if (order.n_cached < n) {
             want_busy.store((int) threads.size(), std::memory_order_relaxed);
             want_gen.fetch_add(1, std::memory_order_seq_cst);
-            wake();
+            sleep_read.wake();
         }
     }
 
@@ -352,8 +382,11 @@ struct expert_reader {
 
     // all threads call help
     void call_help() {
+        help_want.store(want_gen.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
         want_gen.fetch_add(1, std::memory_order_seq_cst);
-        wake();
+        help_gen.fetch_add(1, std::memory_order_seq_cst);
+        sleep_read.wake();
+        sleep_help.wake();
     }
 
     // the first thread: makes the list of a new job
@@ -412,7 +445,7 @@ struct expert_reader {
             return false;
         }
         seen++;
-        if (help != nullptr) {
+        if (help != nullptr && (int32_t) (help_want.load(std::memory_order_relaxed) - seen) >= 0) {
             help(help_data, id/n_per_domain, id%n_per_domain);
             return true;
         }
@@ -426,23 +459,11 @@ struct expert_reader {
         cpu_domains::pin(dom.cores[d*per_domain + per_domain - 1 - k], !alone);
         uint32_t seen = 0;
         while (true) {
-            int64_t  t0   = ggml_time_us();
-            uint32_t rung = alarm.load(std::memory_order_acquire);
-            for (int i = 0; want_gen.load(std::memory_order_acquire) == seen; ++i) {
-                if (quit) {
-                    return;
-                }
-                relax();
-                if (i % 256 == 255 && ggml_time_us() - t0 > 2000) {
-                    std::unique_lock<std::mutex> lock(mtx);
-                    sleepers.fetch_add(1, std::memory_order_seq_cst);
-                    cv.wait(lock, [&] { return quit || alarm.load(std::memory_order_seq_cst) != rung || want_gen.load(std::memory_order_seq_cst) != seen; });
-                    sleepers.fetch_sub(1, std::memory_order_seq_cst);
-                    t0   = ggml_time_us();
-                    rung = alarm.load(std::memory_order_acquire);
-                }
+            sleep_help.wait([&] { return quit || help_gen.load(std::memory_order_seq_cst) != seen; });
+            if (quit) {
+                return;
             }
-            seen = want_gen.load(std::memory_order_acquire);
+            seen = help_gen.load(std::memory_order_acquire);
             help(help_data, d, k);
         }
     }
@@ -492,25 +513,9 @@ struct expert_reader {
             if (wanted(id, seen_want)) {
                 continue;
             }
-            // the next job comes within a layer during generation, else sleep
-            int64_t  t0   = ggml_time_us();
-            uint32_t rung = alarm.load(std::memory_order_acquire);
-            for (int i = 0; gen.load(std::memory_order_acquire) == seen && want_gen.load(std::memory_order_acquire) == seen_want; ++i) {
-                relax();
-                if (i % 256 == 255 && ggml_time_us() - t0 > 2000) {
-                    std::unique_lock<std::mutex> lock(mtx);
-                    sleepers.fetch_add(1, std::memory_order_seq_cst);
-                    cv.wait(lock, [&] { return quit || alarm.load(std::memory_order_seq_cst) != rung || gen.load(std::memory_order_seq_cst) != seen || want_gen.load(std::memory_order_seq_cst) != seen_want; });
-                    sleepers.fetch_sub(1, std::memory_order_seq_cst);
-                    if (quit) {
-                        return;
-                    }
-                    t0   = ggml_time_us();
-                    rung = alarm.load(std::memory_order_acquire);
-                }
-                if (quit) {
-                    return;
-                }
+            sleep_read.wait([&] { return quit || gen.load(std::memory_order_seq_cst) != seen || want_gen.load(std::memory_order_seq_cst) != seen_want; });
+            if (quit) {
+                return;
             }
             if (want_gen.load(std::memory_order_acquire) != seen_want || gen.load(std::memory_order_acquire) == seen) {
                 continue;
@@ -553,8 +558,7 @@ struct expert_reader {
 };
 
 #if defined(GGML_MOE_HOST_FAST)
-// TIGWELD_HOST_FAST=3: the work of an op with few pairs, for the threads of the op and for helpers that can start before them
-// TIGWELD_HOST_FAST=4: the op has one thread, the helpers use all the other cores
+// TIGWELD_HOST_FAST=4: an op with few pairs has one thread of the graph, the readers and helpers on all other cores can start before it
 struct moe_team {
     using block_x = moe_x86::block_x;
     static constexpr int max_pairs = 256;
@@ -563,8 +567,7 @@ struct moe_team {
 
     expert_reader & reader;
     const int     n_dom;
-    const int     nth_dom;    // threads per L3 cache
-    const bool    read_early; // the readers go on with the next layer, else they help
+    const int     nth_dom; // threads per L3 cache
     const int64_t n_embd;
     const int64_t n_ff;
 
@@ -593,8 +596,8 @@ struct moe_team {
     counter ready [moe_order::max_experts]; // the expert has the input of its down projection
     std::atomic<int> summed[cpu_domains::max_domains*moe_order::n_unit] = {}; // the experts that are done, for each part of the result
 
-    moe_team(expert_reader & reader, int nth, bool read_early, int64_t n_embd, int64_t n_ff, int64_t max_tokens) :
-            reader(reader), n_dom(reader.dom.n_domains), nth_dom(nth/reader.dom.n_domains), read_early(read_early), n_embd(n_embd), n_ff(n_ff) {
+    moe_team(expert_reader & reader, int nth, int64_t n_embd, int64_t n_ff, int64_t max_tokens) :
+            reader(reader), n_dom(reader.dom.n_domains), nth_dom(nth/reader.dom.n_domains), n_embd(n_embd), n_ff(n_ff) {
         x   .resize(std::min<int64_t>(max_tokens, max_rows)*n_embd/QK_K);
         mid .resize(max_pairs*n_ff/QK_K);
         gate.resize(max_pairs*n_ff);
@@ -794,7 +797,7 @@ struct moe_team {
                 if (done.load(std::memory_order_relaxed) == n_parts() - 1) {
                     t_done = time_ns();
                 }
-                if (done.fetch_add(1, std::memory_order_acq_rel) == n_parts() - 1 && !read_early) {
+                if (done.fetch_add(1, std::memory_order_seq_cst) == n_parts() - 1) {
                     reader.start(); // the memory is idle now
                 }
             }
@@ -854,13 +857,10 @@ struct moe_team {
     void help(int d, int k) {
         users.fetch_add(1, std::memory_order_seq_cst);
         if (phase.load(std::memory_order_seq_cst) == OPEN) {
-            const int n = reader.n_per_domain;
-            if (k < n) {
-                read(d, k, n);
+            if (k < reader.n_per_domain) {
+                read(d, k, reader.n_per_domain);
             }
-            if (k >= n || !read_early) {
-                run(d, d == 0 && k == 0);
-            }
+            run(d, d == 0 && k == 0);
         }
         users.fetch_sub(1, std::memory_order_release);
     }
@@ -905,9 +905,8 @@ struct ggml_cpu_moe_state {
 #if defined(GGML_MOE_HOST_FAST)
     std::unique_ptr<moe_team> team; // the reader stops its threads before the team goes
 #endif
-    bool read_early = getenv("TIGWELD_L3_EARLY") != nullptr; // read next to the op
 
-    // TIGWELD_HOST_FAST: see moe_team for 3 and 4, 1: other dot products, 2: and the experts that no L3 cache has are read while the threads compute the others
+    // TIGWELD_HOST_FAST: 1: other dot products, 2: and the experts that no L3 cache has are read while the threads compute the others, 4: see moe_team
     int fast = 0;
     moe_counter next_u[cpu_domains::max_domains];                                          // per L3 cache: the next unit of the order
     std::atomic<int> ready[moe_order::max_experts] = {};                                   // the expert has the input of its down projection
@@ -919,8 +918,8 @@ struct ggml_cpu_moe_state {
     }
 
     // each L3 cache gets its part of the rows
-    bool by_domain(const ggml_tensor * gate) const {
-        return gate->ne[0] % (16*dom.n_domains) == 0 && gate->ne[1] % (8*dom.n_domains) == 0;
+    bool by_domain(int64_t n_embd, int64_t n_ff) const {
+        return n_embd % (16*dom.n_domains) == 0 && n_ff % (8*dom.n_domains) == 0;
     }
 
     static void wait(const std::atomic<int64_t> & done, int64_t n) {
@@ -998,7 +997,7 @@ struct ggml_cpu_moe_state {
             }
             n_exit.store(0, std::memory_order_release);
             // the memory is idle now
-            if (reader && !read_early) {
+            if (reader) {
                 reader->start();
             }
         }
@@ -1027,7 +1026,7 @@ ggml_cpu_moe_state * ggml_cpu_moe_state_new(int64_t n_embd, int64_t n_ff, int64_
 #if defined(GGML_MOE_HOST_FAST)
     const char * fast = getenv("TIGWELD_HOST_FAST");
     st->fast = fast ? atoi(fast) : 0;
-    if (st->fast == 2) {
+    if (st->fast >= 2) {
         st->out.resize(ggml_cpu_moe_few_pairs*n_embd);
     }
 #endif
@@ -1038,20 +1037,17 @@ bool ggml_cpu_moe_state_init_read(ggml_cpu_moe_state * state, int n_per_domain) 
     if (n_per_domain <= 0 || state->dom.cores.empty()) {
         return false;
     }
-    void (*help)(void *, int, int) = nullptr;
-    int n_help = 0;
+    expert_reader::help_t help = nullptr;
 #if defined(GGML_MOE_HOST_FAST)
-    if (state->fast >= 3 && state->dom.n_domains > 1 && state->n_embd % QK_K == 0 && state->n_ff % QK_K == 0) {
-        const char * env = getenv("TIGWELD_HOST_HELP");
-        n_help = state->fast >= 4 ? (int) state->dom.cores.size() : env ? std::max(0, atoi(env)) : 0;
-        help   = [](void * data, int d, int k) { ((ggml_cpu_moe_state *) data)->team->help(d, k); };
+    if (state->fast >= 4 && state->dom.n_domains > 1 && state->n_embd % QK_K == 0 && state->n_ff % QK_K == 0 && state->by_domain(state->n_embd, state->n_ff)) {
+        help = [](void * data, int d, int k) { ((ggml_cpu_moe_state *) data)->team->help(d, k); };
     }
 #endif
-    state->reader = std::make_unique<expert_reader>(state->dom, n_per_domain, state->log, n_help, help != nullptr && state->fast >= 4, help, state);
+    state->reader = std::make_unique<expert_reader>(state->dom, n_per_domain, state->log, help != nullptr && getenv("TIGWELD_HOST_AB") == nullptr, help, state);
     state->reader->next = state->next_u;
 #if defined(GGML_MOE_HOST_FAST)
     if (help != nullptr) {
-        state->team = std::make_unique<moe_team>(*state->reader, (int) state->dom.cores.size(), state->read_early, state->n_embd, state->n_ff, state->max_tokens);
+        state->team = std::make_unique<moe_team>(*state->reader, (int) state->dom.cores.size(), state->n_embd, state->n_ff, state->max_tokens);
     }
 #endif
     return true;
@@ -1061,13 +1057,12 @@ bool ggml_cpu_moe_state_read(ggml_cpu_moe_state * state, const ggml_cpu_moe_read
     if (!state->reader || !state->reader->submit(*job)) {
         return false;
     }
-    bool start = state->read_early;
 #if defined(GGML_MOE_HOST_FAST)
-    start = start || (state->team && state->team->phase.load() == moe_team::OPEN && state->team->done.load() == state->team->n_parts());
-#endif
-    if (start) {
+    // the op that started early is done
+    if (state->team && state->team->phase.load() == moe_team::OPEN && state->team->done.load() == state->team->n_parts()) {
         state->reader->start();
     }
+#endif
     return true;
 }
 
@@ -1095,7 +1090,7 @@ void ggml_cpu_moe_state_stop_read(ggml_cpu_moe_state * state) {
 
 int ggml_cpu_moe_state_n_tasks(const ggml_cpu_moe_state * state, const ggml_tensor * gate, const ggml_tensor * up, int64_t n_used, int64_t n_tokens) {
 #if defined(GGML_MOE_HOST_FAST)
-    if (state->team && state->fast >= 4 && state->by_domain(gate) && gate->type == up->type && moe_team::fits(n_used, n_tokens)) {
+    if (state->team && state->fast >= 4 && state->by_domain(gate->ne[0], gate->ne[1]) && gate->type == up->type && moe_team::fits(n_used, n_tokens)) {
         return 1;
     }
 #endif
@@ -1109,7 +1104,7 @@ int ggml_cpu_moe_state_n_tasks(const ggml_cpu_moe_state * state, const ggml_tens
 
 bool ggml_cpu_moe_state_start(ggml_cpu_moe_state * state, ggml_tensor * op) {
 #if defined(GGML_MOE_HOST_FAST)
-    if (state->team) {
+    if (state->team && state->fast >= 4) {
         auto & team = *state->team;
         while (state->reader->busy.load(std::memory_order_acquire) != 0) {
             relax();
@@ -1125,6 +1120,16 @@ bool ggml_cpu_moe_state_start(ggml_cpu_moe_state * state, ggml_tensor * op) {
     GGML_UNUSED(state);
     GGML_UNUSED(op);
     return false;
+}
+
+void ggml_cpu_moe_state_set_mode(ggml_cpu_moe_state * state, int mode) {
+    if (state->reader) {
+        state->reader->stop();
+        while (state->reader->busy.load(std::memory_order_acquire) != 0 || state->reader->want_busy.load(std::memory_order_acquire) != 0) {
+            relax();
+        }
+    }
+    state->fast = mode;
 }
 
 void ggml_cpu_moe_state_wake(ggml_cpu_moe_state * state) {
@@ -1154,7 +1159,6 @@ void ggml_cpu_moe_state_set_side(ggml_cpu_moe_state * state, ggml_cpu_moe_side_t
     state->side      = side;
     state->side_data = data;
 }
-
 
 void ggml_cpu_moe_state_free(ggml_cpu_moe_state * state) {
     delete state;
@@ -1331,16 +1335,18 @@ void ggml_cpu_moe_experts(ggml_tensor * dst, int ith, int nth, void * userdata) 
     int dom   = 0;
     bool in_team = false;
 #if defined(GGML_MOE_HOST_FAST)
-    in_team = st.team && st.dom.n_domains > 1 && (nth == (int) st.dom.cores.size() || (nth == 1 && st.fast >= 4));
+    // other ops of the graph can have more tasks, then all threads come to an op that has started
+    in_team = st.team && st.fast >= 4 && (nth == 1 || st.team->phase.load(std::memory_order_acquire) == moe_team::OPEN);
 #endif
-    if (st.reader && (nth == (int) st.dom.cores.size() || in_team) && st.by_domain(gate)) {
+    if (st.reader && (nth == (int) st.dom.cores.size() || in_team) && st.by_domain(n_embd, n_ff)) {
+        const int core = ith % (int) st.dom.cores.size();
         n_dom = st.dom.n_domains;
-        dom   = st.dom.cores[ith].l3;
+        dom   = st.dom.cores[core].l3;
         thread_place & tp = this_thread_place;
-        if (tp.core != ith) {
+        if (tp.core != core) {
             tp.save();
-            tp.core = ith;
-            cpu_domains::pin(st.dom.cores[ith], false);
+            tp.core = core;
+            cpu_domains::pin(st.dom.cores[core], false);
         }
     }
     const int nth_dom = std::max(1, nth/n_dom);

@@ -2298,6 +2298,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         return nullptr;
     }
 
+    if (moe_cache && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT) {
+        moe_cache->host_ab_next(ubatch.n_tokens);
+    }
+
     auto & arena = get_gf_res_prev(graph_params(nullptr, ubatch, mctx, gtype, nullptr));
 
     // large ubatches use the main scheduler with the plan of the reserved graph: a plan made for a part of an ubatch can need more memory
@@ -3747,6 +3751,7 @@ llm_graph_params llama_context::graph_params(
         /*.h_nextn_dev   =*/ cparams.embeddings_nextn_dev ? h_nextn_dev : nullptr,
         /*.h_nextn_src   =*/ supports_state_row() ? cparams.ctx_state_src->get_h_nextn_dev() : nullptr,
         /*.w_scales    =*/ &model.w_scales,
+        /*.host_ab     =*/ moe_cache ? moe_cache->host_ab() : 0,
         /*.samplers    =*/ sampling.samplers,
         /*.n_outputs   =*/ n_outputs,
         /*.cb          =*/ graph_get_cb(sched),

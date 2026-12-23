@@ -178,6 +178,12 @@ public:
     // read the experts that the first layer will select for these tokens, for a small ubatch that starts now (see TIGWELD_L3_FIRST)
     void read_first(const int32_t * tokens, uint32_t n_tokens);
 
+    // before a ubatch of the main context takes its graph: changes the variant of the host sum when it is time (see TIGWELD_HOST_AB)
+    void host_ab_next(uint32_t n_tokens);
+
+    // the variant that the graphs are for
+    int host_ab() const;
+
 private:
     struct impl;
     std::unique_ptr<impl> pimpl;

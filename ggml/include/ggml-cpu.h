@@ -158,6 +158,8 @@ extern "C" {
     GGML_BACKEND_API bool    ggml_cpu_moe_state_start(struct ggml_cpu_moe_state * state, struct ggml_tensor * op);
     // the number of tasks of the op: 1 if the threads of the state do the work
     GGML_BACKEND_API int     ggml_cpu_moe_state_n_tasks(const struct ggml_cpu_moe_state * state, const struct ggml_tensor * gate, const struct ggml_tensor * up, int64_t n_used, int64_t n_tokens);
+    // another TIGWELD_HOST_FAST, not above the one of the start; between two graphs, the next graph must be a new one. for tests
+    GGML_BACKEND_API void    ggml_cpu_moe_state_set_mode(struct ggml_cpu_moe_state * state, int mode);
     // a memory of the errors of predicted router logits, for better predictions. for one thread at a time
     struct ggml_cpu_moe_next;
     GGML_BACKEND_API struct ggml_cpu_moe_next * ggml_cpu_moe_next_new (int n_layer, int n_expert, int n_used, int n_tokens);
