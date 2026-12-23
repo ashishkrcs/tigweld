@@ -390,7 +390,9 @@ static bool ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
         return scale_applied;
     }
 
-    constexpr size_t max_src0_convert_size = 512ull * 1024 * 1024;
+    // TIGWELD_TEMP_MIB=<at most>: convert a matrix in smaller parts, the pool never gives the memory of the copy back
+    static const char * env_temp = getenv("TIGWELD_TEMP_MIB");
+    static const size_t max_src0_convert_size = env_temp != nullptr && atof(env_temp) > 0 ? (size_t) (atof(env_temp) * 1024 * 1024) : 512ull * 1024 * 1024;
     const size_t src0_f32_size = ggml_nelements(src0) * sizeof(float);
 
     if (compute_type == GGML_TYPE_F32 &&

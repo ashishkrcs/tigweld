@@ -33,7 +33,8 @@ static __global__ void init_offsets(int * offsets, const int ncols, const int nr
 int ggml_cuda_chunk_nrows(const size_t row_bytes, const int64_t nrows) {
     // process rows in chunks up to approximately this size (currently 64MB)
     // to avoid excessive temporary buffers memory usage
-    const int chunk_bytes = 1 << 26;
+    static const char * env_temp = getenv("TIGWELD_TEMP_MIB");
+    static const int chunk_bytes = env_temp != nullptr && atof(env_temp) > 0 ? (int) (std::min(atof(env_temp), 64.0) * 1024 * 1024) : 1 << 26;
 
     // calculate how many rows will fit in one chunk (must be at least one)
     const int chunk_nrows = std::max((int) (chunk_bytes / row_bytes), 1);

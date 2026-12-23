@@ -165,11 +165,24 @@ public:
     // a tensor of the owner with one row per cell, the owner uses all of it until the first elastic_use
     void elastic_add(const void * owner, ggml_tensor * t);
 
+    // the tensors of the owner are about to be freed
+    void elastic_remove(const void * owner);
+
     // the owner uses the first n_rows rows of its tensors, shrink: it does not need the data of the rows after them
     void elastic_use(const void * owner, uint32_t n_rows, bool shrink);
 
+    // give the free device memory back that the cache took for more experts (see TIGWELD_SPARE_MIB), a later small ubatch takes it again
+    bool spare_active() const;
+    void spare_release();
+
     // the compute buffer for a graph of n_tokens tokens that is about to run, nullptr before the buffer can be allocated again
     void elastic_compute(const ggml_gallocr_graph_range * range, uint32_t n_tokens);
+
+    // the device computes the last part of a graph and the CPU only waits for it: time for the uploads that wait (see TIGWELD_LATE_FILL)
+    void graph_launched(bool draft);
+
+    // the ubatch that runs next, for the trace (see LLAMA_MOE_CACHE_TRACE_BATCH); tokens can be nullptr
+    void trace_batch(bool draft, int32_t n_tokens, const int32_t * tokens, const int32_t * pos);
 
     // upload the first layers for the graph of an ubatch of n_tokens tokens that starts now, if it streams its experts (see TIGWELD_STREAM)
     void stream_begin(uint32_t n_tokens);

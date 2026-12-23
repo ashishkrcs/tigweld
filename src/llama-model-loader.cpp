@@ -1217,6 +1217,27 @@ bool llama_model_loader::lazy_read::add(const std::string & name, const ggml_ten
     return true;
 }
 
+// the values of an F32 tensor of a file
+static std::vector<uint32_t> read_f32_bits(const llama_model_loader & ml, const char * name) {
+    const auto & w = ml.require_weight(name);
+    GGML_ASSERT(w.tensor->type == GGML_TYPE_F32);
+    std::vector<uint32_t> data(ggml_nelements(w.tensor));
+    const auto & file = ml.files.at(w.idx);
+    file->seek(w.offs, SEEK_SET);
+    file->read_raw(data.data(), ggml_nbytes(w.tensor));
+    return data;
+}
+
+// TIGWELD_ROUTER_BF16=1: an F32 router in device memory is stored as BF16 if that does not change any of its values
+static bool router_as_bf16(const llama_model_loader & ml, llm_tensor tensor, const ggml_tensor * t) {
+    static const char * env = getenv("TIGWELD_ROUTER_BF16");
+    if (env == nullptr || atoi(env) == 0 || tensor != LLM_TENSOR_FFN_GATE_INP || t->type != GGML_TYPE_F32) {
+        return false;
+    }
+    const auto data = read_f32_bits(ml, ggml_get_name(t));
+    return std::all_of(data.begin(), data.end(), [](uint32_t v) { return (v & 0xffff) == 0; });
+}
+
 struct ggml_tensor * llama_model_loader::create_tensor(
         const llama_hparams & hparams, const buft_list_t * buft_list_cpu, const buft_list_t * buft_list_input, const buft_list_t * buft_list_output,
         const buft_list_t * buft_list_layer, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {
@@ -1528,6 +1549,14 @@ struct ggml_tensor * llama_model_loader::create_tensor(
     ggml_backend_buffer_type_t buft = buft_for_tensor(&t_meta);
     if (buft == nullptr) {
         return nullptr;
+    }
+
+    if (!ggml_backend_buft_is_host(buft) && router_as_bf16(*this, tn.tensor, &t_meta)) {
+        t_meta.type = GGML_TYPE_BF16;
+        for (size_t & nb : t_meta.nb) {
+            nb /= 2;
+        }
+        size_data -= ggml_nbytes(cur) - ggml_nbytes(&t_meta);
     }
 
     ggml_context * ctx = ctx_for_buft(buft);
@@ -1885,6 +1914,16 @@ bool llama_model_loader::load_all_data(
         }
 
         size_t n_size = ggml_nbytes(cur);
+
+        // see router_as_bf16
+        if (cur->type == GGML_TYPE_BF16 && weight->tensor->type == GGML_TYPE_F32) {
+            const auto f32 = read_f32_bits(*this, ggml_get_name(cur));
+            std::vector<uint16_t> bf16(f32.size());
+            std::transform(f32.begin(), f32.end(), bf16.begin(), [](uint32_t v) { return (uint16_t) (v >> 16); });
+            ggml_backend_tensor_set(cur, bf16.data(), 0, n_size);
+            size_done += n_size;
+            continue;
+        }
 
         const bool from_mapping = use_mmap || lazy.has(cur);
 
