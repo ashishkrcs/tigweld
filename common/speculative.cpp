@@ -40,7 +40,9 @@ static void spec_retune(
         const llama_model * model,
         llama_seq_id seq_id,
         float temp,
-        uint32_t seed) {
+        uint32_t seed,
+        float top_p = 1.0f,
+        float min_p = 0.0f) {
     if (cfg.size() != smpls.size()) {
         const size_t n_old = cfg.size();
         cfg.resize(smpls.size());
@@ -53,12 +55,14 @@ static void spec_retune(
 
     auto & cur = cfg[seq_id];
 
-    if (cur.temp == temp && cur.seed == seed) {
+    if (cur.temp == temp && cur.seed == seed && cur.top_p == top_p && cur.min_p == min_p) {
         return;
     }
 
-    cur.temp = temp;
-    cur.seed = seed;
+    cur.temp  = temp;
+    cur.seed  = seed;
+    cur.top_p = top_p;
+    cur.min_p = min_p;
 
     common_params_sampling sparams;
     sparams.no_perf  = false;
@@ -67,6 +71,11 @@ static void spec_retune(
     // must be explicit, the default reseeds at random; mixed so it differs from the target's
     sparams.seed     = cur.seed == LLAMA_DEFAULT_SEED ? cur.seed : cur.seed ^ 0x85ebca6bu;
     sparams.samplers = { COMMON_SAMPLER_TYPE_TOP_K, COMMON_SAMPLER_TYPE_TEMPERATURE };
+    if (top_p < 1.0f || min_p > 0.0f) {
+        sparams.top_p    = top_p;
+        sparams.min_p    = min_p;
+        sparams.samplers = { COMMON_SAMPLER_TYPE_TOP_K, COMMON_SAMPLER_TYPE_TOP_P, COMMON_SAMPLER_TYPE_MIN_P, COMMON_SAMPLER_TYPE_TEMPERATURE };
+    }
 
     smpls[seq_id].reset(common_sampler_init(model, sparams));
 }
@@ -2167,6 +2176,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
     std::vector<int32_t> n_tgt_batch; // [n_seq] target batches since the last draft
 
+    // TIGWELD_SPEC_STOP=x[,y,...]: no further draft graph when the product of the probs of the drafted tokens is below x (below y after 2 tokens, ...)
+    // the choice depends only on tokens that will be verified in any case, so the output keeps the target distribution
+    std::vector<float> p_stop;
+
     common_speculative_impl_draft_mtp(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_MTP, n_seq, params.draft.n_max)
         , params(params.draft)
@@ -2270,6 +2283,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         if (ad.on) {
             SPC_WRN("TIGWELD_SPEC_ADAPTIVE = 1: t_tok = %.2f, t_verify = %.2f, t_draft = %.2f ms, decay = %.3f, prior = %.2f\n",
                     ad.t_tok, ad.t_verify, ad.t_draft, ad.decay, ad.prior);
+        }
+        if (const char * env = getenv("TIGWELD_SPEC_STOP")) {
+            p_stop = string_split<float>(env, ',');
+            SPC_WRN("TIGWELD_SPEC_STOP = %s\n", env);
         }
         draft_q.assign(n_seq, 1.0f);
         draft_p.assign(n_seq, {});
@@ -2692,7 +2709,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
             // result_q is only set when the caller wants rejection, so it also gates the retune
             if (dp.result_q) {
-                spec_retune(smpls, smpls_cfg, llama_get_model(ctx_dft), seq_id, dp.temp, dp.seed);
+                spec_retune(smpls, smpls_cfg, llama_get_model(ctx_dft), seq_id, dp.temp, dp.seed, dp.top_p, dp.min_p);
             }
 
             // a reset reseeds the chain, which breaks probabilistic drafting
@@ -2828,6 +2845,21 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     drafting[seq_id] = false;
                     n_drafting--;
                     continue;
+                }
+
+                const auto & stop = dp.stop ? *dp.stop : p_stop;
+                if (!stop.empty() && !ad.on) {
+                    for (size_t k = 0; k < cur_p->size; ++k) {
+                        if (cur_p->data[k].id == id) {
+                            draft_q[seq_id] *= cur_p->data[k].p;
+                            break;
+                        }
+                    }
+                    if (draft_q[seq_id] < stop[std::min(stop.size(), result.size()) - 1] || (dp.n_max > 0 && dp.n_max <= (int) result.size())) {
+                        drafting[seq_id] = false;
+                        n_drafting--;
+                        continue;
+                    }
                 }
 
                 // stop when the next draft graph is not expected to pay, or when dp.n_max would cut its token

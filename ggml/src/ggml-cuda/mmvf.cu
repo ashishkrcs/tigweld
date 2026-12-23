@@ -9,6 +9,9 @@
 #include "mmvf.cuh"
 #include "convert.cuh"
 
+#include <algorithm>
+#include <cstdlib>
+
 static __device__ __forceinline__ float2 mmvf_load_fp8x2(const ggml_fp8_e4m3_t * x, const int col2) {
 #if defined(FP8_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     return ggml_cuda_cast<float2>(reinterpret_cast<const __nv_fp8x2_e4m3 *>(x)[col2]);
@@ -1083,7 +1086,9 @@ bool ggml_cuda_should_use_mmvf(const ggml_tensor * src0, ggml_type type_src1, gg
                     return ne11 <= 3;
                 }
                 if (cc >= GGML_CUDA_CC_TURING) {
-                    return ne11 <= 4;
+                    // TIGWELD_FEW_COLS=n: up to n columns, cuBLAS has a high cost per call for the small matrices of a check
+                    static const int few_cols = getenv("TIGWELD_FEW_COLS") ? atoi(getenv("TIGWELD_FEW_COLS")) : 0;
+                    return ne11 <= std::min(std::max(4, few_cols), MMVF_MAX_BATCH_SIZE);
                 }
                 return ne11 <= 3;
             } else if (GGML_CUDA_CC_IS_AMD(cc)) {

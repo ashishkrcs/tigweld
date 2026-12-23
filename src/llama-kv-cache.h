@@ -199,6 +199,9 @@ public:
     // graph_build API
     //
 
+    // the sizes of the graphs are multiples of this number of cells
+    static uint32_t get_n_pad();
+
     uint32_t get_n_kv(const slot_info & sinfo) const;
 
     // attention over the cells of each sequence of the ubatch instead of the whole cache (see ggml_flash_attn_ext_rows)
