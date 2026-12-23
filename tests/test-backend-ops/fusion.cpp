@@ -4811,7 +4811,7 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     }
     test_cases.emplace_back(new test_mul_mat_id_fusion(GGML_TYPE_F16, GGML_TYPE_F32, 16, 16, false, 32, 32, 32, 3, false, true));
     for (ggml_type type : {GGML_TYPE_Q2_K, GGML_TYPE_Q3_K}) {
-        for (int n : {2, 3, 4, 5}) {
+        for (int n : {2, 3, 4, 5, 6, 8}) {
             for (bool skip : {false, true}) {
                 test_cases.emplace_back(new test_mul_mat_id_swiglu(type, n, skip, GGML_TYPE_F32));
                 test_cases.emplace_back(new test_mul_mat_id_swiglu(type, n, skip, GGML_TYPE_BF16));

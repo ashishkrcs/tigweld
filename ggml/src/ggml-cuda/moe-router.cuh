@@ -1,6 +1,6 @@
 #pragma once
 
-// One kernel for the router of the experts, for batches of 1 to 4 tokens:
+// One kernel for the router of the experts, for batches of 1 to 8 tokens:
 //   logits = router*x, weights and ids of the best experts of softmax(logits), the weights divided by their sum
 //   next   = the scores of the experts of the next layer, a second matrix for the same x (optional)
 // As separate kernels (2 matmuls, topk_moe_cuda, a copy that closes the gaps of the ids) the starts and ends take most of the time.
@@ -13,6 +13,7 @@
 static constexpr int MOE_ROUTER_EMBD    = 2048;
 static constexpr int MOE_ROUTER_EXPERTS = 256;
 static constexpr int MOE_ROUTER_THREADS = 512;
+static constexpr int MOE_ROUTER_TOKENS  = 8; // max. batch
 static constexpr int MOE_ROUTER_BLOCKS  = 33; // min. number of blocks: 8 rows of next in all but the first one
 
 struct moe_router_args {
@@ -129,7 +130,10 @@ static __device__ __forceinline__ int moe_router_top(const moe_router_args & a, 
 template <typename T, int nt>
 __launch_bounds__(MOE_ROUTER_THREADS, 1)
 static __global__ void moe_router(const moe_router_args a) {
-    constexpr int nt2 = mmvq_few_pow2(nt);
+    constexpr int nh  = nt > 4 ? 2 : 1;     // halves of the batch, the registers have room for the values of 4 tokens
+    constexpr int n0  = nh == 2 ? 4 : nt;   // tokens of the first half
+    constexpr int nt2 = mmvq_few_pow2(n0);
+    constexpr int nn2 = mmvq_few_pow2(nt);  // for next
     constexpr int nk  = 4; // rows of the router per thread
     constexpr int nc  = MOE_ROUTER_EMBD/2/256; // pairs of values of a row per thread
     constexpr int nv  = nk*nt2;
@@ -139,8 +143,8 @@ static __global__ void moe_router(const moe_router_args a) {
     const int warp = tid / WARP_SIZE;
     const int nblk = gridDim.x;
 
-    __shared__ float s_part[2][8][nv];
-    __shared__ float s_next[8][2][nt2];
+    __shared__ float s_part[nh][2][8][nv];
+    __shared__ float s_next[8][2][nn2];
 
     // the destinations of the copies in host memory, 0: no copy. They are read now because the way to the host is long
     __shared__ uint64_t s_want[GGML_CUDA_EARLY_COUNT];
@@ -182,46 +186,65 @@ static __global__ void moe_router(const moe_router_args a) {
     }
 
     {
-        float2 y[nt][nc];
-#pragma unroll
-        for (int j = 0; j < nt; ++j) {
+        mmvf_few_pair<float> y[n0][nc];
+        const auto load_x = [&](const int i, const int j) {
 #pragma unroll
             for (int c = 0; c < nc; ++c) {
-                y[j][c] = ((const float2 *) (a.x + j*MOE_ROUTER_EMBD))[256*c + it];
+                y[i][c].load(a.x, (size_t) j*(MOE_ROUTER_EMBD/2) + 256*c + it);
             }
+        };
+#pragma unroll
+        for (int j = 0; j < n0; ++j) {
+            load_x(j, j);
         }
-        float v[nv];
+        float2 x[nk][nc];
 #pragma unroll
         for (int k = 0; k < nk; ++k) {
 #pragma unroll
-            for (int j = 0; j < nt2; ++j) {
-                float s = 0.0f;
-                if (j < nt) {
-#pragma unroll
-                    for (int c = 0; c < nc; ++c) {
-                        const float2 x = w[k][c].get();
-                        ggml_cuda_mad(s, x.x, y[j][c].x);
-                        ggml_cuda_mad(s, x.y, y[j][c].y);
-                    }
-                }
-                v[k*nt2 + j] = s;
+            for (int c = 0; c < nc; ++c) {
+                x[k][c] = w[k][c].get();
             }
         }
-        mmvf_few_reduce<nv>(v, lane);
-        if (lane % (WARP_SIZE/nv) == 0) {
-            s_part[set][warp % 8][mmvf_few_sum_of(nv, lane)] = v[0];
+#pragma unroll
+        for (int h = 0; h < nh; ++h) {
+            float v[nv];
+#pragma unroll
+            for (int j = 0; j < nt2; ++j) {
+#pragma unroll
+                for (int k = 0; k < nk; ++k) {
+                    float s = 0.0f;
+                    if (4*h + j < nt) {
+#pragma unroll
+                        for (int c = 0; c < nc; ++c) {
+                            ggml_cuda_mad(s, x[k][c].x, y[j][c].v.x);
+                            ggml_cuda_mad(s, x[k][c].y, y[j][c].v.y);
+                        }
+                    }
+                    v[k*nt2 + j] = s;
+                }
+                // the values of a token make room for one of the second half
+                if (h == 0 && 4 + j < nt) {
+                    load_x(j, 4 + j);
+                }
+            }
+            mmvf_few_reduce<nv>(v, lane);
+            if (lane % (WARP_SIZE/nv) == 0) {
+                s_part[h][set][warp % 8][mmvf_few_sum_of(nv, lane)] = v[0];
+            }
         }
         if (early && tid < GGML_CUDA_EARLY_COUNT) {
             s_want[tid] = (want >> 48) == (run & 0xffff) ? want & 0xffffffffffffull : 0;
         }
         __syncthreads();
-        const int k = it / nt2;
-        const int j = it % nt2;
-        if (it < nv && j < nt && row(k) < MOE_ROUTER_EXPERTS) {
+        const int h = it / nv;
+        const int i = it % nv;
+        const int k = i / nt2;
+        const int j = 4*h + i % nt2;
+        if (h < nh && j < nt && row(k) < MOE_ROUTER_EXPERTS) {
             float p[8];
 #pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                p[i] = s_part[set][i][it];
+            for (int n = 0; n < 8; ++n) {
+                p[n] = s_part[h][set][n][i];
             }
             a.logits[j*MOE_ROUTER_EXPERTS + row(k)] = mmvf_few_total(p);
         }
@@ -260,9 +283,9 @@ static __global__ void moe_router(const moe_router_args a) {
         }
         int q[8];
         const float s = wn.values(ib, q);
-        float v[nt2];
+        float v[nn2];
 #pragma unroll
-        for (int j = 0; j < nt2; ++j) {
+        for (int j = 0; j < nn2; ++j) {
             float sum = 0.0f;
             if (j < nt) {
                 int si = 0;
@@ -274,12 +297,12 @@ static __global__ void moe_router(const moe_router_args a) {
             }
             v[j] = sum;
         }
-        float t = mmvq_few_reduce<nt2>(v, lane);
+        float t = mmvq_few_reduce<nn2>(v, lane);
 #pragma unroll
-        for (int b = nt2; b < WARP_SIZE; b *= 2) {
+        for (int b = nn2; b < WARP_SIZE; b *= 2) {
             t += __shfl_xor_sync(0xffffffff, t, b);
         }
-        if (lane < nt2) {
+        if (lane < nn2) {
             s_next[tid/64][warp % 2][lane] = t;
         }
         __syncthreads();

@@ -1,6 +1,6 @@
 #pragma once
 
-// Matmul of a BF16 or F32 matrix with 1 to 4 columns.
+// Matmul of a BF16 or F32 matrix with 1 to 8 columns.
 // mul_mat_vec_f has a block per row, and each block reads all the columns of src1 again. A GPU holds about 140 of these blocks, so 512 rows need 4 rounds
 // that wait for the memory one after the other. Here one block per SM keeps its part of src1 in registers and requests 8 rows at a time.
 // The order of the additions is that of mul_mat_vec_f, so the results have the same bits.
@@ -67,10 +67,12 @@ static __device__ __forceinline__ float mmvf_few_total(const float (&p)[8]) {
     return (((p[0] + 0.0f) + (p[4] + 0.0f)) + ((p[2] + 0.0f) + (p[6] + 0.0f))) + (((p[1] + 0.0f) + (p[5] + 0.0f)) + ((p[3] + 0.0f) + (p[7] + 0.0f)));
 }
 
+// The rows of a matrix times the columns of y. A block has sets of nwarps warps, set i does the rows row0 + k*step.
 // nwarps: warps that share a row, nc: pairs of values of a row per thread, nr: rows that a thread requests at a time
-template <typename T, int nt, int nwarps, int nc, int nr>
-__launch_bounds__(MMVF_FEW_THREADS, 1)
-static __global__ void mul_mat_vec_f_few(const T * x, const float * y, float * dst, const int nrows, const int stride_row, const int stride_col_y, const int stride_col_dst) {
+// addr(row): the first value of a row, store(row, j, v): takes the product with column j < n_cols <= nt
+// s_part: [sets][nwarps][nk*nt2], nk: max. number of rows of a set
+template <typename T, int nt, int nwarps, int nc, int nr, typename Addr, typename Store>
+static __device__ __forceinline__ void mmvf_few_rows(const float * y, const int stride_col_y, const int n_cols, const int nrows, float * s_part, const Addr & addr, const Store & store) {
     constexpr int nt2   = mmvq_few_pow2(nt);
     constexpr int nv    = nr*nt2;
     constexpr int ng    = WARP_SIZE*nwarps; // threads that share a row
@@ -82,18 +84,18 @@ static __global__ void mul_mat_vec_f_few(const T * x, const float * y, float * d
     const int it   = tid % ng;
     const int row0 = blockIdx.x*nsets + tid/ng;
     const int step = gridDim.x*nsets;
-    const int nk   = (nrows + step - 1)/step; // max. number of rows of a set, row k is row0 + k*step
+    const int nk   = (nrows + step - 1)/step;
 
-    extern __shared__ float s_part[]; // [nsets][nwarps][nk*nt2]
     float * part = s_part + (tid/ng)*nwarps*nk*nt2;
 
     mmvf_few_pair<T> w[nr][nc];
     const auto load = [&](const int i, const int k) {
         const int row = row0 + k*step;
         if (row < nrows) {
+            const auto * p = addr(row);
 #pragma unroll
             for (int c = 0; c < nc; ++c) {
-                w[i][c].load(x, (size_t) row*(stride_row/2) + c*ng + it);
+                w[i][c].load(p, c*ng + it);
             }
         } else {
 #pragma unroll
@@ -112,7 +114,7 @@ static __global__ void mul_mat_vec_f_few(const T * x, const float * y, float * d
     for (int j = 0; j < nt; ++j) {
 #pragma unroll
         for (int c = 0; c < nc; ++c) {
-            y2[j][c] = ((const float2 *) (y + j*stride_col_y))[c*ng + it];
+            y2[j][c] = j < n_cols ? ((const float2 *) (y + j*stride_col_y))[c*ng + it] : make_float2(0.0f, 0.0f);
         }
     }
 
@@ -149,13 +151,22 @@ static __global__ void mul_mat_vec_f_few(const T * x, const float * y, float * d
     for (int i = it; i < nk*nt2; i += ng) {
         const int j   = i % nt2;
         const int row = row0 + (i/nt2)*step;
-        if (j < nt && row < nrows) {
+        if (j < n_cols && row < nrows) {
             float p[8];
 #pragma unroll
             for (int n = 0; n < 8; ++n) {
                 p[n] = n < nwarps ? part[n*nk*nt2 + i] : 0.0f;
             }
-            dst[j*stride_col_dst + row] = mmvf_few_total(p);
+            store(row, j, mmvf_few_total(p));
         }
     }
+}
+
+template <typename T, int nt, int nwarps, int nc, int nr>
+__launch_bounds__(MMVF_FEW_THREADS, 1)
+static __global__ void mul_mat_vec_f_few(const T * x, const float * y, float * dst, const int nrows, const int stride_row, const int stride_col_y, const int stride_col_dst) {
+    extern __shared__ float s_part[];
+    mmvf_few_rows<T, nt, nwarps, nc, nr>(y, stride_col_y, nt, nrows, s_part,
+        [&](const int row) { return x + (size_t) row*stride_row; },
+        [&](const int row, const int j, const float v) { dst[j*stride_col_dst + row] = v; });
 }

@@ -10,6 +10,9 @@
 #include "mmvf-few.cuh"
 #include "convert.cuh"
 
+#include <algorithm>
+#include <cstdlib>
+
 static __device__ __forceinline__ float2 mmvf_load_fp8x2(const ggml_fp8_e4m3_t * x, const int col2) {
 #if defined(FP8_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     return ggml_cuda_cast<float2>(reinterpret_cast<const __nv_fp8x2_e4m3 *>(x)[col2]);
@@ -601,11 +604,14 @@ static bool mul_mat_vec_f_few_try(
     if (smem > 32*1024) {
         return false;
     }
+    // the values of more columns leave less room for rows in the registers
+    constexpr int nr_wide   = ncols_dst <= 4 ? 8 : 2;
+    constexpr int nr_narrow = ncols_dst <= 4 ? 8 : 4;
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(dim3(nblk), dim3(MMVF_FEW_THREADS), smem, stream);
     if (ncols == 2048) {
-        ggml_cuda_kernel_launch(mul_mat_vec_f_few<T, ncols_dst, 8, 4, 8>, launch_params, x, y, dst, (int) nrows, (int) stride_row, (int) stride_col_y, (int) stride_col_dst);
+        ggml_cuda_kernel_launch(mul_mat_vec_f_few<T, ncols_dst, 8, 4, nr_wide>, launch_params, x, y, dst, (int) nrows, (int) stride_row, (int) stride_col_y, (int) stride_col_dst);
     } else {
-        ggml_cuda_kernel_launch(mul_mat_vec_f_few<T, ncols_dst, 4, 1, 8>, launch_params, x, y, dst, (int) nrows, (int) stride_row, (int) stride_col_y, (int) stride_col_dst);
+        ggml_cuda_kernel_launch(mul_mat_vec_f_few<T, ncols_dst, 4, 1, nr_narrow>, launch_params, x, y, dst, (int) nrows, (int) stride_row, (int) stride_col_y, (int) stride_col_dst);
     }
     return true;
 }
@@ -624,7 +630,7 @@ void launch_mul_mat_vec_f_cuda(
     GGML_ASSERT(stride_col_y % 2 == 0);
     GGML_ASSERT(ids || nchannels_dst % nchannels_x == 0);
     GGML_ASSERT(       nsamples_dst  % nsamples_x  == 0);
-    if constexpr (ncols_dst <= 4 && !is_multi_token_id && (std::is_same_v<T, nv_bfloat16> || std::is_same_v<T, float>) && std::is_same_v<T_y, float> && std::is_same_v<T_dst, float>) {
+    if constexpr (!is_multi_token_id && (std::is_same_v<T, nv_bfloat16> || std::is_same_v<T, float>) && std::is_same_v<T_y, float> && std::is_same_v<T_dst, float>) {
         if (!ids && nchannels_dst == 1 && nsamples_dst == 1 && !fusion.gate && !fusion.x_bias && !fusion.gate_bias && !fusion.x_scale && !fusion.gate_scale &&
                 mul_mat_vec_f_few_try<T, ncols_dst>(x, y, dst, ncols, nrows, stride_row, stride_col_y, stride_col_dst, stream)) {
             return;
@@ -1120,7 +1126,9 @@ bool ggml_cuda_should_use_mmvf(const ggml_tensor * src0, ggml_type type_src1, gg
                     return ne11 <= 3;
                 }
                 if (cc >= GGML_CUDA_CC_TURING) {
-                    return ne11 <= 4;
+                    // TIGWELD_FEW_COLS=n: up to n columns, cuBLAS has a high cost per call for the small matrices of a check
+                    static const int few_cols = getenv("TIGWELD_FEW_COLS") ? atoi(getenv("TIGWELD_FEW_COLS")) : 0;
+                    return ne11 <= std::min(std::max(4, few_cols), MMVF_MAX_BATCH_SIZE);
                 }
                 return ne11 <= 3;
             } else if (GGML_CUDA_CC_IS_AMD(cc)) {

@@ -22,6 +22,8 @@ static constexpr int GDN_BLOCK_V        = 32;  // V heads, each has a block
 static constexpr int GDN_BLOCK_K        = 16;  // K heads and Q heads, each belongs to V heads i and i + 16
 static constexpr int GDN_BLOCK_CHANNELS = (2*GDN_BLOCK_K + GDN_BLOCK_V)*GDN_BLOCK_DIM;
 static constexpr int GDN_BLOCK_WINDOW   = 3;   // columns of the conv before the first token
+static constexpr int GDN_BLOCK_TOKENS   = 8;   // max. batch
+static constexpr int GDN_BLOCK_PEND     = 8;   // max. number of pending tokens
 
 struct gdn_block_args {
     const float   * cur;         // [embd, nt]
@@ -161,7 +163,11 @@ static __global__ void gdn_block(const gdn_block_args a) {
     constexpr int nc  = dim/(4*nw);   // columns per thread
     constexpr int ni  = (3*dim + n_threads - 1)/n_threads; // channels of the conv per thread
     constexpr int ne  = 2*np*dim/n_threads;                // pending values of k and v per thread
-    constexpr int nk  = 512/n_threads;                     // rows of beta_alpha per thread
+    // 256 threads share a row of beta_alpha. Two such sets share the 2 rows, or with many tokens the tokens: a thread then keeps fewer values
+    constexpr bool by_token = nt > 4 && n_threads > 256;
+    constexpr int  nk  = by_token ? 2 : 512/n_threads;     // rows of beta_alpha per thread
+    constexpr int  ns  = by_token ? 4 : nt;                // tokens per thread
+    constexpr int  ns2 = mmvq_few_pow2(ns);
     constexpr int n_window = GDN_BLOCK_WINDOW;
 
     const int  h     = blockIdx.x;
@@ -212,20 +218,23 @@ static __global__ void gdn_block(const gdn_block_args a) {
         }
     }
 
-    // beta and alpha: 256 threads share a row
-    const int it  = tid % 256;
-    const int set = tid / 256;
+    // beta and alpha
+    const int it   = tid % 256;
+    const int row0 = by_token ? 0 : tid / 256;
+    const int t0   = by_token ? tid / 256 * ns : 0;
     mmvf_few_pair<T>     bw[nk][4];
-    mmvf_few_pair<float> by[nt][4];
+    mmvf_few_pair<float> by[ns][4] = {};
 #pragma unroll
     for (int c = 0; c < 4; ++c) {
 #pragma unroll
         for (int k = 0; k < nk; ++k) {
-            bw[k][c].load(a.beta_alpha, (size_t) ((set + k)*GDN_BLOCK_V + h)*(GDN_BLOCK_EMBD/2) + 256*c + it);
+            bw[k][c].load(a.beta_alpha, (size_t) ((row0 + k)*GDN_BLOCK_V + h)*(GDN_BLOCK_EMBD/2) + 256*c + it);
         }
 #pragma unroll
-        for (int t = 0; t < nt; ++t) {
-            by[t][c].load(a.cur, (size_t) t*(GDN_BLOCK_EMBD/2) + 256*c + it);
+        for (int t = 0; t < ns; ++t) {
+            if (!by_token || t0 + t < nt) {
+                by[t][c].load(a.cur, (size_t) (t0 + t)*(GDN_BLOCK_EMBD/2) + 256*c + it);
+            }
         }
     }
 
@@ -289,14 +298,14 @@ static __global__ void gdn_block(const gdn_block_args a) {
     }
 
     {
-        constexpr int nv = nk*nt2;
+        constexpr int nv = nk*ns2;
         float v[nv];
 #pragma unroll
         for (int k = 0; k < nk; ++k) {
 #pragma unroll
-            for (int t = 0; t < nt2; ++t) {
+            for (int t = 0; t < ns2; ++t) {
                 float sum = 0.0f;
-                if (t < nt) {
+                if (t < ns) {
 #pragma unroll
                     for (int c = 0; c < 4; ++c) {
                         const float2 w = bw[k][c].get();
@@ -305,13 +314,13 @@ static __global__ void gdn_block(const gdn_block_args a) {
                         ggml_cuda_mad(sum, w.y, y.y);
                     }
                 }
-                v[k*nt2 + t] = sum;
+                v[k*ns2 + t] = sum;
             }
         }
         mmvf_few_reduce<nv>(v, lane);
         if (lane % (WARP_SIZE/nv) == 0) {
             const int i = mmvf_few_sum_of(nv, lane);
-            s_part[set + i/nt2][warp % 8][i % nt2] = v[0];
+            s_part[row0 + i/ns2][warp % 8][t0 + i%ns2] = v[0];
         }
     }
 

@@ -348,9 +348,10 @@ struct moe_cache_lru {
     // n_cpu(n) of the n misses are left to the CPU and read a zero slot on the device, they are not cached
     // a zero slot is used at most once per token, a miss that does not get one is cached instead
     // returns false if the ids select more distinct experts than there are slots
+    // cpu_rest, for a pool: then the CPU gets the misses that do not fit
     // with costs, for a pool: the CPU gets the misses with the fewest tokens, as many as it computes while the device gets and computes the others
     template <typename F>
-    bool plan(int32_t il, const int32_t * ids, size_t n_ids, int64_t n_tokens, int32_t n_used, int32_t n_zero, F && n_cpu, const costs * cost,
+    bool plan(int32_t il, const int32_t * ids, size_t n_ids, int64_t n_tokens, int32_t n_used, int32_t n_zero, F && n_cpu, bool cpu_rest, const costs * cost,
             std::vector<fill> & fills, std::vector<fill> & cpu, size_t & n_hit) {
         fills.clear();
         cpu.clear();
@@ -368,7 +369,8 @@ struct moe_cache_lru {
                 uniq.push_back(ids[i]);
             }
         }
-        if (uniq.size() > (size_t) n_active) {
+        const bool tight = uniq.size() > (size_t) n_active;
+        if (tight && !cpu_rest) {
             return false;
         }
 
@@ -413,7 +415,11 @@ struct moe_cache_lru {
 
         // the misses with the lowest CRF are left to the CPU, a miss that keeps being used gains CRF and enters the cache
         // all misses are used at the same clock, so their CRF compare without decay
-        const size_t n_c = cost == nullptr ? std::min(n_cpu(misses.size()), misses.size()) : 0;
+        size_t n_c = cost == nullptr ? std::min(n_cpu(misses.size()), misses.size()) : 0;
+        if (tight) {
+            // the hits keep their slots
+            n_c = std::max(n_c, misses.size() - std::min(misses.size(), n_active - n_hit));
+        }
         if (n_c > 0) {
             std::sort(misses.begin(), misses.end(), [&](int32_t a, int32_t b) {
                 const float crf_a = crf[make_key(il, a)];
@@ -436,6 +442,9 @@ struct moe_cache_lru {
                 int32_t z = 0;
                 while (z < 64 && (used >> z & 1)) {
                     z++;
+                }
+                if (z >= n_zero && tight) {
+                    z = 0; // a pool has no zero slots, the device skips the expert
                 }
                 if (z >= n_zero) {
                     std::swap(misses[i], misses[--n_keep]);
@@ -3820,7 +3829,10 @@ struct llama_moe_cache::impl {
         // the scheduler only reads host experts, the others always use the cache, even with 0 tokens (no outputs in the last layer)
         const bool host = groups[l.ig].host;
         const int64_t n_max = groups[l.ig].stride > 0 ? max_lookup() : max_batch;
-        if ((n_tokens == 0 && host) || n_tokens > n_max || std::min(n_tokens*n_expert_used, l.slot_map->ne[1]) > groups[l.ig].n_fixed) {
+        // TIGWELD_SMALL_POOL=1: a pool with fewer own slots than the ubatch can select experts is used too, the CPU computes the misses that do not fit
+        static const bool small_pool = getenv("TIGWELD_SMALL_POOL") && atoi(getenv("TIGWELD_SMALL_POOL")) != 0;
+        const bool rest_on_cpu = small_pool && cpu_part && groups[l.ig].stride > 0 && n_tokens <= max_batch;
+        if ((n_tokens == 0 && host) || n_tokens > n_max || (std::min(n_tokens*n_expert_used, l.slot_map->ne[1]) > groups[l.ig].n_fixed && !rest_on_cpu)) {
             return nullptr;
         }
         GGML_ASSERT(!cpu_part || l.slot_map_cpu != nullptr);
@@ -4125,7 +4137,7 @@ struct llama_moe_cache::impl {
         };
         size_t n_hit = 0;
         const moe_cache_lru::costs * cost = has_cpu && g.stride > 0 && n_tokens > max_batch ? &mid_costs() : nullptr;
-        if (!g.lru.plan(pil, ids.data(), ids.size(), n_tokens, n_used, n_zero, n_cpu, cost, fills, cpu, n_hit)) {
+        if (!g.lru.plan(pil, ids.data(), ids.size(), n_tokens, n_used, n_zero, n_cpu, has_cpu && g.stride > 0, cost, fills, cpu, n_hit)) {
             GGML_ABORT("the MoE cache is too small for the experts selected in layer %d", il);
         }
         if (ahead.next == il) {

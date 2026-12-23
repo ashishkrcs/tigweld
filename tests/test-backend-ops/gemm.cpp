@@ -1294,15 +1294,15 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
             }
         }
     }
-    // CUDA expert kernel for up to 4 tokens that share experts
+    // CUDA expert kernel for up to 8 tokens that share experts
     for (ggml_type type_a : {GGML_TYPE_Q2_K, GGML_TYPE_Q3_K}) {
-        for (int n : {2, 3, 4, 5}) {
+        for (int n : {2, 3, 4, 5, 6, 8}) {
             test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 12, 8, false, 2048, n, 512));
             test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 12, 8, false, 2048, n, 512, 0, false, true));
         }
     }
-    // CUDA matmuls with one block per SM for up to 4 columns
-    for (int n : {1, 2, 3, 4, 5}) {
+    // CUDA matmuls with one block per SM for up to 8 columns
+    for (int n : {1, 2, 3, 4, 5, 6, 8}) {
         for (ggml_type type_a : {GGML_TYPE_F32, GGML_TYPE_BF16}) {
             for (int64_t m : {1, 64, 129, 512, 2048}) {
                 test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, m, n, 2048, {1, 1}, {1, 1}));

@@ -397,7 +397,7 @@ static constexpr int HC_MIX_MAX_CTX = 16;
 
 // device memory of the kernels with barriers for each backend context: counters in a cache line of their own and a scratch
 static __device__ uint32_t hc_mix_arrived[HC_MIX_MAX_CTX][32];
-static __device__ float    moe_router_logits[HC_MIX_MAX_CTX][4*MOE_ROUTER_EXPERTS];
+static __device__ float    moe_router_logits[HC_MIX_MAX_CTX][MOE_ROUTER_TOKENS*MOE_ROUTER_EXPERTS];
 
 // -1: too many contexts
 static int hc_mix_slot(const ggml_backend_cuda_context & ctx) {
@@ -531,7 +531,7 @@ static int hc_mix_try(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgrap
     }
     const int64_t nt  = m.post->ne[2];
     const int     nsm = ggml_cuda_info().devices[ctx.device].nsm;
-    if (nt > 4 || nsm < HC_MIX_BLOCKS || m.inject->ne[1] != nt || ggml_nelements(m.inject) != HC_MIX_STREAMS*nt || m.x->ne[1] != nt) {
+    if (nt > HC_MIX_TOKENS || nsm < HC_MIX_BLOCKS || m.inject->ne[1] != nt || ggml_nelements(m.inject) != HC_MIX_STREAMS*nt || m.x->ne[1] != nt) {
         return 0;
     }
     for (const ggml_tensor * t : { m.down, m.up }) {
@@ -592,6 +592,10 @@ static int hc_mix_try(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgrap
         case 2: ggml_cuda_kernel_launch(hc_mix_q8<2, 0, true, true>, params, a); break;
         case 3: ggml_cuda_kernel_launch(hc_mix_q8<3, 0, true, true>, params, a); break;
         case 4: ggml_cuda_kernel_launch(hc_mix_q8<4, 0, true, true>, params, a); break;
+        case 5: ggml_cuda_kernel_launch(hc_mix_q8<5, 0, true, true>, params, a); break;
+        case 6: ggml_cuda_kernel_launch(hc_mix_q8<6, 0, true, true>, params, a); break;
+        case 7: ggml_cuda_kernel_launch(hc_mix_q8<7, 0, true, true>, params, a); break;
+        case 8: ggml_cuda_kernel_launch(hc_mix_q8<8, 0, true, true>, params, a); break;
     }
     if (q8_mixed != nullptr) {
         q8_written(ctx, m.mixed, scratch_mixed);
@@ -726,7 +730,7 @@ static int moe_router_try(ggml_backend_cuda_context & ctx, const ggml_cgraph * c
     const int64_t nt   = m.x->ne[1];
     const int     nsm  = ggml_cuda_info().devices[ctx.device].nsm;
     const int     slot = hc_mix_slot(ctx);
-    if (nt > 4 || ggml_nelements(m.x) != MOE_ROUTER_EMBD*nt || nsm < MOE_ROUTER_BLOCKS || slot < 0) {
+    if (nt > MOE_ROUTER_TOKENS || ggml_nelements(m.x) != MOE_ROUTER_EMBD*nt || nsm < MOE_ROUTER_BLOCKS || slot < 0) {
         return 0;
     }
 
@@ -780,6 +784,10 @@ static int moe_router_try(ggml_backend_cuda_context & ctx, const ggml_cgraph * c
             case 2: ggml_cuda_kernel_launch(moe_router<T, 2>, params, a); break;
             case 3: ggml_cuda_kernel_launch(moe_router<T, 3>, params, a); break;
             case 4: ggml_cuda_kernel_launch(moe_router<T, 4>, params, a); break;
+            case 5: ggml_cuda_kernel_launch(moe_router<T, 5>, params, a); break;
+            case 6: ggml_cuda_kernel_launch(moe_router<T, 6>, params, a); break;
+            case 7: ggml_cuda_kernel_launch(moe_router<T, 7>, params, a); break;
+            case 8: ggml_cuda_kernel_launch(moe_router<T, 8>, params, a); break;
         }
     };
     if (m.router->type == GGML_TYPE_F32) {
@@ -802,8 +810,6 @@ static int gdn_block_mode() {
     }();
     return mode;
 }
-
-static constexpr int GDN_BLOCK_PEND = 4; // max. number of pending tokens
 
 struct gdn_block_nodes {
     int end;
@@ -1056,7 +1062,7 @@ int ggml_cuda_try_fuse_gdn_block(ggml_backend_cuda_context * cuda_ctx, ggml_cgra
     const int64_t nt   = m.cur->ne[1];
     const bool    rep  = m.cols != nullptr;
     const int     slot = hc_mix_slot(ctx);
-    if (nt > 4 || m.n_pend > GDN_BLOCK_PEND || ggml_cuda_info().devices[ctx.device].nsm < GDN_BLOCK_V || slot < 0) {
+    if (nt > GDN_BLOCK_TOKENS || m.n_pend > GDN_BLOCK_PEND || ggml_cuda_info().devices[ctx.device].nsm < GDN_BLOCK_V || slot < 0) {
         return no(__LINE__);
     }
     for (const int64_t v : { (int64_t) (uintptr_t) m.conv->data, (int64_t) (uintptr_t) m.z->data, (int64_t) m.z->nb[2], (int64_t) (uintptr_t) m.gamma->data, (int64_t) (uintptr_t) m.out->data }) {
@@ -1123,10 +1129,12 @@ int ggml_cuda_try_fuse_gdn_block(ggml_backend_cuda_context * cuda_ctx, ggml_cgra
         constexpr int n  = decltype(n_tokens)::value;
         constexpr int nw = decltype(n_warps)::value;
         const ggml_cuda_kernel_launch_params params = ggml_cuda_kernel_launch_params(dim3(GDN_BLOCK_V), dim3(nw*WARP_SIZE), 0, ctx.stream());
-        if (rep) {
-            ggml_cuda_kernel_launch(gdn_block<nv_bfloat16, n, GDN_BLOCK_PEND, nw>, params, a);
-        } else {
+        if (!rep) {
             ggml_cuda_kernel_launch(gdn_block<nv_bfloat16, n, 0, nw>, params, a);
+        } else if (m.n_pend <= 4) {
+            ggml_cuda_kernel_launch(gdn_block<nv_bfloat16, n, 4, nw>, params, a);
+        } else {
+            ggml_cuda_kernel_launch(gdn_block<nv_bfloat16, n, 8, nw>, params, a);
         }
     };
     const auto launch_nt = [&](auto n_warps) {
@@ -1135,6 +1143,10 @@ int ggml_cuda_try_fuse_gdn_block(ggml_backend_cuda_context * cuda_ctx, ggml_cgra
             case 2: launch(std::integral_constant<int, 2>{}, n_warps); break;
             case 3: launch(std::integral_constant<int, 3>{}, n_warps); break;
             case 4: launch(std::integral_constant<int, 4>{}, n_warps); break;
+            case 5: launch(std::integral_constant<int, 5>{}, n_warps); break;
+            case 6: launch(std::integral_constant<int, 6>{}, n_warps); break;
+            case 7: launch(std::integral_constant<int, 7>{}, n_warps); break;
+            case 8: launch(std::integral_constant<int, 8>{}, n_warps); break;
         }
     };
     if (mode & 2) {
