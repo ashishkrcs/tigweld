@@ -1,6 +1,6 @@
 #pragma once
 
-// One kernel for the hyper-connection step between two parts of a layer, for batches of 1 to 4 tokens and 4 streams of 2048 values:
+// One kernel for the hyper-connection step between two parts of a layer, for batches of 1 to 8 tokens and 4 streams of 2048 values:
 //   post  = residual + x*2*sigmoid(inject), norm = RMS norm of each stream of post times gamma
 //   lo    = scale*(down*norm), mixed = scale * sum over the streams of norm*sigmoid(up*silu(lo))
 // As 5 kernels, the starts and ends cost as much time as the reads of the two matrices. Here a barrier over all blocks separates the stages,
@@ -22,6 +22,8 @@ static constexpr int HC_MIX_LO      = 256;
 static constexpr int HC_MIX_DOWN    = HC_MIX_LO + HC_MIX_STREAMS; // rows of down: lo, then the inject weights of the next step
 static constexpr int HC_MIX_THREADS = 512;
 static constexpr int HC_MIX_BLOCKS  = 33; // min. number of blocks, each has 2 groups of threads with up to 4 rows of down
+static constexpr int HC_MIX_TOKENS  = 8;  // max. batch
+static constexpr int HC_MIX_HALF    = 4;  // tokens whose values fit in the registers next to the weights, larger batches have two halves
 
 struct hc_mix_args {
     const float * x;        // [embd, nt]
@@ -67,6 +69,12 @@ static __device__ __forceinline__ uint32_t hc_mix_ld(const uint32_t * p) {
     return v;
 }
 
+static __device__ __forceinline__ int4 hc_mix_ld4(const int4 * p) {
+    int4 v;
+    asm volatile("ld.global.v4.u32 {%0, %1, %2, %3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
+    return v;
+}
+
 // block ib of a Q8_0 row, see mmvq_few_type<GGML_TYPE_Q8_0>
 struct hc_mix_block {
     uint32_t w[9];
@@ -90,6 +98,16 @@ struct hc_mix_block {
         return mmvq_few_h2f(odd ? w[0] >> 16 : w[0] & 0xFFFF);
     }
 };
+
+// product of two blocks, d: product of the scales
+static __device__ __forceinline__ float hc_mix_dot(const int (&q)[8], const int (&u)[8], const float d) {
+    int si = 0;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        si = ggml_cuda_dp4a(q[i], u[i], si);
+    }
+    return 0.0f + mmvq_few_i2f(si)*d;
+}
 
 // n sums over 8 lanes, with the same tree as mmvq_few_reduce: lane l gets the sums l, l + 8, ... or the sum l % n
 template <int n, int bit = 1>
@@ -117,8 +135,11 @@ static __device__ __forceinline__ void hc_mix_reduce8(float * v, const int lane)
 template <int nt, int n_first, bool early, bool hold>
 __launch_bounds__(HC_MIX_THREADS, 1)
 static __global__ void hc_mix_q8(const hc_mix_args a) {
-    constexpr int nt2 = mmvq_few_pow2(nt);
+    constexpr int nh  = nt > HC_MIX_HALF ? 2 : 1;           // halves of the batch
+    constexpr int n0  = nh == 2 ? HC_MIX_HALF : nt;         // tokens of the first half
+    constexpr int nt2 = mmvq_few_pow2(n0);
     constexpr int nk  = 4; // rows of down per thread, rows of up per thread
+    static_assert(nt <= HC_MIX_TOKENS);
 
     const int tid  = threadIdx.x;
     const int lane = tid % WARP_SIZE;
@@ -126,10 +147,10 @@ static __global__ void hc_mix_q8(const hc_mix_args a) {
     const int nblk = gridDim.x;
 
     __shared__ float s_sum[HC_MIX_THREADS/WARP_SIZE];
-    __shared__ float s_part[2][8][16];
-    __shared__ __align__(16) char s_q[4][HC_MIX_LO];
-    __shared__ float s_d[4][HC_MIX_LO/QK8_1];
-    __shared__ float s_gate[16][64];
+    __shared__ float s_part[nh][2][8][16];
+    __shared__ __align__(16) char s_q[nh*HC_MIX_HALF][HC_MIX_LO];
+    __shared__ float s_d[nh*HC_MIX_HALF][HC_MIX_LO/QK8_1];
+    __shared__ float s_gate[nh*16][64];
 
     // down: 256 threads share a row
     const int  gd  = 2*blockIdx.x + tid/256;
@@ -227,16 +248,20 @@ static __global__ void hc_mix_q8(const hc_mix_args a) {
     __syncthreads();
 
     // stage 2: lo = down*norm
-    int   u [nt][8];
-    float du[nt];
-#pragma unroll
-    for (int j = 0; j < nt; ++j) {
+    int   u [n0][8];
+    float du[n0];
+    const auto load_norm = [&](const int i, const int j) {
         const int4 * q = (const int4 *) (a.norm_q8 + j*HC_MIX_WIDE) + 2*ibd;
-        const int4 lo = q[0];
-        const int4 hi = q[1];
-        u[j][0] = lo.x; u[j][1] = lo.y; u[j][2] = lo.z; u[j][3] = lo.w;
-        u[j][4] = hi.x; u[j][5] = hi.y; u[j][6] = hi.z; u[j][7] = hi.w;
-        du[j] = ((const float *) (a.norm_q8 + nt*HC_MIX_WIDE))[j*(HC_MIX_WIDE/QK8_1) + ibd];
+        const int4 lo = nh == 1 ? q[0] : hc_mix_ld4(q);
+        const int4 hi = nh == 1 ? q[1] : hc_mix_ld4(q + 1);
+        u[i][0] = lo.x; u[i][1] = lo.y; u[i][2] = lo.z; u[i][3] = lo.w;
+        u[i][4] = hi.x; u[i][5] = hi.y; u[i][6] = hi.z; u[i][7] = hi.w;
+        const float * d = (const float *) (a.norm_q8 + nt*HC_MIX_WIDE) + j*(HC_MIX_WIDE/QK8_1) + ibd;
+        du[i] = nh == 1 ? *d : __uint_as_float(hc_mix_ld((const uint32_t *) d));
+    };
+#pragma unroll
+    for (int j = 0; j < n0; ++j) {
+        load_norm(j, j);
     }
 
     // for stage 3: the values that the result is a sum of
@@ -249,47 +274,75 @@ static __global__ void hc_mix_q8(const hc_mix_args a) {
     }
 
     float v[nk*nt2];
-#pragma unroll
-    for (int k = 0; k < nk; ++k) {
-        int q[8];
-        const float s = wd[k].values(ibd, q);
-#pragma unroll
-        for (int j = 0; j < nt2; ++j) {
-            float sum = 0.0f;
-            if (j < nt) {
-                int si = 0;
-#pragma unroll
-                for (int i = 0; i < 8; ++i) {
-                    si = ggml_cuda_dp4a(q[i], u[j][i], si);
-                }
-                sum += mmvq_few_i2f(si)*(s*du[j]);
-            }
-            v[k*nt2 + j] = sum;
-        }
-        if (early && (!hold || warp != 0)) {
-            load_up(k);
-        }
-    }
-    {
+    const auto sum_down = [&](const int h) {
         constexpr int nv = nk*nt2;
-        const int     set = tid / 256;
         float s = mmvq_few_reduce<nv>(v, lane);
 #pragma unroll
         for (int b = nv; b < WARP_SIZE; b *= 2) {
             s += __shfl_xor_sync(0xffffffff, s, b);
         }
         if (lane < nv) {
-            s_part[set][warp % 8][lane] = s;
+            s_part[h][tid/256][warp % 8][lane] = s;
         }
-        __syncthreads();
-        const int i = tid % 256;
-        if (i < nv && i % nt2 < nt && row_down(i / nt2) < HC_MIX_DOWN) {
-            float t = s_part[set][0][i];
+    };
+    if constexpr (nh == 1) {
+#pragma unroll
+        for (int k = 0; k < nk; ++k) {
+            int q[8];
+            const float s = wd[k].values(ibd, q);
+#pragma unroll
+            for (int j = 0; j < nt2; ++j) {
+                v[k*nt2 + j] = j < nt ? hc_mix_dot(q, u[j], s*du[j]) : 0.0f;
+            }
+            if (early && (!hold || warp != 0)) {
+                load_up(k);
+            }
+        }
+        sum_down(0);
+    } else {
+        int   q[nk][8];
+        float s[nk];
+#pragma unroll
+        for (int k = 0; k < nk; ++k) {
+            s[k] = wd[k].values(ibd, q[k]);
+        }
+        // the values of a token make room for one of the second half
+#pragma unroll
+        for (int j = 0; j < nt2; ++j) {
+#pragma unroll
+            for (int k = 0; k < nk; ++k) {
+                v[k*nt2 + j] = hc_mix_dot(q[k], u[j], s[k]*du[j]);
+            }
+            if (HC_MIX_HALF + j < nt) {
+                load_norm(j, HC_MIX_HALF + j);
+            }
+        }
+        sum_down(0);
+#pragma unroll
+        for (int k = 0; k < nk; ++k) {
+#pragma unroll
+            for (int j = 0; j < nt2; ++j) {
+                v[k*nt2 + j] = HC_MIX_HALF + j < nt ? hc_mix_dot(q[k], u[j], s[k]*du[j]) : 0.0f;
+            }
+            if (early && (!hold || warp != 0)) {
+                load_up(k);
+            }
+        }
+        sum_down(1);
+    }
+    __syncthreads();
+    {
+        constexpr int nv = nk*nt2;
+        const int h = tid % 256 / nv;
+        const int i = tid % nv;
+        const int j = h*HC_MIX_HALF + i % nt2;
+        if (h < nh && j < nt && row_down(i / nt2) < HC_MIX_DOWN) {
+            float t = s_part[h][tid/256][0][i];
 #pragma unroll
             for (int w = 1; w < 8; ++w) {
-                t += s_part[set][w][i];
+                t += s_part[h][tid/256][w][i];
             }
-            a.lo[(i % nt2)*HC_MIX_DOWN + row_down(i / nt2)] = a.lo_scale * t + a.lo_bias;
+            a.lo[j*HC_MIX_DOWN + row_down(i / nt2)] = a.lo_scale * t + a.lo_bias;
         }
     }
 
@@ -333,40 +386,40 @@ static __global__ void hc_mix_q8(const hc_mix_args a) {
     }
     __syncthreads();
 
-#pragma unroll
-    for (int j = 0; j < nt; ++j) {
-        const int4 * q = (const int4 *) s_q[j] + 2*ibu;
-        const int4 lo = q[0];
-        const int4 hi = q[1];
-        u[j][0] = lo.x; u[j][1] = lo.y; u[j][2] = lo.z; u[j][3] = lo.w;
-        u[j][4] = hi.x; u[j][5] = hi.y; u[j][6] = hi.z; u[j][7] = hi.w;
-        du[j] = s_d[j][ibu];
-    }
-
     // stage 3: gate = up*silu(lo), sum j*streams + ih is for token j and stream ih
+    int   qu[HC_MIX_STREAMS][8];
+    float su[HC_MIX_STREAMS];
 #pragma unroll
     for (int ih = 0; ih < HC_MIX_STREAMS; ++ih) {
-        int q[8];
-        const float s = wu[ih].values(ibu, q);
+        su[ih] = wu[ih].values(ibu, qu[ih]);
+    }
+#pragma unroll
+    for (int h = 0; h < nh; ++h) {
 #pragma unroll
         for (int j = 0; j < nt2; ++j) {
-            float sum = 0.0f;
-            if (j < nt) {
-                int si = 0;
+            if (h*HC_MIX_HALF + j < nt) {
+                const int4 * q = (const int4 *) s_q[h*HC_MIX_HALF + j] + 2*ibu;
+                const int4 lo = q[0];
+                const int4 hi = q[1];
+                const int uj[8] = { lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w };
+                const float d = s_d[h*HC_MIX_HALF + j][ibu];
 #pragma unroll
-                for (int i = 0; i < 8; ++i) {
-                    si = ggml_cuda_dp4a(q[i], u[j][i], si);
+                for (int ih = 0; ih < HC_MIX_STREAMS; ++ih) {
+                    v[j*HC_MIX_STREAMS + ih] = hc_mix_dot(qu[ih], uj, su[ih]*d);
                 }
-                sum += mmvq_few_i2f(si)*(s*du[j]);
-            }
-            v[j*HC_MIX_STREAMS + ih] = sum;
-        }
-    }
-    hc_mix_reduce8<HC_MIX_STREAMS*nt2>(v, lane);
+            } else {
 #pragma unroll
-    for (int i = 0; i < (nt2 == 4 ? 2 : 1); ++i) {
-        const int k = nt2 == 1 ? ibu % 4 : ibu + 8*i;
-        s_gate[k][gu] = v[i];
+                for (int ih = 0; ih < HC_MIX_STREAMS; ++ih) {
+                    v[j*HC_MIX_STREAMS + ih] = 0.0f;
+                }
+            }
+        }
+        hc_mix_reduce8<HC_MIX_STREAMS*nt2>(v, lane);
+#pragma unroll
+        for (int i = 0; i < (nt2 == 4 ? 2 : 1); ++i) {
+            const int k = nt2 == 1 ? ibu % 4 : ibu + 8*i;
+            s_gate[16*h + k][gu] = v[i];
+        }
     }
     __syncthreads();
 

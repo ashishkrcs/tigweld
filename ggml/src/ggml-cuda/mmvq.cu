@@ -317,6 +317,15 @@ static constexpr __host__ __device__ int get_mmvq_mmid_max_batch_rdna4(ggml_type
     }
 }
 
+// TIGWELD_FEW_COLS=n: on Turing the vector kernels take up to n columns also where MMQ would be the default
+static int mmvq_few_cols() {
+    static const int n = [] {
+        const char * env = getenv("TIGWELD_FEW_COLS");
+        return env != nullptr ? std::min(atoi(env), MMVQ_MAX_BATCH_SIZE) : 0;
+    }();
+    return n;
+}
+
 // Host function: returns the max batch size for the current arch+type at runtime.
 int get_mmvq_mmid_max_batch(ggml_type type, int cc) {
     // NVIDIA: P100, Volta, Ada Lovelace, and Blackwell always use MMVQ for MUL_MAT_ID.
@@ -324,6 +333,9 @@ int get_mmvq_mmid_max_batch(ggml_type type, int cc) {
         cc = ggml_cuda_highest_compiled_arch(cc);
         if (cc == GGML_CUDA_CC_PASCAL || cc == GGML_CUDA_CC_VOLTA || cc >= GGML_CUDA_CC_ADA_LOVELACE) {
             return MMVQ_MAX_BATCH_SIZE;
+        }
+        if (cc == GGML_CUDA_CC_TURING) {
+            return std::max(get_mmvq_mmid_max_batch_turing_plus(type), mmvq_few_cols());
         }
         if (cc >= GGML_CUDA_CC_TURING) {
             return get_mmvq_mmid_max_batch_turing_plus(type);
@@ -515,6 +527,8 @@ static constexpr __device__ int get_mmvq_mmid_max_batch_for_device() {
     return get_mmvq_mmid_max_batch_gcn(type);
 #elif !defined(GGML_USE_MUSA) && (__CUDA_ARCH__ == GGML_CUDA_CC_PASCAL || __CUDA_ARCH__ == GGML_CUDA_CC_VOLTA || __CUDA_ARCH__ >= GGML_CUDA_CC_ADA_LOVELACE)
     return MMVQ_MAX_BATCH_SIZE;
+#elif !defined(GGML_USE_MUSA) && __CUDA_ARCH__ == GGML_CUDA_CC_TURING
+    return MMVQ_MAX_BATCH_SIZE; // see mmvq_few_cols
 #elif !defined(GGML_USE_MUSA) && __CUDA_ARCH__ >= GGML_CUDA_CC_TURING
     return get_mmvq_mmid_max_batch_turing_plus(type);
 #else
@@ -1353,7 +1367,9 @@ static void mul_mat_vec_q_moe_few_launch(const mmvq_moe_args & args, const ggml_
     switch (args.n_tokens) {
         case 1:  ggml_cuda_kernel_launch(mul_mat_vec_q_moe_few<type, ncols, fused, 1, nr, T>, launch_params, args); break;
         case 2:  ggml_cuda_kernel_launch(mul_mat_vec_q_moe_few<type, ncols, fused, 2, nr, T>, launch_params, args); break;
-        default: ggml_cuda_kernel_launch(mul_mat_vec_q_moe_few<type, ncols, fused, 4, nr, T>, launch_params, args); break;
+        case 3:
+        case 4:  ggml_cuda_kernel_launch(mul_mat_vec_q_moe_few<type, ncols, fused, 4, nr, T>, launch_params, args); break;
+        default: ggml_cuda_kernel_launch(mul_mat_vec_q_moe_few<type, ncols, fused, 4, nr, T, 2>, launch_params, args); break;
     }
 }
 
@@ -1823,13 +1839,13 @@ static void mul_mat_vec_q_switch_type(
     }
 }
 
-template <ggml_type type, int ncols, int lanes, int nwarps>
+template <ggml_type type, int ncols, int lanes, int nwarps, bool two_rows>
 static void mul_mat_vec_q_few_launch(
         const void * vx, const void * vy, void * dst, const int32_t * list, const int nrows, const size_t row_size, const int stride_col_y, const int stride_col_dst, cudaStream_t stream) {
     // an SM holds 16 blocks and 32 warps, so a block has at least 2 warps
     constexpr int nsets = nwarps == 1 ? 2 : 1;
     // more rows at a time cost registers, fewer of them cost shuffles
-    constexpr int nr = std::max(1, std::min(lanes == 8 ? 4 : 8, ncols == 1 ? 4 : 8)/mmvq_few_pow2(ncols));
+    constexpr int nr = two_rows ? 2 : std::max(1, std::min(lanes == 8 ? 4 : 8, ncols == 1 ? 4 : 8)/mmvq_few_pow2(ncols));
 
     // a block loads src1 once for its rows, but it needs enough blocks to fill the device
     const int rows_per_set = std::max(nr*32/lanes, nrows >= 4096 ? 16 : nwarps == 8 || nrows >= 2048 ? 8 : 4);
@@ -1875,7 +1891,14 @@ template <ggml_type type, int ncols>
 static bool mul_mat_vec_q_few_switch_width(
         const void * vx, const void * vy, void * dst, const int32_t * list, const int ncols_x, const int nrows, const size_t row_size, const int stride_col_y, const int stride_col_dst, cudaStream_t stream) {
     const auto launch = [&](auto lanes, auto nwarps) {
-        mul_mat_vec_q_few_launch<type, ncols, decltype(lanes)::value, decltype(nwarps)::value>(vx, vy, dst, list, nrows, row_size, stride_col_y, stride_col_dst, stream);
+        if constexpr (ncols > 4 && decltype(lanes)::value >= 16) {
+            static const bool two_rows = getenv("TIGWELD_FEW_ROWS") && atoi(getenv("TIGWELD_FEW_ROWS")) == 2;
+            if (two_rows) {
+                mul_mat_vec_q_few_launch<type, ncols, decltype(lanes)::value, decltype(nwarps)::value, true>(vx, vy, dst, list, nrows, row_size, stride_col_y, stride_col_dst, stream);
+                return true;
+            }
+        }
+        mul_mat_vec_q_few_launch<type, ncols, decltype(lanes)::value, decltype(nwarps)::value, false>(vx, vy, dst, list, nrows, row_size, stride_col_y, stride_col_dst, stream);
         return true;
     };
     // a thread for every 32 values of the row
@@ -1909,6 +1932,9 @@ static bool mul_mat_vec_q_few_try(
     if (type_x == GGML_TYPE_Q8_0 && ncols == 1 && ncols_x > 512 && list == nullptr) {
         return false;
     }
+    if (ncols > std::max(6, mmvq_few_cols())) {
+        return false;
+    }
     const auto switch_ncols = [&](auto type) {
         constexpr ggml_type t = decltype(type)::value;
         switch (ncols) {
@@ -1918,6 +1944,8 @@ static bool mul_mat_vec_q_few_try(
             case 4:  return mul_mat_vec_q_few_switch_width<t, 4>(vx, vy, dst, list, ncols_x, nrows, row_size, stride_col_y, stride_col_dst, stream);
             case 5:  return mul_mat_vec_q_few_switch_width<t, 5>(vx, vy, dst, list, ncols_x, nrows, row_size, stride_col_y, stride_col_dst, stream);
             case 6:  return mul_mat_vec_q_few_switch_width<t, 6>(vx, vy, dst, list, ncols_x, nrows, row_size, stride_col_y, stride_col_dst, stream);
+            case 7:  return mul_mat_vec_q_few_switch_width<t, 7>(vx, vy, dst, list, ncols_x, nrows, row_size, stride_col_y, stride_col_dst, stream);
+            case 8:  return mul_mat_vec_q_few_switch_width<t, 8>(vx, vy, dst, list, ncols_x, nrows, row_size, stride_col_y, stride_col_dst, stream);
             default: return false;
         }
     };
