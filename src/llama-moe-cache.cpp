@@ -1279,6 +1279,7 @@ struct llama_moe_cache::impl {
         uint64_t max_work[2] = {};        // largest tokens x cells of a large ubatch, of the main and the draft context
         int32_t n_take = 0;
         int32_t n_back = 0;
+        int32_t limit  = INT32_MAX;       // parts in use at most, see spare_limit()
         int64_t n_look = 0;               // questions for the free memory, and their time
         int64_t t_look = 0;
     } spare;
@@ -2911,6 +2912,40 @@ struct llama_moe_cache::impl {
         return res;
     }
 
+    // TIGWELD_SPARE_LIMIT=<file with a number>: parts in use at most, read before each small ubatch. To measure the price of the memory in one process
+    void spare_limit() {
+        static const char * env = getenv("TIGWELD_SPARE_LIMIT");
+        if (env == nullptr || spare.parts.empty()) {
+            return;
+        }
+        int32_t limit = INT32_MAX;
+        if (FILE * f = fopen(env, "r")) {
+            if (fscanf(f, "%d", &limit) != 1) {
+                limit = INT32_MAX;
+            }
+            fclose(f);
+        }
+        if (limit == spare.limit) {
+            return;
+        }
+        spare.limit = limit;
+        spare.next  = 0;
+        bool synced = false;
+        for (size_t i = spare.parts.size(); i-- > 0;) {
+            spare_part & p = spare.parts[i];
+            if (p.buf && (int32_t) i >= limit) {
+                if (!synced) {
+                    ahead_finish();
+                    ggml_backend_synchronize(devices[0].backend);
+                    synced = true;
+                }
+                elastic_mark(p.r, p.r.size);
+                p.buf.reset();
+                spare.n_back++;
+            }
+        }
+    }
+
     // the slots of the spare regions get memory while the device has enough of it
     void spare_take() {
         if (spare.parts.empty() || el.n_small < spare.next) {
@@ -2918,6 +2953,9 @@ struct llama_moe_cache::impl {
         }
         spare.next = el.n_small + 256;
         for (spare_part & p : spare.parts) {
+            if (&p - spare.parts.data() >= spare.limit) {
+                break;
+            }
             if (p.buf || p.dead) {
                 continue;
             }
@@ -2944,6 +2982,10 @@ struct llama_moe_cache::impl {
             }
             elastic_mark(p.r, 0);
             spare.n_take++;
+        }
+        if (spare.limit != INT32_MAX) {
+            LLAMA_LOG_WARN("llama_moe_cache: elastic: spare memory: limit %d, %d parts in use, %.0f MiB free\n", spare.limit,
+                (int) std::count_if(spare.parts.begin(), spare.parts.end(), [](const spare_part & p) { return p.buf != nullptr; }), dev_free()/1024.0/1024.0);
         }
     }
 
@@ -3115,6 +3157,7 @@ struct llama_moe_cache::impl {
             spare_release(grows ? SIZE_MAX : 3*spare.keep/4);
         }
         if (small) {
+            spare_limit();
             spare_take();
         }
         const size_t used = std::max(el.used_small(), range->used);
