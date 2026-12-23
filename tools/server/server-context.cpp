@@ -89,7 +89,6 @@ struct ft_spec_trace {
     int64_t n_reuse_d  = 0;
     int64_t n_graph_d  = 0; // graphs decoded in the draft context
     int64_t n_row_d    = 0; // rows of those graphs
-    int     arm        = -1; // the settings of the request, see TIGWELD_SPEC_AB
 
     void init(const common_speculative * spec_ctx) {
         spec = spec_ctx;
@@ -183,11 +182,11 @@ struct ft_spec_trace {
     void print(const char * reason) {
         const double n = (double) n_step;
         const double step = n_step_t > 0 ? sum_step / n_step_t : 0.0;
-        fprintf(stderr, "[ft-spec] window(%s) arm=%d steps=%" PRId64 " spec=%" PRId64 " tok/step=%.2f draft/step=%.2f acc/step=%.2f"
+        fprintf(stderr, "[ft-spec] window(%s) steps=%" PRId64 " spec=%" PRId64 " tok/step=%.2f draft/step=%.2f acc/step=%.2f"
                 " | ms/step step=%.2f loop=%.2f pre=%.2f (draft=%.2f ckpt=%.2f) decode=%.2f (tgt=%.2f proc=%.2f)"
                 " post=%.2f (clone=%.2f sample=%.2f accept=%.2f)"
                 " | per step: graphs reused tgt=%.2f dft=%.2f, threadpools created=%.2f, dft graphs=%.2f rows=%.2f\n",
-                reason, arm, n_step, n_spec, (n_step + n_acc) / n, n_draft / n, n_acc / n,
+                reason, n_step, n_spec, (n_step + n_acc) / n, n_draft / n, n_acc / n,
                 step, n_step_t > 0 ? step - (sum[PRE] + sum[DECODE] + sum[POST]) / n : 0.0,
                 sum[PRE] / n, sum[DRAFT] / n, sum[CKPT] / n, sum[DECODE] / n, sum[TGT] / n, sum[PROC] / n,
                 sum[POST] / n, sum[CLONE] / n, sum[SAMPLE] / n, sum[ACCEPT] / n,
@@ -1432,17 +1431,7 @@ private:
     ft_spec_trace ft;              // env: TIGWELD_SPEC_TRACE
     bool spec_lazy_clone = false;  // env: TIGWELD_SPEC_LAZY_CLONE
     bool spec_trim       = false;  // env: TIGWELD_SPEC_TRIM
-    bool spec_block      = false;  // env: TIGWELD_SPEC_BLOCK
 
-    // TIGWELD_SPEC_AB=<max drafts>[:<x,y,...>]/...: the requests take these settings in turn, to compare them in one process
-    // with x: cut drafts, block verification and these thresholds, without x: the drafts and the rule without the switches
-    struct spec_arm {
-        int n_max;
-        bool plain;
-        std::vector<float> stop;
-    };
-    std::vector<spec_arm> spec_arms;
-    size_t spec_arm_cur = 0;
     int slots_debug = 0;  // env: LLAMA_SERVER_SLOTS_DEBUG
     int slots_n_diff = 0; // env: LLAMA_SERVER_SLOTS_N_DIFF
 
@@ -2006,24 +1995,6 @@ private:
             if (spec_trim) {
                 SRV_WRN("%s", "TIGWELD_SPEC_TRIM = 1\n");
             }
-
-            // check the drafts of a step together, see common_sampler_verify_block
-            const char * block = getenv("TIGWELD_SPEC_BLOCK");
-            spec_block = block && atoi(block) != 0;
-            if (spec_block) {
-                SRV_WRN("%s", "TIGWELD_SPEC_BLOCK = 1\n");
-            }
-
-            if (const char * ab = getenv("TIGWELD_SPEC_AB")) {
-                for (const auto & arm : string_split<std::string>(ab, '/')) {
-                    const size_t sep = arm.find(':');
-                    const bool plain = sep == std::string::npos;
-                    // the threshold 0 never stops, but the loop then ends at n_max
-                    spec_arms.push_back({ atoi(arm.c_str()), plain, plain ? std::vector<float>{ 0.0f } : string_split<float>(arm.substr(sep + 1), ',') });
-                }
-                spec_arm_cur = spec_arms.size() - 1;
-                SRV_WRN("TIGWELD_SPEC_AB = %s\n", ab);
-            }
         }
 
         {
@@ -2484,12 +2455,6 @@ private:
     }
 
     bool launch_slot_with_task(server_slot & slot, server_task && task) {
-        if (!spec_arms.empty()) {
-            ft.idle(); // no window holds the steps of two requests
-            spec_arm_cur = (spec_arm_cur + 1) % spec_arms.size();
-            ft.arm = (int) spec_arm_cur;
-        }
-
         auto task_loras = get_task_lora(task);
 
         // the state can come from the prompt cache, so it is compared with its own lora config, not with the one of the last task
@@ -4513,12 +4478,10 @@ private:
                         slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
 
                         const bool spec_reject = slot.use_spec_rejection();
-                        const spec_arm * arm   = spec_arms.empty() ? nullptr : &spec_arms[spec_arm_cur];
-                        const bool trim        = arm ? !arm->plain : spec_trim;
 
                         common_speculative_get_draft_params(spec.get(), slot.id) = {
                             /* .drafting = */ true,
-                            /* .n_max    = */ arm ? std::min(n_draft_max, arm->n_max) : n_draft_max,
+                            /* .n_max    = */ n_draft_max,
                             /* .pos0     = */ slot.prompt.tokens.pos_next(),
                             /* .id_last  = */ slot.sampled,
                             /* .prompt   = */ &slot.spec_prompt,
@@ -4526,9 +4489,8 @@ private:
                             /* .result_q = */ spec_reject ? &slot.spec_draft_q : nullptr,
                             /* .temp     = */ slot.task->params.sampling.temp,
                             /* .seed     = */ slot.task->params.sampling.seed,
-                            /* .top_p    = */ trim ? slot.task->params.sampling.top_p : 1.0f,
-                            /* .min_p    = */ trim ? slot.task->params.sampling.min_p : 0.0f,
-                            /* .stop     = */ arm ? &arm->stop : nullptr,
+                            /* .top_p    = */ spec_trim ? slot.task->params.sampling.top_p : 1.0f,
+                            /* .min_p    = */ spec_trim ? slot.task->params.sampling.min_p : 0.0f,
                         };
 
                         drafting.push_back(&slot);
@@ -5721,8 +5683,6 @@ private:
                             synth_probs, slot.spec_synth_rng, slot.spec_is_replay);
                 } else if (slot.spec_is_replay) {
                     accepted = server_accept_replay(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
-                } else if (use_rejection && (spec_arms.empty() ? spec_block : !spec_arms[spec_arm_cur].plain)) {
-                    accepted = common_sampler_sample_and_accept_n_block(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, slot.spec_draft_q);
                 } else if (use_rejection) {
                     accepted = common_sampler_sample_and_accept_n_rejection(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, slot.spec_draft_q);
                 } else {

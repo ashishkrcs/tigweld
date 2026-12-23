@@ -2870,15 +2870,14 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     continue;
                 }
 
-                const auto & stop = dp.stop ? *dp.stop : p_stop;
-                if (!stop.empty() && !ad.on) {
+                if (!p_stop.empty() && !ad.on) {
                     for (size_t k = 0; k < cur_p->size; ++k) {
                         if (cur_p->data[k].id == id) {
                             draft_q[seq_id] *= cur_p->data[k].p;
                             break;
                         }
                     }
-                    if (draft_q[seq_id] < stop[std::min(stop.size(), result.size()) - 1] || (dp.n_max > 0 && dp.n_max <= (int) result.size())) {
+                    if (draft_q[seq_id] < p_stop[std::min(p_stop.size(), result.size()) - 1] || (dp.n_max > 0 && dp.n_max <= (int) result.size())) {
                         drafting[seq_id] = false;
                         n_drafting--;
                         continue;

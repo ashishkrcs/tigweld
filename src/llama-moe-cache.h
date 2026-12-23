@@ -19,8 +19,7 @@ struct llama_moe_cache_layer {
     ggml_tensor * gate_up_exps;
     bool          weight_before_ffn; // the router weights scale the expert input
     bool          biases;            // the gate or up projection of the experts has a bias
-    ggml_tensor * next   = nullptr;  // from build_next
-    ggml_tensor * logits = nullptr;  // of the router
+    ggml_tensor * next = nullptr;    // from build_next
 };
 
 // the lookup of the selected experts of a layer in the MoE cache, see llama_moe_cache::build_lookup
@@ -178,24 +177,6 @@ public:
 
     // the compute buffer for a graph of n_tokens tokens that is about to run, nullptr before the buffer can be allocated again
     void elastic_compute(const ggml_gallocr_graph_range * range, uint32_t n_tokens);
-
-    // the device computes the last part of a graph and the CPU only waits for it: time for the uploads that wait (see TIGWELD_LATE_FILL)
-    void graph_launched(bool draft);
-
-    // the ubatch that runs next, for the trace (see LLAMA_MOE_CACHE_TRACE_BATCH); tokens can be nullptr
-    void trace_batch(bool draft, int32_t n_tokens, const int32_t * tokens, const int32_t * pos);
-
-    // upload the first layers for the graph of an ubatch of n_tokens tokens that starts now, if it streams its experts (see TIGWELD_STREAM)
-    void stream_begin(uint32_t n_tokens);
-
-    // read the experts that the first layer will select for these tokens, for a small ubatch that starts now (see TIGWELD_L3_FIRST)
-    void read_first(const int32_t * tokens, uint32_t n_tokens);
-
-    // before a ubatch of the main context takes its graph: changes the variant of the host sum when it is time (see TIGWELD_HOST_AB)
-    void host_ab_next(uint32_t n_tokens);
-
-    // the variant that the graphs are for
-    int host_ab() const;
 
 private:
     struct impl;

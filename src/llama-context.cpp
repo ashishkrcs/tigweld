@@ -2420,10 +2420,6 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         return nullptr;
     }
 
-    if (moe_cache && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT) {
-        moe_cache->host_ab_next(ubatch.n_tokens);
-    }
-
     auto & arena = get_gf_res_prev(graph_params(nullptr, ubatch, mctx, gtype, nullptr));
 
     // large ubatches use the main scheduler with the plan of the reserved graph: a plan made for a part of an ubatch can need more memory
@@ -2530,17 +2526,12 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         gf_res_last_built = res;
     }
 
-    if (auto * cache = moe_cache_graph()) {
-        cache->trace_batch(sched_child, ubatch.n_tokens, ubatch.token, ubatch.pos);
-    }
-
     // the experts of the MoE cache in the memory of this graph go before its inputs are written
     if (auto * cache = moe_cache_elastic()) {
         // the training graphs use the compute buffer without this call
         cache->elastic_compute(arena.range.base != nullptr && !cparams.training ? &arena.range : nullptr, ubatch.n_tokens);
         if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && !sched_child && !cparams.training) {
             cache->stream_begin(ubatch.n_tokens);
-            cache->read_first(ubatch.token, ubatch.n_tokens);
         }
     }
 
@@ -2563,10 +2554,6 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
         ret = status;
         return nullptr;
-    }
-
-    if (auto * cache = moe_cache_graph()) {
-        cache->graph_launched(sched_child);
     }
 
     ret = GGML_STATUS_SUCCESS;
@@ -3881,7 +3868,6 @@ llm_graph_params llama_context::graph_params(
         /*.h_nextn_dev   =*/ cparams.embeddings_nextn_dev ? h_nextn_dev : nullptr,
         /*.h_nextn_src   =*/ supports_state_row() ? cparams.ctx_state_src->get_h_nextn_dev() : nullptr,
         /*.w_scales    =*/ &model.w_scales,
-        /*.host_ab     =*/ moe_cache ? moe_cache->host_ab() : 0,
         /*.samplers    =*/ sampling.samplers,
         /*.n_outputs   =*/ n_outputs,
         /*.cb          =*/ graph_get_cb(sched),
