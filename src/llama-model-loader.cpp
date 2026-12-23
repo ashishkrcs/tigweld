@@ -744,6 +744,45 @@ llama_model_loader::llama_model_loader(
             }
         }
 
+        // TIGWELD_MTP_WEIGHTS=<gguf>: weights of the draft layer from another file
+        // their types can differ from the model, and the layer can have fewer experts
+        if (const char * fname_mtp = getenv("TIGWELD_MTP_WEIGHTS"); fname_mtp && *fname_mtp) {
+            ctx = nullptr;
+            struct gguf_init_params mtp_params = {
+                /*.no_alloc = */ true,
+                /*.ctx      = */ &ctx,
+            };
+            gguf_context_ptr ctx_gguf { gguf_init_from_file(fname_mtp, mtp_params) };
+            ggml_context_ptr ctx_ptr(ctx);
+            if (!ctx_gguf) {
+                throw std::runtime_error(format("%s: failed to load the draft weights from %s", __func__, fname_mtp));
+            }
+            files.emplace_back(new llama_file(fname_mtp, "rb", use_direct_io));
+            contexts.emplace_back(std::move(ctx_ptr));
+            for (ggml_tensor * cur = ggml_get_first_tensor(ctx); cur; cur = ggml_get_next_tensor(ctx, cur)) {
+                const std::string tensor_name = cur->name;
+                auto it = weights_map.find(tensor_name);
+                bool fits = it != weights_map.end();
+                if (fits && !ggml_are_same_shape(it->second.tensor, cur)) {
+                    const ggml_tensor * old = it->second.tensor;
+                    const int dim = ggml_n_dims(old) - 1; // the experts are the last dimension
+                    fits = tensor_name.find(".ffn_") != std::string::npos && cur->ne[dim] < old->ne[dim];
+                    for (int i = 0; i < dim; ++i) {
+                        fits = fits && cur->ne[i] == old->ne[i];
+                    }
+                    few_experts.insert(tensor_name);
+                }
+                if (!fits) {
+                    throw std::runtime_error(format("%s: tensor '%s' of %s does not fit the model", __func__, tensor_name.c_str(), fname_mtp));
+                }
+                n_elements += ggml_nelements(cur) - ggml_nelements(it->second.tensor);
+                n_bytes    += ggml_nbytes(cur)    - ggml_nbytes(it->second.tensor);
+                weights_map.erase(it);
+                weights_map.emplace(tensor_name, llama_tensor_weight(files.back().get(), files.size() - 1, ctx_gguf.get(), cur));
+            }
+            LLAMA_LOG_INFO("%s: %d tensors of the draft layer come from %s\n", __func__, (int) gguf_get_n_tensors(ctx_gguf.get()), fname_mtp);
+        }
+
         if (n_skipped > 0) {
             // the external table can only replace one tensor of the numbered set
             int declared_tensors = 0;
@@ -1393,7 +1432,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         ggml_backend_buffer_type_t buft = nullptr;
 
         // check overrides
-        if (tensor_buft_overrides) {
+        if (tensor_buft_overrides && few_experts.count(tn.str()) == 0) {
             std::string tensor_name = tn.str();
             for (const auto * overrides = tensor_buft_overrides; overrides->pattern != nullptr; ++overrides) {
                 std::regex pattern(overrides->pattern);
