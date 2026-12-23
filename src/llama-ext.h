@@ -238,6 +238,10 @@ LLAMA_API bool llama_model_classifier_free_guidance(const struct llama_model * m
 // tokens holds n_prev tokens before the batch and the n_tokens tokens of the batch
 LLAMA_API void llama_prefetch_tokens(struct llama_context * ctx, const llama_token * tokens, int32_t n_prev, int32_t n_tokens);
 
+// TIGWELD_SPARE_MIB: the MoE caches of all contexts give back the device memory that they only borrowed, call it before a large allocation
+// no context may compute at the same time
+LLAMA_API void llama_release_spare_memory();
+
 // TIGWELD_DEVICE_TOP_K=n: small batches get their largest logits from the device, the full logits stay there until llama_get_logits*() asks for them
 struct llama_token_logit {
     llama_token id;

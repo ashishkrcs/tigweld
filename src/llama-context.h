@@ -20,6 +20,7 @@
 struct llama_model;
 class llama_batch_allocr;
 class llama_moe_cache;
+class llama_kv_cache;
 class llama_draft_vocab;
 
 class llama_io_read_i;
@@ -90,6 +91,9 @@ struct llama_context {
     const struct llama_token_logit * get_logits_top_ith(int32_t i, int32_t k, size_t & n);
 
     void prefetch_tokens(const llama_token * tokens, int32_t n_prev, int32_t n_tokens);
+
+    // see llama_release_spare_memory
+    void moe_cache_release_spare();
 
     float * get_embeddings();
     float * get_embeddings_ith(int32_t i);
@@ -347,6 +351,10 @@ private:
 
     // the cache that the graphs of this context read, for a draft context it can be that of the parent
     llama_moe_cache * moe_cache_graph() const;
+
+    // the MoE cache that keeps experts in the free cells of kv_caches_lent(), nullptr if none
+    llama_moe_cache * moe_cache_lent() const;
+    std::vector<llama_kv_cache *> kv_caches_lent() const;
 
     // the main scheduler wrote or allocated the compute buffer without a call of llama_moe_cache::elastic_compute
     void moe_cache_elastic_drop();

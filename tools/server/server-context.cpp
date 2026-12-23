@@ -213,6 +213,51 @@ struct ft_spec_timer {
     }
 };
 
+// TIGWELD_FORCE_TEXT=<file>: generate these tokens instead of the sampled ones, one line of token ids per request in the order of the requests
+// for timings of different settings on the same text, only with one slot
+struct server_forced_text {
+    std::vector<llama_tokens> texts;
+    size_t i_req = SIZE_MAX;
+    size_t pos   = 0;
+
+    server_forced_text() {
+        const char * path = getenv("TIGWELD_FORCE_TEXT");
+        std::ifstream file(path != nullptr ? path : "");
+        for (std::string line; path != nullptr && std::getline(file, line); ) {
+            std::istringstream ids(line);
+            texts.emplace_back();
+            for (llama_token id; ids >> id; ) {
+                texts.back().push_back(id);
+            }
+        }
+    }
+
+    bool active() const { return i_req < texts.size() && pos < texts[i_req].size(); }
+
+    llama_token first(llama_token id) {
+        i_req++; // wraps to 0
+        pos = 0;
+        return active() ? texts[i_req][pos++] : id;
+    }
+
+    // the drafted tokens that the text has, then its next token
+    llama_tokens accept(const llama_tokens & draft, llama_tokens sampled) {
+        if (!active()) {
+            return sampled;
+        }
+        llama_tokens res;
+        for (size_t i = 0; active() && (i == 0 || (i <= draft.size() && res.back() == draft[i - 1])); ++i) {
+            res.push_back(texts[i_req][pos++]);
+        }
+        return res;
+    }
+};
+
+static server_forced_text & forced_text() {
+    static server_forced_text res;
+    return res;
+}
+
 static common_speculative_output_limits server_output_limits(const common_params & params) {
     if (!params.mmproj.path.empty()) {
         const auto mcaps = mtmd_get_cap_from_file(params.mmproj.path.c_str());
@@ -5591,6 +5636,7 @@ private:
                 ft_spec_timer ft_t(ft, ft_spec_trace::SAMPLE);
                 id = common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, tok_idx);
             }
+            id = slot.stats.n_gen == 0 ? forced_text().first(id) : forced_text().accept({}, { id })[0];
 
             slot.i_batch = -1;
 
@@ -5683,6 +5729,7 @@ private:
                     accepted = common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
                 }
                 ft.add(ft_spec_trace::SAMPLE, ft_t_sample);
+                accepted = forced_text().accept(slot.spec_draft, std::move(accepted));
 
                 GGML_ASSERT(accepted.size() >= 1);
 

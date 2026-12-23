@@ -4,6 +4,7 @@
 #include "llama-arch.h"
 #include "llama-graph.h"
 #include "llama-memory-hybrid.h"
+#include "llama-memory-hybrid-idx.h"
 #include "llama-impl.h"
 #include "llama-batch.h"
 #include "llama-io.h"
@@ -21,6 +22,7 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -28,6 +30,10 @@
 //
 // llama_context
 //
+
+// the contexts with a MoE cache, for llama_release_spare_memory
+static std::mutex                   g_moe_cache_mutex;
+static std::vector<llama_context *> g_moe_cache_ctxs;
 
 // check that each folded weight in the graph gets its Hadamard transform, and each latent lookup gets the inverse
 // without this check, an arch that skips the transform helpers loads and computes wrong results
@@ -690,11 +696,28 @@ llama_context::llama_context(
     if (sched_child) {
         ctx_parent->ctx_children.push_back(this);
     }
+    if (moe_cache) {
+        std::lock_guard<std::mutex> lock(g_moe_cache_mutex);
+        g_moe_cache_ctxs.push_back(this);
+    }
 }
 
 llama_context::~llama_context() {
+    if (moe_cache) {
+        std::lock_guard<std::mutex> lock(g_moe_cache_mutex);
+        g_moe_cache_ctxs.erase(std::remove(g_moe_cache_ctxs.begin(), g_moe_cache_ctxs.end(), this), g_moe_cache_ctxs.end());
+    }
+
     // wait for any pending asynchronous copies into the output buffers before they are freed
     synchronize();
+
+    // the MoE cache of the parent has experts in the memory of this context
+    if (llama_moe_cache * cache = moe_cache_lent(); sched_child && cache != nullptr) {
+        sched_sync_family();
+        for (llama_kv_cache * kv : kv_caches_lent()) {
+            cache->elastic_remove(kv);
+        }
+    }
 
     // the MoE cache reads its counters from the devices
     moe_cache.reset();
@@ -1010,6 +1033,35 @@ llama_moe_cache * llama_context::moe_cache_elastic() const {
     return res != nullptr && res->elastic() >= 2 ? res : nullptr;
 }
 
+// TIGWELD_LEND_ALL=1: also the indexer keys and the K/V of a draft context, else only the K/V of the main context
+static bool lend_all() {
+    static const bool res = getenv("TIGWELD_LEND_ALL") != nullptr && atoi(getenv("TIGWELD_LEND_ALL")) != 0;
+    return res;
+}
+
+llama_moe_cache * llama_context::moe_cache_lent() const {
+    return lend_all() ? moe_cache_elastic() : moe_cache.get();
+}
+
+std::vector<llama_kv_cache *> llama_context::kv_caches_lent() const {
+    auto * hybrid     = dynamic_cast<llama_memory_hybrid *>(memory.get());
+    auto * hybrid_idx = lend_all() ? dynamic_cast<llama_memory_hybrid_idx *>(memory.get()) : nullptr;
+    std::vector<llama_kv_cache *> res = { hybrid ? hybrid->get_mem_attn() : dynamic_cast<llama_kv_cache *>(memory.get()) };
+    if (hybrid_idx != nullptr) {
+        res.push_back(hybrid_idx->get_mem_idx());
+    }
+    res.erase(std::remove(res.begin(), res.end(), nullptr), res.end());
+    return res;
+}
+
+void llama_context::moe_cache_release_spare() {
+    if (moe_cache && moe_cache->spare_active()) {
+        ggml_backend_sched_synchronize(sched.get());
+        sched_sync_family();
+        moe_cache->spare_release();
+    }
+}
+
 void llama_context::moe_cache_elastic_drop() {
     if (auto * cache = moe_cache_elastic()) {
         cache->elastic_compute(nullptr, 0);
@@ -1107,11 +1159,8 @@ void llama_context::sched_reserve() {
     params_mem.mem_other = nullptr;
 
     // the MoE cache keeps experts in the free cells
-    if (sched_created && moe_cache && moe_cache->elastic() >= 3 && memory && !model.no_alloc() && !cparams.training) {
-        auto * hybrid = dynamic_cast<llama_memory_hybrid *>(memory.get());
-        auto * kv     = hybrid ? hybrid->get_mem_attn() : dynamic_cast<llama_kv_cache *>(memory.get());
-        if (kv != nullptr) {
-            llama_moe_cache * cache = moe_cache.get();
+    if (llama_moe_cache * cache = moe_cache_lent(); sched_created && cache && cache->elastic() >= 3 && !model.no_alloc() && !cparams.training) {
+        for (llama_kv_cache * kv : kv_caches_lent()) {
             for (ggml_tensor * t : kv->lend_cells([this, cache, kv](uint32_t n, bool shrink) { sched_sync_family(); cache->elastic_use(kv, n, shrink); })) {
                 cache->elastic_add(kv, t);
             }
@@ -2408,6 +2457,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         gf_res_last_built = res;
     }
 
+    if (auto * cache = moe_cache_graph()) {
+        cache->trace_batch(sched_child, ubatch.n_tokens, ubatch.token, ubatch.pos);
+    }
+
     // the experts of the MoE cache in the memory of this graph go before its inputs are written
     if (auto * cache = moe_cache_elastic()) {
         // the training graphs use the compute buffer without this call
@@ -2437,6 +2490,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
         ret = status;
         return nullptr;
+    }
+
+    if (auto * cache = moe_cache_graph()) {
+        cache->graph_launched(sched_child);
     }
 
     ret = GGML_STATUS_SUCCESS;
@@ -5575,6 +5632,13 @@ float * llama_get_sampled_probs_ith(llama_context * ctx, int32_t i) {
 
 void llama_prefetch_tokens(llama_context * ctx, const llama_token * tokens, int32_t n_prev, int32_t n_tokens) {
     ctx->prefetch_tokens(tokens, n_prev, n_tokens);
+}
+
+void llama_release_spare_memory() {
+    std::lock_guard<std::mutex> lock(g_moe_cache_mutex);
+    for (llama_context * ctx : g_moe_cache_ctxs) {
+        ctx->moe_cache_release_spare();
+    }
 }
 
 const llama_token_logit * llama_get_logits_top_ith(llama_context * ctx, int32_t i, int32_t k, size_t * n) {

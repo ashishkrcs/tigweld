@@ -691,6 +691,9 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
     }
 };
 
+// the op that is launched now, for TIGWELD_POOL_LOG
+static thread_local const ggml_tensor * ggml_cuda_running = nullptr;
+
 // pool with virtual memory
 #if defined(GGML_USE_VMM)
 struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
@@ -820,6 +823,12 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
 
             // add to the pool
             pool_size += reserve_size;
+
+            static const bool pool_log = getenv("TIGWELD_POOL_LOG") != nullptr && atoi(getenv("TIGWELD_POOL_LOG")) != 0;
+            if (pool_log) {
+                GGML_LOG_INFO("%s: pool %p has %.1f MiB, %.1f MiB more for %.1f MiB of %s\n", __func__, (void *) this,
+                    pool_size/1024.0/1024.0, reserve_size/1024.0/1024.0, size/1024.0/1024.0, ggml_cuda_running != nullptr ? ggml_cuda_running->name : "?");
+            }
 
             //printf("cuda pool[%d]: size increased to %llu MB (reserved %llu MB)\n",
             //       device, (unsigned long long) (pool_size/1024/1024),
@@ -1969,6 +1978,7 @@ ggml_backend_buffer_type_t ggml_backend_cuda_host_buffer_type() {
 //}
 
 static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct ggml_tensor * dst) {
+    ggml_cuda_running = dst;
     switch (dst->op) {
         case GGML_OP_ARGMAX:
             ggml_cuda_argmax(ctx, dst);

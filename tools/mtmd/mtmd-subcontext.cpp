@@ -9,6 +9,8 @@
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
 
+#include "../src/llama-ext.h"
+
 #include <algorithm>
 #include <cfloat>
 #include <cinttypes>
@@ -836,6 +838,8 @@ bool mtmd_subcontext::encode_batch(int n_threads, const mtmd_image_f32_batch * i
         mtmd_backends & backends;
         ~release_guard() { backends.release_device(); } // the output is copied
     } guard { backends };
+
+    llama_release_spare_memory();
 
     // a failed allocation within a device op aborts, so check first
     // for the input of the ops (36 MiB) and for other programs, an allocation can fail with 90 MiB free
