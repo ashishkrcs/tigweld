@@ -363,7 +363,7 @@ int ggml_cuda_try_fuse_attn_front(ggml_backend_cuda_context * cuda_ctx, ggml_cgr
     return m.end - i;
 }
 
-// Puts the 5 matmuls that read the input of the layer next to each other: Q first, the other 4 are a part of the kernel.
+// Puts the 5 matmuls that read the input of the layer next to each other: Q first, the other 4 are a part of the kernel if all of them are BF16.
 // No checks of the batch size, graph_optimize must give the same node order for every ubatch size.
 static void attn_front_gather(ggml_cgraph * cgraph, const int i) {
     const ggml_tensor * key = cgraph->nodes[i];
@@ -379,7 +379,7 @@ static void attn_front_gather(ggml_cgraph * cgraph, const int i) {
     if (!found) {
         return;
     }
-    std::vector<ggml_tensor *> nodes; // Q, then the others
+    std::vector<ggml_tensor *> nodes; // the matmuls with other types, then BF16, then the other nodes
     std::vector<ggml_tensor *> bf16;
     int last = i;
     for (int j = i; j < cgraph->n_nodes && j < i + 128; ++j) {
@@ -389,7 +389,7 @@ static void attn_front_gather(ggml_cgraph * cgraph, const int i) {
             last = j;
         }
     }
-    if (nodes.size() != 1 || bf16.size() != 4) {
+    if (nodes.size() + bf16.size() != 5) {
         return;
     }
     nodes.insert(nodes.end(), bf16.begin(), bf16.end());
