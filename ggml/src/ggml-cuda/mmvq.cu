@@ -11,7 +11,6 @@
 #include "unary.cuh"
 #include "vecdotq.cuh"
 #include "mmvq-few.cuh"
-#include "mmvq-front.cuh"
 #include "mmvq-moe.cuh"
 
 #include <algorithm>
@@ -1850,26 +1849,6 @@ static void mul_mat_vec_q_few_launch(
     // a block loads src1 once for its rows, but it needs enough blocks to fill the device
     const int rows_per_set = std::max(nr*32/lanes, nrows >= 4096 ? 16 : nwarps == 8 || nrows >= 2048 ? 8 : 4);
     const int rows_per_block = rows_per_set*nsets;
-
-    // TIGWELD_MMVQ_FRONT: one block per SM, bit 0 for rows of 4096 values, bit 1 for rows of 2048 values
-    if constexpr (type == GGML_TYPE_Q8_0 && ncols >= 2 && ncols <= 4 && (nwarps == 2 || nwarps == 4)) {
-        static const int front = [] {
-            const char * env = getenv("TIGWELD_MMVQ_FRONT");
-            return env != nullptr ? atoi(env) : 0;
-        }();
-        if (list == nullptr && (front & (nwarps == 4 ? 1 : 2))) {
-            constexpr int threads = 512;
-            constexpr int n_rows_block = threads/(lanes*nwarps); // rows side by side in a block
-            const int nblk = std::min(ggml_cuda_info().devices[ggml_cuda_get_device()].nsm, (nrows + n_rows_block - 1)/n_rows_block);
-            const int nk   = (nrows + nblk*n_rows_block - 1)/(nblk*n_rows_block);
-            const size_t smem = sizeof(float)*n_rows_block*nwarps*nk*mmvq_few_pow2(ncols);
-            if (smem <= 32*1024) {
-                ggml_cuda_kernel_launch(mul_mat_vec_q8_front<ncols, lanes, nwarps, 4, threads>, ggml_cuda_kernel_launch_params(dim3(nblk), dim3(threads), smem, stream),
-                    (const char *) vx, (const block_q8_1 *) vy, (float *) dst, nrows, (uint32_t) row_size, (uint32_t) stride_col_y, (uint32_t) stride_col_dst);
-                return;
-            }
-        }
-    }
 
     const dim3 block_nums((nrows + rows_per_block - 1)/rows_per_block, 1, 1);
     const dim3 block_dims(32, nwarps*nsets, 1);

@@ -1299,21 +1299,6 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
     return sel;
 }
 
-// the CUDA backend runs independent kernels side by side (see graph-dag.cuh): build them so that they do not reuse the memory of each other
-static bool qwen4exp_graph_dag() {
-    static const bool res = [] {
-        const char * env = getenv("TIGWELD_GRAPH_DAG");
-        return env != nullptr && (atoi(env) & 1) != 0;
-    }();
-    return res;
-}
-
-// the CUDA backend can run the front of an attention layer as one kernel (see attn-front.cuh), that kernel needs the usual order of the nodes
-static bool qwen4exp_graph_dag_attn() {
-    static const bool fuse = getenv("TIGWELD_ATTN_FUSE") != nullptr && atoi(getenv("TIGWELD_ATTN_FUSE")) != 0;
-    return qwen4exp_graph_dag() && !fuse;
-}
-
 // Dense GQA self-attention over the cells that the QSA mask keeps.
 ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
         llm_graph_input_attn_kv * inp,
@@ -1339,10 +1324,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
     // these nodes are added to the graph together so that they are not reordered
     // by doing so, the number of splits in the graph is reduced
     // expand k later to enable rope fusion which directly writes into k-v cache
-    const bool q_last = qwen4exp_graph_dag_attn();
-    if (!q_last) {
-        ggml_build_forward_expand(gf, q_cur);
-    }
+    ggml_build_forward_expand(gf, q_cur);
     ggml_build_forward_expand(gf, v_cur);
     ggml_build_forward_expand(gf, k_cur);
 
@@ -1355,15 +1337,6 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
 
         ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, k_cur, k_idxs, il));
         ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il));
-    }
-
-    if (q_last) {
-        // K, V and the selection do not wait for the tensors of Q
-        if (sel_rows) {
-            ggml_build_forward_expand(gf, sel_rows);
-        }
-        ggml_build_forward_expand(gf, sel);
-        ggml_build_forward_expand(gf, q_cur);
     }
 
     ggml_tensor * q = q_cur;
@@ -1419,18 +1392,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     // indexer reads the same block input as q/k/v; no cache or no ratio means dense
     const bool qsa = inp_kpool != nullptr && hparams.dsv4_compress_ratios[il] > 0;
 
-    // the matmul of Q first: its result is allocated before the tensors of the indexer, which can then run beside it
-    const bool q_first = qwen4exp_graph_dag_attn();
-
     ggml_tensor * sel_rows = nullptr;
     ggml_tensor * sel = nullptr;
-    const auto build_sel = [&]() {
-        if (qsa) {
-            sel = mctx_hyb ? build_qsa_sel(mctx_hyb, inp_kpool, cur, inp_pos, &sel_rows, il) : build_qsa_sel_no_mem(inp_kpool, cur, inp_pos, il);
-        }
-    };
-    if (!q_first) {
-        build_sel();
+    if (qsa) {
+        sel = mctx_hyb ? build_qsa_sel(mctx_hyb, inp_kpool, cur, inp_pos, &sel_rows, il) : build_qsa_sel_no_mem(inp_kpool, cur, inp_pos, il);
     }
 
     // Each query head packs the query and gate together.
@@ -1442,11 +1407,6 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     cb(Qcur_full, "Qcur_full", il);
     cb(Kcur, "Kcur", il);
     cb(Vcur, "Vcur", il);
-
-    if (q_first) {
-        ggml_build_forward_expand(gf, Qcur_full);
-        build_sel();
-    }
 
     ggml_tensor * Qcur = ggml_view_3d(ctx0, Qcur_full, n_embd_head, n_head, n_tokens,
         ggml_element_size(Qcur_full) * n_embd_head * 2,
@@ -1540,12 +1500,6 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
         // beta and alpha read the same input: one matmul, then the beta rows and the alpha rows
         ggml_tensor * ba = build_lora_mm(model.layers[il].ssm_beta_alpha_cat, cur);
         cb(ba, "beta_alpha", il);
-        // the CUDA backend can run the layer as one kernel, for that the matmul stays where its result is read
-        static const bool gdn_fuse = getenv("TIGWELD_GDN_FUSE") != nullptr && atoi(getenv("TIGWELD_GDN_FUSE")) != 0;
-        if (qwen4exp_graph_dag() && !gdn_fuse) {
-            ggml_build_forward_expand(gf, qkv_mixed);
-            ggml_build_forward_expand(gf, ba);
-        }
 
         beta  = ggml_view_4d(ctx0, ba, 1, num_v_heads, n_seq_tokens, n_seqs,
                 ggml_element_size(ba), ba->nb[1], ba->nb[1] * n_seq_tokens, 0);
