@@ -707,7 +707,8 @@ llama_context::llama_context(
 
 // a thread waits for the disk, so one token does not hold up the next one
 struct llama_context::rows_reader {
-    static constexpr int n_threads = 4;
+    static constexpr int    n_threads  = 4;
+    static constexpr size_t n_jobs_max = 64;
 
     struct job {
         std::vector<llama_token> tokens;
@@ -724,8 +725,12 @@ struct llama_context::rows_reader {
     std::vector<std::thread> threads;
 
     rows_reader(const llama_model & model) : model(model) {
-        for (int i = 0; i < n_threads; ++i) {
-            threads.emplace_back([this] { run(); });
+        try {
+            for (int i = 0; i < n_threads; ++i) {
+                threads.emplace_back([this] { run(); });
+            }
+        } catch (const std::system_error & e) {
+            LLAMA_LOG_WARN("%s: %zu of %d threads: %s\n", __func__, threads.size(), n_threads, e.what());
         }
     }
 
@@ -743,6 +748,9 @@ struct llama_context::rows_reader {
     void push(const llama_token * tokens, int32_t n_prev, int32_t n_tokens) {
         {
             std::lock_guard<std::mutex> lock(mutex);
+            if (jobs.size() >= n_jobs_max) {
+                jobs.pop_front(); // the target has read these rows itself by now
+            }
             jobs.push_back({ std::vector<llama_token>(tokens, tokens + n_prev + n_tokens), n_prev });
         }
         cv.notify_one();
@@ -1129,12 +1137,16 @@ void llama_context::moe_cache_release_spare() {
 
 void llama_context::moe_cache_elastic_drop() {
     if (auto * cache = moe_cache_elastic()) {
-        cache->elastic_compute(nullptr, 0);
+        cache->elastic_compute(nullptr, 0, sched_child);
         sched_plan_large = true;
     }
 }
 
 void llama_context::sched_sync_family() {
+    // some CUDA kernels need all their blocks on the device at once, two of them on two streams can wait for each other forever
+    if (ctx_parent != nullptr && !sched_child && ctx_parent->sched) {
+        ggml_backend_sched_synchronize(ctx_parent->sched.get());
+    }
     llama_context * root = sched_child ? ctx_parent : this;
     if (root != this) {
         ggml_backend_sched_synchronize(root->sched.get());
@@ -1226,7 +1238,14 @@ void llama_context::sched_reserve() {
     // the MoE cache keeps experts in the free cells
     if (llama_moe_cache * cache = moe_cache_lent(); sched_created && cache && cache->elastic() >= 3 && !model.no_alloc() && !cparams.training) {
         for (llama_kv_cache * kv : kv_caches_lent()) {
-            for (ggml_tensor * t : kv->lend_cells([this, cache, kv](uint32_t n, bool shrink) { sched_sync_family(); cache->elastic_use(kv, n, shrink); })) {
+            const auto use = [this, cache, kv](uint32_t n, bool shrink) {
+                sched_sync_family();
+                if (sched_child) {
+                    ggml_backend_sched_synchronize(sched.get());
+                }
+                cache->elastic_use(kv, n, shrink);
+            };
+            for (ggml_tensor * t : kv->lend_cells(use)) {
                 cache->elastic_add(kv, t);
             }
         }
@@ -2528,8 +2547,12 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
     // the experts of the MoE cache in the memory of this graph go before its inputs are written
     if (auto * cache = moe_cache_elastic()) {
+        if (sched_child) {
+            // the cache waits only for the queue of the main context
+            ggml_backend_sched_synchronize(sched.get());
+        }
         // the training graphs use the compute buffer without this call
-        cache->elastic_compute(arena.range.base != nullptr && !cparams.training ? &arena.range : nullptr, ubatch.n_tokens);
+        cache->elastic_compute(arena.range.base != nullptr && !cparams.training ? &arena.range : nullptr, ubatch.n_tokens, sched_child);
         if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && !sched_child && !cparams.training) {
             cache->stream_begin(ubatch.n_tokens);
         }
@@ -3928,6 +3951,11 @@ ggml_status llama_context::graph_compute(
         LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_async failed with error %d\n", __func__, status);
     }
     llama_moe_cache::graph_end();
+
+    if (ctx_parent != nullptr && !sched_child) {
+        // the parent does not know this context, so it cannot wait for it (see sched_sync_family)
+        ggml_backend_sched_synchronize(sched);
+    }
 
     // stop polling while the other backends wrap up
     if (tp != nullptr && pause_fn != nullptr && ggml_backend_sched_get_n_splits(sched) > 1) {

@@ -981,11 +981,14 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     inp->pool_cells = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_pool);
     inp->pool_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, n_pool);
     // TIGWELD_POOL_RANGE=1: large batches take the interval of the visible blocks in place of a mask with 2 bytes per block and token
+    // only the prompt kernel of the indexer reads the intervals (TIGWELD_PP=1 or bit 64), else the backend makes the full mask in device memory
     static const bool pool_range = [] {
-        const char * e = getenv("TIGWELD_POOL_RANGE");
-        return e != nullptr && atoi(e) != 0;
+        const char * e  = getenv("TIGWELD_POOL_RANGE");
+        const char * pp = getenv("TIGWELD_PP");
+        const int parts = pp != nullptr ? atoi(pp) : 0;
+        return e != nullptr && atoi(e) != 0 && (parts == 1 || (parts & 64) != 0);
     }();
-    inp->pool_mask = pool_range && n_tokens > 64 ? ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, 2, n_tokens) : ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_pool, n_tokens);
+    inp->pool_mask = pool_range && n_tokens > 64 && mctx_idx->type_k() == GGML_TYPE_Q8_0 ? ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, 2, n_tokens) : ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_pool, n_tokens);
     inp->tail_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool - 1, n_tokens);
     ggml_set_input(inp->pool_cells);
     ggml_set_input(inp->pool_idxs);

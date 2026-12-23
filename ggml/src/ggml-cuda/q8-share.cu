@@ -691,6 +691,13 @@ static bool moe_router_match(const ggml_cgraph * cgraph, const int i, moe_router
     if (k < n_ops || ids == nullptr) {
         return false;
     }
+    for (int j = 0; j < n_outs; ++j) {
+        // the kernel writes only the first ids of each row
+        const ggml_tensor * node = cgraph->nodes[outs[j]];
+        if (node->view_src == nd[2] && (node->view_offs != 0 || node->ne[0] > ids->ne[0])) {
+            return false;
+        }
+    }
 
     const ggml_tensor * probs = nd[1];
     const ggml_tensor * sort  = nd[2];
@@ -740,6 +747,9 @@ static int moe_router_try(ggml_backend_cuda_context & ctx, const ggml_cgraph * c
                 (int64_t) ggml_get_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_NROWS)*ggml_get_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_NE0) != ggml_nelements(m.x)) {
             return 0;
         }
+    }
+    if (m.next != nullptr && ggml_cuda_tensors_overlap(m.next, m.ids)) {
+        return 0;
     }
     for (const ggml_tensor * t : { m.ids, m.weights, m.next, m.cont }) {
         if (t != nullptr && (ggml_cuda_tensors_overlap(t, m.x) || (scratch != nullptr && t != m.cont && ggml_cuda_tensors_overlap(t, scratch)))) {

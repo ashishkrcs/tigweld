@@ -111,6 +111,10 @@ bool ggml_cuda_pp_mul_mat_float(ggml_backend_cuda_context & ctx, const ggml_tens
     d.rs   = src0->nb[1];
     d.xs   = src1->nb[1]/sizeof(float);
     d.ds   = dst->nb[1]/sizeof(float);
+    // the activations are rounded to FP16, that is only measured for the weights of the language model
+    if (src0->op != GGML_OP_NONE || strncmp(src0->name, "v.", 2) == 0 || strncmp(src0->name, "mm.", 3) == 0) {
+        return false;
+    }
     // a small matmul does not fill the GPU. For a large matrix a few columns are enough, the usual path makes an F32 copy of BF16 weights for more than 8
     if (!ggml_cuda_pp_enabled(GGML_CUDA_PP_FMM, INT64_MAX) || (src0->type != GGML_TYPE_BF16 && src0->type != GGML_TYPE_F32) || d.cols <= 8 || d.k*d.rows*d.cols < 100000000 ||
             !ggml_is_matrix(src0) || !ggml_is_contiguous(src0) || !ggml_cuda_is_aligned(src0, 16) || d.k % 32 != 0 || d.k < 256 || d.rows % 64 != 0 ||

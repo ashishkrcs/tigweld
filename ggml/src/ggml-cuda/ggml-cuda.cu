@@ -3178,6 +3178,7 @@ static void ggml_cuda_free_nodes_first(ggml_cgraph * cgraph) {
     std::vector<ggml_tensor *> first;
     std::vector<ggml_tensor *> last;
     std::unordered_set<const ggml_tensor *> late;
+    std::unordered_set<const ggml_tensor *> written; // the late nodes write into these
     for (int i = 0; i < cgraph->n_nodes; ++i) {
         ggml_tensor * node = cgraph->nodes[i];
         bool is_late = node == lookup || (node->view_src != nullptr && late.count(node->view_src) > 0);
@@ -3187,7 +3188,16 @@ static void ggml_cuda_free_nodes_first(ggml_cgraph * cgraph) {
         if (is_late) {
             late.insert(node);
             last.push_back(node);
+            if (node->view_src != nullptr && !ggml_cuda_is_view_or_noop(node)) {
+                written.insert(node->view_src);
+            }
             continue;
+        }
+        for (int j = 0; j < GGML_MAX_SRC; ++j) {
+            const ggml_tensor * src = node->src[j];
+            if (src != nullptr && written.count(src->view_src != nullptr ? src->view_src : src) > 0) {
+                return; // it needs the new values
+            }
         }
         switch (node->op) {
             case GGML_OP_MUL_MAT:

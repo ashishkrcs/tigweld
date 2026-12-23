@@ -2906,6 +2906,10 @@ struct common_pinned_pool {
     static constexpr size_t max_size   = 256*1024*1024;
     static constexpr int    n_free_max = 3;
 
+    // the device cannot swap this memory, so the sum has a limit: TIGWELD_PIN_STATE=<MiB>, 1: the default
+    size_t total_max = 1024ull*1024*1024;
+    size_t total     = 0;
+
     struct block {
         ggml_backend_buffer_t buf;
         void *                base;
@@ -2919,8 +2923,11 @@ struct common_pinned_pool {
 
     common_pinned_pool() {
         const char * env = getenv("TIGWELD_PIN_STATE");
-        if (env == nullptr || atoi(env) == 0) {
+        if (env == nullptr || atoi(env) <= 0) {
             return;
+        }
+        if (atoi(env) > 1) {
+            total_max = (size_t) atoi(env)*1024*1024;
         }
         for (size_t i = 0; i < ggml_backend_dev_count() && buft == nullptr; ++i) {
             ggml_backend_dev_t dev = ggml_backend_dev_get(i);
@@ -2940,15 +2947,33 @@ struct common_pinned_pool {
             }
         }
         if (best == nullptr) {
+            while (total + size > total_max && drop_free()) {
+            }
+            if (total + size > total_max) {
+                return nullptr;
+            }
             ggml_backend_buffer_t buf = ggml_backend_buft_alloc_buffer(buft, size);
             if (buf == nullptr) {
                 return nullptr;
             }
             blocks.push_back({ buf, ggml_backend_buffer_get_base(buf), size, false });
+            total += size;
             best = &blocks.back();
         }
         best->used = true;
         return best->base;
+    }
+
+    // the oldest free block goes, its size may no longer be in use
+    bool drop_free() {
+        const auto old = std::find_if(blocks.begin(), blocks.end(), [](const block & cur) { return !cur.used; });
+        if (old == blocks.end()) {
+            return false;
+        }
+        total -= old->size;
+        ggml_backend_buffer_free(old->buf);
+        blocks.erase(old);
+        return true;
     }
 
     bool free(void * ptr) {
@@ -2962,10 +2987,7 @@ struct common_pinned_pool {
 
         const auto n_free = std::count_if(blocks.begin(), blocks.end(), [](const block & cur) { return !cur.used; });
         if (n_free > n_free_max) {
-            // the oldest free block goes, its size may no longer be in use
-            const auto old = std::find_if(blocks.begin(), blocks.end(), [](const block & cur) { return !cur.used; });
-            ggml_backend_buffer_free(old->buf);
-            blocks.erase(old);
+            drop_free();
         }
         return true;
     }

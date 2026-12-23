@@ -176,7 +176,11 @@ public:
     void spare_release();
 
     // the compute buffer for a graph of n_tokens tokens that is about to run, nullptr before the buffer can be allocated again
-    void elastic_compute(const ggml_gallocr_graph_range * range, uint32_t n_tokens);
+    // draft: the graph runs on the queue of the draft context
+    void elastic_compute(const ggml_gallocr_graph_range * range, uint32_t n_tokens, bool draft);
+
+    // upload the first layers for the graph of an ubatch of n_tokens tokens that starts now, if it streams its experts (see TIGWELD_STREAM)
+    void stream_begin(uint32_t n_tokens);
 
 private:
     struct impl;

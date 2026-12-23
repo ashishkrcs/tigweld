@@ -1276,6 +1276,7 @@ struct llama_moe_cache::impl {
         size_t  keep  = 200ull*1024*1024; // TIGWELD_SPARE_KEEP_MIB: memory that stays free
         int64_t next  = 0;                // the small ubatch that tries again
         std::vector<spare_part> parts;
+        uint64_t max_work[2] = {};        // largest tokens x cells of a large ubatch, of the main and the draft context
         int32_t n_take = 0;
         int32_t n_back = 0;
         int64_t n_look = 0;               // questions for the free memory, and their time
@@ -3055,8 +3056,22 @@ struct llama_moe_cache::impl {
         elastic_count();
     }
 
+    // a large ubatch with more tokens x cells than all before it needs more temporary memory in the ops, the backend keeps that memory
+    bool spare_grows(uint32_t n_tokens, bool draft) {
+        size_t n_cells = 1;
+        for (const region & r : el.regions) {
+            n_cells = std::max(n_cells, r.mark/r.row);
+        }
+        const uint64_t work = (uint64_t) n_tokens*n_cells;
+        if (work <= spare.max_work[draft]) {
+            return false;
+        }
+        spare.max_work[draft] = work;
+        return true;
+    }
+
     // streams: the graph reads its experts from the ring
-    void elastic_compute(const ggml_gallocr_graph_range * range, bool small, bool streams) {
+    void elastic_compute(const ggml_gallocr_graph_range * range, uint32_t n_tokens, bool small, bool streams, bool draft) {
         if (!streams) {
             stream_end();
         }
@@ -3092,8 +3107,9 @@ struct llama_moe_cache::impl {
             elastic_place();
         }
         // the temporary memory of the ops can grow, and other programs need some too
+        const bool grows = !small && spare.size > 0 && spare_grows(n_tokens, draft);
         if ((!small || el.n_small % 64 == 0) && spare_active()) {
-            spare_release(3*spare.keep/4);
+            spare_release(grows ? SIZE_MAX : 3*spare.keep/4);
         }
         if (small) {
             spare_take();
@@ -5314,8 +5330,8 @@ void llama_moe_cache::elastic_use(const void * owner, uint32_t n_rows, bool shri
     pimpl->elastic_use(owner, n_rows, shrink);
 }
 
-void llama_moe_cache::elastic_compute(const ggml_gallocr_graph_range * range, uint32_t n_tokens) {
-    pimpl->elastic_compute(range, elastic_small(n_tokens), !pimpl->stream.items.empty() && n_tokens > impl::max_lookup());
+void llama_moe_cache::elastic_compute(const ggml_gallocr_graph_range * range, uint32_t n_tokens, bool draft) {
+    pimpl->elastic_compute(range, n_tokens, elastic_small(n_tokens), !pimpl->stream.items.empty() && n_tokens > impl::max_lookup(), draft);
 }
 
 void llama_moe_cache::stream_begin(uint32_t n_tokens) {
