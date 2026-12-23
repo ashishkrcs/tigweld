@@ -3,6 +3,7 @@
 // CUDA graph capture and concurrent stream state, only needed by ggml-cuda.cu and fusion.cu
 
 #include "common-context.cuh"
+#include "early-get.cuh"
 
 #include <algorithm>
 #include <unordered_map>
@@ -62,6 +63,8 @@ struct ggml_cuda_graph {
         void *   extra_data;
     };
     std::vector<node_properties> node_props;
+
+    ggml_cuda_early_router early; // TIGWELD_EARLY_GET: the router in the captured graph
 
     bool is_enabled() const {
         static const bool disable_cuda_graphs_due_to_env = (getenv("GGML_CUDA_DISABLE_GRAPHS") != nullptr);

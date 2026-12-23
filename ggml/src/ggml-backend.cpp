@@ -841,6 +841,35 @@ enum ggml_status ggml_backend_graph_compute_first(ggml_backend_t backend, struct
     return ggml_backend_graph_compute_async(backend, &first);
 }
 
+static bool ggml_backend_early_get(void) {
+    static const bool enabled = [] {
+        const char * env = getenv("TIGWELD_EARLY_GET");
+        return env != NULL && atoi(env) != 0;
+    }();
+    return enabled;
+}
+
+bool ggml_backend_tensor_get_early(ggml_backend_t backend, const struct ggml_tensor * tensor, void * data, size_t size) {
+    if (!ggml_backend_early_get()) {
+        return false;
+    }
+    typedef bool (*ggml_backend_tensor_get_early_t)(ggml_backend_t backend, const struct ggml_tensor * tensor, void * data, size_t size);
+    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+    auto * fn = (ggml_backend_tensor_get_early_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_tensor_get_early");
+    return fn != NULL && fn(backend, tensor, data, size);
+}
+
+void ggml_backend_wait_early(ggml_backend_t backend) {
+    if (!ggml_backend_early_get()) {
+        return;
+    }
+    typedef void (*ggml_backend_wait_early_t)(ggml_backend_t backend);
+    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+    if (auto * fn = (ggml_backend_wait_early_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_wait_early")) {
+        fn(backend);
+    }
+}
+
 bool ggml_backend_supports_op(ggml_backend_t backend, const struct ggml_tensor * op) {
     GGML_ASSERT(backend);
     return ggml_backend_dev_supports_op(backend->device, op);
@@ -2291,6 +2320,7 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
         for (int i = 0; i < sched->n_prefetched; i++) {
             if (sched->prefetched[i] == input) {
                 ggml_backend_event_synchronize(sched->prefetch_events[sched->prefetch_backend_id]);
+                ggml_backend_wait_early(sched->backends[sched->prefetch_backend_id]);
                 // the event was recorded after the copies that read host memory
                 if (sched->host_read_backend_id == sched->prefetch_backend_id) {
                     sched->host_read_backend_id = -1;
@@ -2403,7 +2433,9 @@ static void ggml_backend_sched_prefetch_inputs(ggml_backend_sched_t sched, int s
             return;
         }
 
-        ggml_backend_tensor_get_async(backend, input, input_cpy->data, 0, ggml_nbytes(input));
+        if (!ggml_backend_tensor_get_early(backend, input, input_cpy->data, ggml_nbytes(input))) {
+            ggml_backend_tensor_get_async(backend, input, input_cpy->data, 0, ggml_nbytes(input));
+        }
         sched->prefetched[sched->n_prefetched++] = input;
     }
 
