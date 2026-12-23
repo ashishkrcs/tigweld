@@ -832,6 +832,24 @@ void server_tokens::keep_first(size_t n) {
     tokens.resize(n);
 }
 
+void server_tokens::replace_text(size_t i0, size_t i1, const llama_tokens & text_tokens) {
+    GGML_ASSERT(i0 <= i1 && i1 <= tokens.size());
+    for (size_t i = i0; i < i1; i++) {
+        GGML_ASSERT(tokens[i] != LLAMA_TOKEN_NULL);
+    }
+
+    tokens.erase(tokens.begin() + i0, tokens.begin() + i1);
+    tokens.insert(tokens.begin() + i0, text_tokens.begin(), text_tokens.end());
+
+    if (i1 - i0 != text_tokens.size()) {
+        std::map<size_t, mtmd::input_chunk_ptr> moved;
+        for (auto & [idx, chunk] : map_idx_to_media) {
+            moved[idx < i1 ? idx : idx - (i1 - i0) + text_tokens.size()] = std::move(chunk);
+        }
+        map_idx_to_media = std::move(moved);
+    }
+}
+
 std::string server_tokens::detokenize(const llama_context * ctx, bool special) const {
     llama_tokens text_tokens;
     text_tokens.reserve(tokens.size());
@@ -968,6 +986,180 @@ server_tokens server_tokens::clone() const {
         res.map_idx_to_media[idx] = mtmd::input_chunk_ptr(mtmd_input_chunk_copy(chunk.get()));
     }
     return res;
+}
+
+//
+// server_token_splits
+//
+
+static uint64_t hash_add_token(uint64_t h, llama_token tok) {
+    h = (h ^ (uint32_t) tok) * 0x9E3779B97F4A7C15ull;
+    return h ^ (h >> 32);
+}
+
+static bool is_border(llama_token tok, const server_token_splits::vocab_fns & fns) {
+    return tok == LLAMA_TOKEN_NULL || fns.is_special(tok);
+}
+
+static bool same_text(const llama_tokens & a, const llama_tokens & b, const server_token_splits::vocab_fns & fns) {
+    std::string text_a;
+    std::string text_b;
+    for (const auto tok : a) {
+        text_a += fns.to_text(tok);
+    }
+    for (const auto tok : b) {
+        text_b += fns.to_text(tok);
+    }
+    return text_a == text_b;
+}
+
+server_token_splits::vocab_fns server_token_splits::get_fns(const llama_vocab * vocab) {
+    vocab_fns res;
+    res.is_special = [vocab](llama_token tok) {
+        return (llama_vocab_get_attr(vocab, tok) & (LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_USER_DEFINED)) != 0;
+    };
+    res.is_eog = [vocab](llama_token tok) {
+        return llama_vocab_is_eog(vocab, tok);
+    };
+    res.to_text = [vocab](llama_token tok) {
+        return common_token_to_piece(vocab, tok, true);
+    };
+    return res;
+}
+
+void server_token_splits::learn(const server_tokens & tokens, size_t i_gen, bool is_complete, const vocab_fns & fns) {
+    // the text of the template in front of the reply is a part of its first piece
+    size_t i_piece = std::min(i_gen, tokens.size());
+    while (i_piece > 0 && !is_border(tokens[i_piece - 1], fns)) {
+        i_piece--;
+    }
+
+    add(tokens, i_piece, i_gen, is_complete, fns);
+}
+
+void server_token_splits::learn_chat(const server_tokens & tokens, const vocab_fns & fns) {
+    add(tokens, 0, tokens.size(), false, fns);
+}
+
+// i_piece: start of the first piece
+void server_token_splits::add(const server_tokens & tokens, size_t i_piece, size_t i_gen, bool is_complete, const vocab_fns & fns) {
+    uint64_t h = 0;
+    for (size_t i = 0; i < i_piece; i++) {
+        h = hash_add_token(h, tokens[i]);
+    }
+
+    std::lock_guard<std::mutex> lock(mutex);
+
+    for (bool is_end = false; !is_end;) {
+        llama_tokens piece;
+        size_t i = i_piece;
+        while (i < tokens.size() && !is_border(tokens[i], fns)) {
+            piece.push_back(tokens[i++]);
+        }
+
+        // accepted drafts can stand behind the end of the reply
+        is_end = i == tokens.size() || (i >= i_gen && tokens[i] != LLAMA_TOKEN_NULL && fns.is_eog(tokens[i]));
+
+        if (!piece.empty() && (i < tokens.size() || is_complete)) {
+            auto & cur = pieces[h];
+            if (cur.empty()) {
+                order.push_back(h);
+            }
+            n_tokens += piece.size() - cur.size();
+            cur = piece;
+        }
+
+        if (!is_end) {
+            for (const auto tok : piece) {
+                h = hash_add_token(h, tok);
+            }
+            h = hash_add_token(h, tokens[i]);
+            i_piece = i + 1;
+        }
+    }
+
+    while (n_tokens > n_tokens_max) {
+        const auto it = pieces.find(order.front());
+        n_tokens -= it->second.size();
+        pieces.erase(it);
+        order.pop_front();
+    }
+}
+
+size_t server_token_splits::apply(server_tokens & tokens, const vocab_fns & fns) const {
+    std::lock_guard<std::mutex> lock(mutex);
+
+    if (pieces.empty()) {
+        return 0;
+    }
+
+    size_t res = 0;
+    uint64_t h = 0;
+    for (size_t i = 0; i < tokens.size();) {
+        llama_tokens piece;
+        size_t i_end = i;
+        while (i_end < tokens.size() && !is_border(tokens[i_end], fns)) {
+            piece.push_back(tokens[i_end++]);
+        }
+
+        if (const auto it = pieces.find(h); it != pieces.end() && it->second != piece && same_text(it->second, piece, fns)) {
+            tokens.replace_text(i, i_end, it->second);
+            piece = it->second;
+            i_end = i + piece.size();
+            res++;
+        }
+
+        for (const auto tok : piece) {
+            h = hash_add_token(h, tok);
+        }
+        if (i_end < tokens.size()) {
+            h = hash_add_token(h, tokens[i_end]);
+        }
+        i = i_end + 1;
+    }
+
+    return res;
+}
+
+size_t server_token_splits::size() const {
+    std::lock_guard<std::mutex> lock(mutex);
+    return pieces.size();
+}
+
+//
+// server_loop_guard
+//
+
+bool server_loop_guard::push(llama_token tok) {
+    run.push_back(tok);
+    if (run.size() > n_run) {
+        run.pop_front();
+    }
+
+    bool is_repeated = false;
+    if (run.size() == n_run) {
+        uint64_t h = 0;
+        for (const auto cur : run) {
+            h = hash_add_token(h, cur);
+        }
+        is_repeated = !seen.insert(h).second;
+    }
+
+    repeated.push_back(is_repeated);
+    n_repeated += is_repeated;
+    if (repeated.size() > n_window) {
+        n_repeated -= repeated.front();
+        repeated.pop_front();
+    }
+
+    return n_repeated >= n_min;
+}
+
+void server_loop_guard::clear() {
+    run.clear();
+    seen.clear();
+    repeated.clear();
+    n_repeated = 0;
 }
 
 //

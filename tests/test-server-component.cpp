@@ -564,6 +564,175 @@ static void test_server_prompt_cache_disk(testing & t) {
     fs::remove_all(dir);
 }
 
+// server_token_splits: toy vocabulary, 0 to 25 = one letter, 100 + 26*i + j = two letters, from 10000 on = special tokens
+static void test_server_token_splits(testing & t) {
+    const llama_token think = 10000, end = 10001, start = 10002;
+
+    server_token_splits::vocab_fns fns;
+    fns.is_special = [](llama_token tok) { return tok >= 10000; };
+    fns.is_eog     = [&](llama_token tok) { return tok == end; };
+    fns.to_text    = [](llama_token tok) {
+        std::string res;
+        if (tok >= 100) {
+            res += (char) ('a' + (tok - 100)/26);
+            res += (char) ('a' + (tok - 100)%26);
+        } else {
+            res += (char) ('a' + tok);
+        }
+        return res;
+    };
+
+    // the split of the tokenizer: two letters at a time
+    auto normal = [](const std::string & text) {
+        llama_tokens res;
+        size_t i = 0;
+        for (; i + 1 < text.size(); i += 2) {
+            res.push_back(100 + 26*(text[i] - 'a') + (text[i + 1] - 'a'));
+        }
+        if (i < text.size()) {
+            res.push_back(text[i] - 'a');
+        }
+        return res;
+    };
+    // the split of the model: the first letter alone
+    auto sampled = [&](const std::string & text) {
+        llama_tokens res = { text[0] - 'a' };
+        const auto rest = normal(text.substr(1));
+        res.insert(res.end(), rest.begin(), rest.end());
+        return res;
+    };
+    auto join = [](std::initializer_list<llama_tokens> parts) {
+        llama_tokens res;
+        for (const auto & part : parts) {
+            res.insert(res.end(), part.begin(), part.end());
+        }
+        return res;
+    };
+    auto applied = [&](const server_token_splits & splits, const llama_tokens & tokens) {
+        server_tokens res(tokens, false);
+        splits.apply(res, fns);
+        return res.get_tokens();
+    };
+
+    const auto user1 = join({ { start }, normal("question"), { end, start } });
+    const auto user2 = join({ { start }, normal("another"), { end, start } });
+
+    // the memory of the slot after the first and after the second reply, the end token is sampled but not in the memory
+    const auto mem1 = join({ user1, { think }, sampled("firstthought"), { think }, sampled("answer") });
+    const auto mem2 = join({ mem1, { end }, user2, { think }, sampled("secondthought"), { think }, normal("done") });
+
+    const size_t n_prompt1 = user1.size() + 1;
+    const size_t n_prompt2 = mem1.size() + 1 + user2.size() + 1;
+
+    // what the client sends back
+    const auto next1 = join({ user1, { think }, normal("firstthought"), { think }, normal("answer"), { end }, user2, { think } });
+    const auto next2 = join({ user1, { think }, normal("firstthought"), { think }, normal("answer"), { end }, user2, { think }, normal("secondthought"), { think }, normal("done"), { end }, user1 });
+
+    {
+        server_token_splits splits;
+        t.assert_true("nothing learned", applied(splits, next1) == next1);
+
+        splits.learn(server_tokens(mem1, false), n_prompt1, true, fns);
+        t.assert_true("one reply", applied(splits, next1) == join({ mem1, { end }, user2, { think } }));
+
+        splits.learn(server_tokens(mem2, false), n_prompt2, true, fns);
+        t.assert_true("two replies", applied(splits, next2) == join({ mem2, { end }, user1 }));
+
+        // the tokenizer gives the same tokens as the model, nothing to do
+        t.assert_true("already the same", applied(splits, mem2) == mem2);
+
+        // the same texts behind another start are not touched: the memory does not have them
+        const auto other = join({ { start }, normal("other"), { end } });
+        t.assert_true("other start", applied(splits, join({ other, next2 })) == join({ other, next2 }));
+
+        // the client changed the first reply: only the part before it is known
+        const auto edited = join({ user1, { think }, normal("firstthought"), { think }, normal("changed"), { end }, user2, { think }, normal("secondthought") });
+        const auto expect = join({ user1, { think }, sampled("firstthought"), { think }, normal("changed"), { end }, user2, { think }, normal("secondthought") });
+        t.assert_true("edited reply", applied(splits, edited) == expect);
+    }
+
+    {
+        // a reply that hit a limit has no known end, its last piece can go on
+        server_token_splits splits;
+        splits.learn(server_tokens(mem1, false), n_prompt1, false, fns);
+        t.assert_true("open reply", applied(splits, next1) == join({ user1, { think }, sampled("firstthought"), { think }, normal("answer"), { end }, user2, { think } }));
+    }
+
+    {
+        // accepted drafts can stand behind the end token
+        server_token_splits splits;
+        splits.learn(server_tokens(join({ mem1, { end }, sampled("junk") }), false), n_prompt1, true, fns);
+        t.assert_true("tokens behind the end", applied(splits, next1) == join({ mem1, { end }, user2, { think } }));
+        t.assert_equal("pieces", (size_t) 2, splits.size());
+    }
+
+    {
+        // a chat from the drive after a restart
+        server_token_splits splits;
+        splits.learn_chat(server_tokens(mem2, false), fns);
+        t.assert_true("saved chat", applied(splits, next2) == join({ mem2, { end }, user1 }));
+    }
+
+    {
+        // the prompt ends in the middle of a piece: the text of the template in front of the reply belongs to it
+        server_token_splits splits;
+        const auto mem = join({ user1, { think }, normal("ab"), sampled("cdefg") });
+        splits.learn(server_tokens(mem, false), user1.size() + 2, true, fns);
+        t.assert_true("template text in front", applied(splits, join({ user1, { think }, normal("abcdefg"), { end } })) == join({ mem, { end } }));
+    }
+
+    {
+        // the oldest pieces go first
+        server_token_splits splits;
+        splits.n_tokens_max = 12;
+        splits.learn(server_tokens(mem1, false), n_prompt1, true, fns); // 7 + 4 tokens
+        t.assert_equal("fits", (size_t) 2, splits.size());
+        splits.learn(server_tokens(mem2, false), n_prompt2, true, fns); // 7 + 2 tokens
+        t.assert_equal("limit", (size_t) 2, splits.size());
+        t.assert_true("old piece is gone", applied(splits, next1) == next1);
+    }
+
+    {
+        // media in front of and behind a reply: the start indexes move with the tokens
+        mtmd::input_chunks chunks(mtmd_test_create_input_chunks());
+        const mtmd_input_chunk * image = nullptr;
+        for (size_t i = 0; i < chunks.size(); i++) {
+            if (mtmd_input_chunk_get_type(chunks[i]) != MTMD_INPUT_CHUNK_TYPE_TEXT) {
+                image = chunks[i];
+            }
+        }
+        t.assert_true("test image", image != nullptr);
+        if (image != nullptr) {
+            const size_t n_image = mtmd_input_chunk_get_n_tokens(image);
+            auto make = [&](const llama_tokens & reply, bool more) {
+                server_tokens res;
+                res.has_mtmd = true;
+                res.push_back(start);
+                res.push_back(image);
+                res.push_back(think);
+                for (auto tok : reply) {
+                    res.push_back(tok);
+                }
+                if (more) {
+                    res.push_back(end);
+                    res.push_back(image);
+                    res.push_back(start);
+                }
+                return res;
+            };
+            server_token_splits splits;
+            splits.learn(make(sampled("firstthought"), false), 2 + n_image, true, fns);
+            auto cur = make(normal("firstthought"), true);
+            splits.apply(cur, fns);
+            const auto expect = make(sampled("firstthought"), true);
+            t.assert_equal("media: size", expect.size(), cur.size());
+            t.assert_equal("media: same prompt", expect.size(), cur.get_common_prefix(expect));
+            const size_t i_image = 2 + n_image + sampled("firstthought").size() + 1;
+            t.assert_true("media: second start", cur.find_next_media_chunk(2).second == i_image);
+        }
+    }
+}
+
 static void test_server_tokens(testing & t) {
     t.test("basic",         test_server_tokens_basic);
     t.test("pos",           test_server_tokens_pos);
@@ -572,6 +741,7 @@ static void test_server_tokens(testing & t) {
     t.test("serialize",     test_server_tokens_serialize);
     t.test("clone",         test_server_tokens_clone);
     t.test("get_hash", test_server_tokens_get_hash);
+    t.test("splits",        test_server_token_splits);
 }
 
 //
@@ -705,8 +875,256 @@ static void test_server_slot_sched_donor(testing & t) {
     }
 }
 
+// the client shortens a chat: the start and the end stay, a summary takes the place of the middle
+// a new prompt needs a state of the cache, and the state of the slot is saved first
+static void test_server_prompt_cache_keep(testing & t) {
+    const size_t mib = 1024*1024;
+
+    // chats with other tokens, by their first token
+    auto make_chat = [](llama_token first, size_t n_tokens) {
+        llama_tokens res(n_tokens);
+        for (size_t i = 0; i < n_tokens; i++) {
+            res[i] = first + (llama_token) i;
+        }
+        return res;
+    };
+    auto make_state = [](const llama_tokens & tokens, size_t size) {
+        server_prompt_cache_state res;
+        res.prompt.tokens = server_tokens(tokens, false);
+        res.data.main.assign(size, 1);
+        return res;
+    };
+    // first tokens of the chats in the cache, oldest first
+    auto content = [](const server_prompt_cache & cache) {
+        llama_tokens res;
+        for (const auto & state : cache.states) {
+            res.push_back(state.prompt.tokens[0]);
+        }
+        return res;
+    };
+
+    const auto chat  = make_chat(1000,  900);
+    const auto other = make_chat(5000,  100);
+    const auto side  = make_chat(7000,  200);
+
+    auto next = chat;
+    next.push_back(1);
+
+    server_prompt prompt;
+    prompt.tokens = server_tokens(side, false);
+
+    {
+        server_prompt_cache cache(4, 0);
+        cache.states.push_back(make_state(chat, 3*mib));
+
+        const auto * keep = cache.find_keep(prompt, server_tokens(next, false), {});
+        t.assert_true("the chat is needed", keep == &cache.states.front());
+        t.assert_true("no room next to it", cache.alloc(prompt, 2*mib, 0, keep) == nullptr);
+        t.assert_true("the chat stays", content(cache) == llama_tokens({ 1000 }));
+
+        t.assert_true("not protected", cache.alloc(prompt, 2*mib, 0) != nullptr);
+        t.assert_true("the chat is dropped", content(cache) == llama_tokens({ 7000 }));
+    }
+
+    {
+        server_prompt_cache cache(4, 0);
+        cache.states.push_back(make_state(chat, 2*mib));
+        cache.states.push_back(make_state(other, mib));
+
+        const auto * keep = cache.find_keep(prompt, server_tokens(next, false), {});
+        t.assert_true("a younger state makes room", cache.alloc(prompt, 2*mib, 0, keep) != nullptr);
+        t.assert_true("the chat stays, the younger one is dropped", content(cache) == llama_tokens({ 1000, 7000 }));
+    }
+
+    {
+        server_prompt_cache cache(4, 0);
+        cache.states.push_back(make_state(other, mib));
+        cache.states.push_back(make_state(chat, 2*mib));
+
+        const auto * keep = cache.find_keep(prompt, server_tokens(next, false), {});
+        t.assert_true("the oldest state makes room", cache.alloc(prompt, 2*mib, 0, keep) != nullptr);
+        t.assert_true("only the oldest one is dropped", content(cache) == llama_tokens({ 1000, 7000 }));
+    }
+
+    {
+        // the slot has the long chat, the new prompt continues a short one
+        auto next_side = side;
+        next_side.push_back(1);
+
+        server_prompt_cache cache(4, 0);
+        cache.states.push_back(make_state(side, 2*mib));
+        prompt.tokens = server_tokens(chat, false);
+
+        const auto * keep = cache.find_keep(prompt, server_tokens(next_side, false), {});
+        t.assert_true("a shorter state is not protected", keep == nullptr);
+        t.assert_true("the long chat is saved", cache.alloc(prompt, 3*mib, 0, keep) != nullptr);
+        t.assert_true("only the long chat is left", content(cache) == llama_tokens({ 1000 }));
+        t.assert_true("nothing is needed", cache.find_keep(prompt, server_tokens(other, false), {}) == nullptr);
+    }
+}
+
+static void test_server_loop_guard(testing & t) {
+    std::mt19937 rng(1);
+    auto make_tokens = [&](size_t n) {
+        llama_tokens res(n);
+        for (auto & tok : res) {
+            tok = rng() % 50000;
+        }
+        return res;
+    };
+
+    // number of tokens until the guard finds a loop, -1 if it does not
+    auto find = [](server_loop_guard & guard, const llama_tokens & tokens) {
+        for (size_t i = 0; i < tokens.size(); i++) {
+            if (guard.push(tokens[i])) {
+                return (int) i + 1;
+            }
+        }
+        return -1;
+    };
+    auto repeat = [](const llama_tokens & tokens, size_t n) {
+        llama_tokens res(n);
+        for (size_t i = 0; i < n; i++) {
+            res[i] = tokens[i % tokens.size()];
+        }
+        return res;
+    };
+
+    const auto text = make_tokens(20000);
+
+    {
+        server_loop_guard guard;
+        t.assert_equal("normal text", -1, find(guard, text));
+        t.assert_equal("a long part again", -1, find(guard, llama_tokens(text.begin() + 5000, text.begin() + 8000)));
+        t.assert_equal("normal text again", -1, find(guard, make_tokens(20000)));
+
+        // the first round is new, and each new run has 16 tokens
+        const int n_min = (int) guard.n_min;
+        t.assert_equal("short loop", 88 + 15 + n_min, find(guard, repeat(make_tokens(88), 10000)));
+
+        guard.clear();
+        t.assert_equal("the whole text again after clear", -1, find(guard, text));
+
+        guard.clear();
+        t.assert_equal("loop from the start", 1300 + 15 + n_min, find(guard, repeat(make_tokens(1300), 10000)));
+    }
+
+    {
+        // a loop with small changes: 1 token of 200 is new
+        auto cur = repeat(make_tokens(600), 20000);
+        for (size_t i = 0; i < cur.size(); i += 200) {
+            cur[i] = 60000 + (llama_token) i;
+        }
+        server_loop_guard guard;
+        const int n = find(guard, cur);
+        t.assert_true("loop with small changes", n > 600 + (int) guard.n_min && n < 600 + 2*(int) guard.n_window);
+    }
+
+    {
+        // half of the text is new
+        llama_tokens cur;
+        for (int i = 0; i < 100; i++) {
+            const auto part = make_tokens(200);
+            cur.insert(cur.end(), text.begin(), text.begin() + 200);
+            cur.insert(cur.end(), part.begin(), part.end());
+        }
+        server_loop_guard guard;
+        t.assert_equal("half of the text is new", -1, find(guard, cur));
+    }
+}
+
+static void test_server_slot_sched_compacted(testing & t) {
+    std::mt19937 rng(1);
+    auto make_tokens = [&](size_t n) {
+        llama_tokens res(n);
+        for (auto & tok : res) {
+            tok = rng() % 50000;
+        }
+        return res;
+    };
+    auto join = [](std::initializer_list<llama_tokens> parts) {
+        llama_tokens res;
+        for (const auto & part : parts) {
+            res.insert(res.end(), part.begin(), part.end());
+        }
+        return res;
+    };
+    auto last = [](const llama_tokens & tokens, size_t n) {
+        return llama_tokens(tokens.end() - n, tokens.end());
+    };
+
+    server_slot_sched sched;
+    sched.slot_prompt_similarity = 0.1f;
+    sched.skip_compacted = true;
+
+    server_prompt_cache cache(0, 0);
+
+    // true if the state of the old chat is saved
+    auto saves = [&](const llama_tokens & tokens_old, const llama_tokens & tokens_new) {
+        server_prompt prompt;
+        prompt.tokens = server_tokens(tokens_old, false);
+
+        server_task task(SERVER_TASK_TYPE_COMPLETION);
+        task.tokens = server_tokens(tokens_new, false);
+
+        server_slot_info info;
+        info.id     = 0;
+        info.prompt = &prompt;
+
+        const auto plan = sched.select({ info }, task, {}, &cache);
+        t.assert_equal("slot", 0, plan.id_slot);
+        return plan.update_cache;
+    };
+
+    const auto head    = make_tokens(1000);
+    const auto middle  = make_tokens(8000);
+    const auto tail    = make_tokens(500);
+    const auto summary = make_tokens(300);
+    const auto chat    = join({ head, middle, tail });
+
+    t.assert_true("compacted",                     !saves(chat, join({ head, summary, tail })));
+    t.assert_true("compacted, more text after it", !saves(chat, join({ head, summary, tail, make_tokens(400) })));
+    t.assert_true("compacted, short end",          !saves(chat, join({ head, summary, last(tail, 96), make_tokens(400) })));
+    t.assert_true("end too short",                  saves(chat, join({ head, summary, last(tail, 70), make_tokens(400) })));
+    t.assert_true("other chat, same start",         saves(chat, join({ head, make_tokens(800) })));
+    t.assert_true("back to an earlier message",     saves(chat, join({ head, llama_tokens(middle.begin(), middle.begin() + 1000), make_tokens(100) })));
+    t.assert_true("long part is kept",             !saves(chat, join({ chat, make_tokens(100) })));
+
+    {
+        // one place near the end has other tokens for the same text
+        auto cur = join({ head, summary, tail });
+        cur[cur.size() - 40] += 1;
+        t.assert_true("one other token", !saves(chat, cur));
+        cur[cur.size() - 80] += 1;
+        t.assert_true("two other tokens", saves(chat, cur));
+    }
+
+    {
+        // the end of the old chat is also a part of the common start
+        const auto old = join({ head, middle, last(head, 200) });
+        t.assert_true("end only in the common start", saves(old, join({ head, make_tokens(800) })));
+    }
+
+    {
+        const auto old = join({ llama_tokens(head.begin(), head.begin() + 40), last(tail, 50) });
+        t.assert_true("old chat too short", saves(old, join({ llama_tokens(head.begin(), head.begin() + 40), make_tokens(200) })));
+    }
+
+    {
+        // the cache has a better start for the new prompt: it is loaded, so the state of the slot is saved first
+        cache.states.push_back({});
+        cache.states.back().prompt.tokens = server_tokens(join({ head, summary }), false);
+        t.assert_true("better state in the cache", saves(chat, join({ head, summary, tail })));
+        cache.states.clear();
+    }
+
+    sched.skip_compacted = false;
+    t.assert_true("switched off", saves(chat, join({ head, summary, tail })));
+}
+
 static void test_server_slot_sched(testing & t) {
     t.test("donor", test_server_slot_sched_donor);
+    t.test("compacted", test_server_slot_sched_compacted);
 }
 
 //
@@ -1893,6 +2311,8 @@ int main(int argc, char ** argv) {
 
     t.test("server_tokens",                   test_server_tokens);
     t.test("server_slot_sched",               test_server_slot_sched);
+    t.test("server_prompt_cache_keep",        test_server_prompt_cache_keep);
+    t.test("server_loop_guard",               test_server_loop_guard);
     t.test("server_prompt_cache_disk",        test_server_prompt_cache_disk);
     t.test("utf8",                            test_utf8);
     t.test("sse",                             test_sse);

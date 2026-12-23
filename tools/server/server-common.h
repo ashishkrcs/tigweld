@@ -16,12 +16,15 @@
 #include <condition_variable>
 #include <cinttypes>
 #include <cstdio>
+#include <deque>
 #include <filesystem>
 #include <functional>
 #include <mutex>
 #include <thread>
 #include <queue>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 using json = common_json;
@@ -264,6 +267,9 @@ public:
 
     void keep_first(size_t n);
 
+    // replaces the text tokens [i0, i1), the media behind them move
+    void replace_text(size_t i0, size_t i1, const llama_tokens & text_tokens);
+
     std::string detokenize(const llama_context * ctx, bool special) const;
 
     size_t get_common_prefix(const server_tokens & b) const;
@@ -278,6 +284,63 @@ public:
     bool validate(const struct llama_context * ctx) const;
 
     server_tokens clone() const;
+};
+
+// a model can write a text with other tokens than the tokenizer uses for the same text
+// the client sends the text back, so the next prompt would differ from the memory in the middle of the reply
+// this remembers the tokens of the model and puts them in the next prompt
+struct server_token_splits {
+    struct vocab_fns {
+        std::function<bool(llama_token)> is_special; // the tokenizer never joins text over these tokens
+        std::function<bool(llama_token)> is_eog;
+        std::function<std::string(llama_token)> to_text;
+    };
+
+    static vocab_fns get_fns(const llama_vocab * vocab);
+
+    // tokens: the memory at the end of a reply that starts at i_gen
+    // is_complete: the model ended the reply itself
+    void learn(const server_tokens & tokens, size_t i_gen, bool is_complete, const vocab_fns & fns);
+
+    // tokens: the memory of a saved chat
+    void learn_chat(const server_tokens & tokens, const vocab_fns & fns);
+
+    // returns the number of replaced pieces
+    size_t apply(server_tokens & tokens, const vocab_fns & fns) const;
+
+    // number of pieces
+    size_t size() const;
+
+    // the oldest pieces are dropped above this
+    size_t n_tokens_max = 4*1024*1024;
+
+private:
+    void add(const server_tokens & tokens, size_t i_piece, size_t i_gen, bool is_complete, const vocab_fns & fns);
+
+    mutable std::mutex mutex;
+
+    // the text between two special tokens, by the hash of all tokens in front of it
+    std::unordered_map<uint64_t, llama_tokens> pieces;
+    std::deque<uint64_t> order; // oldest first
+    size_t n_tokens = 0;
+};
+
+// finds a text that goes in circles: most of its last tokens stood in the same order before
+struct server_loop_guard {
+    size_t n_run    = 16;   // tokens in a row that must be the same
+    size_t n_window = 4096; // number of last tokens that count
+    size_t n_min    = 3277; // that many of them are repeated in a loop. Normal text stays below half of it
+
+    // returns true if the text is in a loop
+    bool push(llama_token tok);
+
+    void clear();
+
+private:
+    std::deque<llama_token> run;
+    std::unordered_set<uint64_t> seen; // hashes of all runs of the text
+    std::deque<bool> repeated;         // the window
+    size_t n_repeated = 0;
 };
 
 

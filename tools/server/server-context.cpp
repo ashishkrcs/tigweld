@@ -554,6 +554,7 @@ struct server_slot {
     common_chat_input generated;
     std::string  debug_generated_text;
     llama_tokens generated_tokens;
+    server_loop_guard loop_guard;
     size_t n_sent_text = 0; // number of sent text character (i.e. handle partial UTF-8 on streaming)
 
     std::vector<completion_token_output> generated_token_probs;
@@ -589,7 +590,8 @@ struct server_slot {
     slot_state   preempt_state = SLOT_STATE_IDLE;
     uint64_t     preempt_epoch = 0;
 
-    bool prompt_save(server_prompt_cache & prompt_cache) const {
+    // keep: see server_prompt_cache::alloc
+    bool prompt_save(server_prompt_cache & prompt_cache, const server_prompt_cache_state * keep = nullptr) const {
         if (prompt.tokens.size() == 0) {
             return false;
         }
@@ -604,7 +606,7 @@ struct server_slot {
         SRV_TRC(" - saving prompt with length %d, total state size = %.3f MiB (draft: %.3f MiB)\n",
                 (int) prompt.tokens.size(), cur_size / (1024.0 * 1024.0), cur_size_dft / (1024.0 * 1024.0));
 
-        auto * cur = prompt_cache.alloc(prompt, cur_size_tgt, cur_size_dft);
+        auto * cur = prompt_cache.alloc(prompt, cur_size_tgt, cur_size_dft, keep);
         if (cur == nullptr) {
             return false;
         }
@@ -702,6 +704,7 @@ struct server_slot {
         }
         generated_tokens.clear();
         generated_token_probs.clear();
+        loop_guard.clear();
         json_schema = json();
 
         preempt_tokens.clear();
@@ -1352,6 +1355,11 @@ public:
         return mtmd_cap.chat;
     }
 
+    // env: TIGWELD_KEEP_SPLITS, the next prompt of a chat keeps the tokens that the model wrote
+    bool keep_splits = false;
+    server_token_splits token_splits;
+    server_token_splits::vocab_fns splits_fns;
+
     server_decision_context decision;
 
     server_queue    queue_tasks;
@@ -1431,6 +1439,10 @@ private:
     ft_spec_trace ft;              // env: TIGWELD_SPEC_TRACE
     bool spec_lazy_clone = false;  // env: TIGWELD_SPEC_LAZY_CLONE
     bool spec_trim       = false;  // env: TIGWELD_SPEC_TRIM
+
+    bool use_loop_guard = false; // env: TIGWELD_LOOP_GUARD, ends a thinking that repeats itself
+
+    int32_t checkpoint_keep_step = 0; // env: TIGWELD_CKPT_KEEP, distance of the old checkpoints that are kept, 0 = checkpoint_min_step
 
     int slots_debug = 0;  // env: LLAMA_SERVER_SLOTS_DEBUG
     int slots_n_diff = 0; // env: LLAMA_SERVER_SLOTS_N_DIFF
@@ -1811,6 +1823,33 @@ private:
         // Necessary similarity of prompt for slot selection
         slot_sched.slot_prompt_similarity = params_base.slot_prompt_similarity;
 
+        {
+            const char * skip_compacted = getenv("TIGWELD_SKIP_COMPACTED");
+            slot_sched.skip_compacted = skip_compacted && atoi(skip_compacted) != 0;
+            if (slot_sched.skip_compacted) {
+                SRV_WRN("%s", "TIGWELD_SKIP_COMPACTED = 1\n");
+            }
+
+            const char * guard = getenv("TIGWELD_LOOP_GUARD");
+            use_loop_guard = guard && atoi(guard) != 0;
+            if (use_loop_guard) {
+                SRV_WRN("%s", "TIGWELD_LOOP_GUARD = 1\n");
+            }
+
+            const char * keep_step = getenv("TIGWELD_CKPT_KEEP");
+            checkpoint_keep_step = keep_step ? atoi(keep_step) : 0;
+            if (checkpoint_keep_step > 0) {
+                SRV_WRN("TIGWELD_CKPT_KEEP = %d\n", checkpoint_keep_step);
+            }
+
+            const char * keep = getenv("TIGWELD_KEEP_SPLITS");
+            keep_splits = keep && atoi(keep) != 0;
+            if (keep_splits) {
+                splits_fns = server_token_splits::get_fns(vocab);
+                SRV_WRN("%s", "TIGWELD_KEEP_SPLITS = 1\n");
+            }
+        }
+
         const int n_ctx_train = llama_model_n_ctx_train(model_tgt);
 
         {
@@ -2051,6 +2090,12 @@ private:
                         params_base.cache_disk_path, server_prompt_cache_disk_compat(params_base, id_tgt, id_dft), limit_size, mctx != nullptr);
                 prompt_cache->disk->min_tokens = params_base.cache_disk_min_tokens;
                 prompt_cache->disk->lora       = params_base.lora_adapters;
+
+                if (keep_splits) {
+                    for (const auto & entry : prompt_cache->disk->get_entries()) {
+                        token_splits.learn_chat(entry.tokens, splits_fns);
+                    }
+                }
             }
         } else {
             SRV_TRC("%s", "prompt cache is disabled - use `--cache-ram N` to enable it\n");
@@ -2379,9 +2424,10 @@ private:
 
         const int64_t t_start = ggml_time_us();
 
-        slot.prompt_save(*prompt_cache);
-
         const auto lora = get_task_lora(task);
+
+        // the state that the task needs must not be dropped to make room for the old one
+        slot.prompt_save(*prompt_cache, prompt_cache->find_keep(slot.prompt, task.tokens, lora));
 
         if (!slot.prompt_load(*prompt_cache, task.tokens, lora)) {
             slot.prompt_clear();
@@ -2573,6 +2619,9 @@ private:
 
         // initialize samplers
         if (task.need_sampling()) {
+            // the loop guard needs the sampler that can end the thinking
+            task.params.sampling.reasoning_control |= use_loop_guard;
+
             try {
                 slot.smpl.reset(common_sampler_init(model_tgt, task.params.sampling));
             } catch (std::exception & e) {
@@ -2661,6 +2710,11 @@ private:
         slot.generated.append(token_str, result.tok);
         if (slot.task->params.return_tokens) {
             slot.generated_tokens.push_back(result.tok);
+        }
+        if (use_loop_guard && common_sampler_is_reasoning(slot.smpl.get()) && slot.loop_guard.push(result.tok)) {
+            SLT_WRN(slot, "the thinking goes in circles, it is ended after %d tokens\n", (int) slot.stats.n_gen);
+            common_sampler_reasoning_budget_force(slot.smpl.get());
+            slot.loop_guard.clear();
         }
         slot.has_next_token = true;
 
@@ -2924,6 +2978,11 @@ private:
     }
 
     void send_final_response(server_slot & slot) {
+        // before the answer leaves, the client can send the next prompt at once
+        if (keep_splits && slot.task->type == SERVER_TASK_TYPE_COMPLETION && !slot.truncated) {
+            token_splits.learn(slot.prompt.tokens, slot.task->n_tokens(), slot.stop == STOP_TYPE_EOS, splits_fns);
+        }
+
         auto res = std::make_unique<server_task_result_cmpl_final>();
 
         res->id      = slot.task->id;
@@ -3252,7 +3311,7 @@ private:
                     cur.id_task == id_task ||
                     it == slot.prompt.checkpoints.begin() ||
                     cur.n_tokens + params_base.checkpoint_min_step >= n_tokens_new ||
-                    cur.n_tokens + params_base.checkpoint_min_step <= next;
+                    cur.n_tokens + std::max(params_base.checkpoint_min_step, checkpoint_keep_step) <= next;
 
                 if (!keep) {
                     SLT_TRC(slot, "erasing context checkpoint too close to a later one (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
@@ -3268,12 +3327,14 @@ private:
 
         while (slot.prompt.checkpoints.size() >= (size_t) params_base.n_ctx_checkpoints) {
             // make room for the new checkpoint, if needed
-            const auto & cur = *slot.prompt.checkpoints.front();
+            // the first one is at the end of the system prompt, a chat that the client shortened needs it
+            const auto it = slot.prompt.checkpoints.size() > 1 ? std::next(slot.prompt.checkpoints.begin()) : slot.prompt.checkpoints.begin();
+            const auto & cur = **it;
 
             SLT_WRN(slot, "erasing old context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
                     cur.pos_min, cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
 
-            slot.prompt.checkpoints.erase(slot.prompt.checkpoints.begin());
+            slot.prompt.checkpoints.erase(it);
         }
 
         // replace an existing checkpoint at the same n_tokens instead of appending a duplicate
@@ -6108,6 +6169,13 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
         if (chat_session.has_template()) {
             // OAI compatible chat path, the session holds the rendered prompt split into template and user input parts
             inputs.push_back(tokenize_chat_prompt(ctx_server.vocab, ctx_server.mctx, chat_session, files, params.chat_input_special, ctx_server.init_opt));
+
+            if (ctx_server.keep_splits) {
+                const size_t n_kept = ctx_server.token_splits.apply(inputs.back(), ctx_server.splits_fns);
+                if (n_kept > 0) {
+                    SRV_INF("%zu parts of earlier replies keep the tokens of the model\n", n_kept);
+                }
+            }
         } else if (res_type != TASK_RESPONSE_TYPE_NONE && ctx_server.mctx != nullptr) {
             // OAI compatible path with MTMD and a raw prompt string. TODO It can be moved to the path below.
             inputs.push_back(process_mtmd_prompt(ctx_server.mctx, prompt.get<std::string>(), files, ctx_server.init_opt));

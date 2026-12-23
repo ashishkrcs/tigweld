@@ -189,12 +189,16 @@ struct server_prompt_cache {
 
     size_t n_tokens() const;
 
-    server_prompt_cache_state * alloc(const server_prompt & prompt, size_t state_size_main, size_t state_size_drft);
+    // keep: this state is not dropped to make room, if there is not enough room without it then `prompt` is not saved
+    server_prompt_cache_state * alloc(const server_prompt & prompt, size_t state_size_main, size_t state_size_drft, const server_prompt_cache_state * keep = nullptr);
 
     // the cached state that is a better starting point than `prompt` for `tokens_new`, states.end() if none
     // lcp: the common prefix of that state with `tokens_new`
     // lora_new: the lora config of the new prompt, the states made with another config are skipped
     std::list<server_prompt_cache_state>::const_iterator find_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int & lcp, float & f_keep_best) const;
+
+    // the result of find_better if it is worth more than `prompt`, the state of a slot that is about to be saved. nullptr if there is none
+    const server_prompt_cache_state * find_keep(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new) const;
 
     // true if load() can find a better starting point than `prompt`, in the RAM or on disk
     bool has_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int32_t n_ctx_slot) const;
@@ -260,6 +264,9 @@ struct server_slot_donor {
 // decides only, the caller applies the plan
 struct server_slot_sched {
     float slot_prompt_similarity = 0.0f;
+
+    // do not save the state of a chat that the client just shortened, no later prompt will continue it
+    bool skip_compacted = false;
 
     // a donor must give at least this many tokens more than the slot of the task already has
     int32_t n_donor_min = 256;

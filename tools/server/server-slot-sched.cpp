@@ -661,7 +661,7 @@ size_t server_prompt_cache::n_tokens() const {
     return res;
 }
 
-server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & prompt, size_t state_size_tgt, size_t state_size_dft) {
+server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & prompt, size_t state_size_tgt, size_t state_size_dft, const server_prompt_cache_state * keep) {
     // first check if the current state is contained fully in the cache
     for (auto it = states.begin(); it != states.end(); ++it) {
         const int cur_lcp_len = it->prompt.tokens.get_common_prefix(prompt.tokens);
@@ -703,10 +703,18 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
     if (limit_size > 0) {
         // make room before allocating the new vectors to avoid breaching the limit
         while (!states.empty() && size() + state_size_new > limit_size) {
-            SRV_WRN(" - making room for prompt cache entry, removing oldest entry (size = %.3f MiB)\n",
-                    states.front().size() / (1024.0 * 1024.0));
+            auto it = states.begin();
+            if (&*it == keep && ++it == states.end()) {
+                SRV_WRN(" - no room for this prompt (%d tokens) next to the one that is needed now (%d tokens), it is not saved\n",
+                        prompt.n_tokens(), keep->prompt.n_tokens());
+                return nullptr;
+            }
 
-            pop_oldest();
+            SRV_WRN(" - making room for prompt cache entry, removing oldest entry (size = %.3f MiB)\n",
+                    it->size() / (1024.0 * 1024.0));
+
+            save_to_disk(*it);
+            states.erase(it);
         }
     }
 
@@ -798,6 +806,14 @@ std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_b
     }
 
     return it_best;
+}
+
+const server_prompt_cache_state * server_prompt_cache::find_keep(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new) const {
+    int lcp = 0;
+    float f_keep = -1.0f;
+    const auto it = find_better(prompt, tokens_new, lora_new, lcp, f_keep);
+
+    return it != states.cend() && it->prompt.tokens.size() > prompt.tokens.size() ? &*it : nullptr;
 }
 
 bool server_prompt_cache::has_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int32_t n_ctx_slot) const {
@@ -948,6 +964,36 @@ std::vector<int> server_slot_sched::get_free_slots(const std::vector<server_slot
     return res;
 }
 
+// a client that shortens a chat keeps its start and its last messages: the end of the old prompt stands again behind the common prefix
+// n_prefix: size of the common prefix
+static bool is_compacted(const server_tokens & tokens_old, const server_tokens & tokens_new, size_t n_prefix) {
+    const size_t n_run  = 16;
+    const size_t n_runs = 6;
+
+    if (tokens_old.size() < n_run*n_runs) {
+        return false;
+    }
+
+    // the last runs of the old prompt, in order, one of them can be missing: the same text can have other tokens
+    size_t n_found = 0;
+    size_t pos = n_prefix;
+    for (size_t i = tokens_old.size() - n_run*n_runs; i < tokens_old.size(); i += n_run) {
+        for (size_t j = pos; j + n_run <= tokens_new.size(); j++) {
+            size_t n = 0;
+            while (n < n_run && tokens_old[i + n] != LLAMA_TOKEN_NULL && tokens_old[i + n] == tokens_new[j + n]) {
+                n++;
+            }
+            if (n == n_run) {
+                n_found++;
+                pos = j + n_run;
+                break;
+            }
+        }
+    }
+
+    return n_found + 1 >= n_runs;
+}
+
 server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> & slots, const server_task & task, const std::vector<common_adapter_lora_info> & lora, const server_prompt_cache * prompt_cache) const {
     const server_slot_info * ret = nullptr;
 
@@ -985,6 +1031,7 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
     // find the slot that has at least n% prompt similarity
     if (slot_prompt_similarity != 0.0f) {
         float f_sim_best = 0;
+        size_t lcp_best = 0;
 
         for (const auto & slot : slots) {
             if (task.id_slot != -1 && slot.id != task.id_slot) {
@@ -1020,6 +1067,7 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
             // select the current slot if the criteria match
             if (f_sim_cur > f_sim_best && f_sim_cur > slot_prompt_similarity) {
                 f_sim_best = f_sim_cur;
+                lcp_best = lcp_len;
 
                 ret = &slot;
             }
@@ -1037,7 +1085,11 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
 
             // if we are about to lose a large portion of the existing context - save it in the prompt cache
             if (f_keep < 0.5f) {
-                update_cache = true;
+                update_cache = !skip_compacted || !is_compacted(ret->prompt->tokens, task.tokens, lcp_best);
+
+                if (!update_cache) {
+                    SLT_INF(*ret, "the new prompt is a shorter form of this chat, the old state (%d tokens) is not saved\n", ret->prompt->n_tokens());
+                }
             }
         }
     }
