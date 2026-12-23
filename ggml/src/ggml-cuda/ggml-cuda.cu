@@ -1057,6 +1057,93 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
 
 // cuda buffer
 
+// TIGWELD_ONE_RANGE=1: the buffers of a device are in one range of addresses, so a cache can keep slots in all of them
+// cudaMalloc has several address areas that can be more than 100 TB apart
+struct ggml_cuda_one_range {
+    static constexpr size_t max_size = 1ull << 35;
+
+    std::mutex mutex;
+    CUdeviceptr base = 0;
+    std::map<size_t, size_t> used; // offset, size
+
+    static ggml_cuda_one_range * get(const int device) {
+        static const bool enabled = ggml_cuda_env_flag("TIGWELD_ONE_RANGE");
+        if (!enabled || ggml_cuda_unified_memory_enabled() || ggml_cuda_p2p_enabled()) {
+            return nullptr;
+        }
+        // never destroyed, a buffer can be freed at exit
+        static ggml_cuda_one_range * ranges = new ggml_cuda_one_range[GGML_CUDA_MAX_DEVICES];
+        return &ranges[device];
+    }
+
+#if defined(GGML_USE_VMM) && !defined(GGML_USE_HIP)
+    // nullptr if there is not enough memory
+    void * alloc(size_t size, const int device) {
+        std::lock_guard<std::mutex> lock(mutex);
+
+        const size_t granularity = ggml_cuda_info().devices[device].vmm_granularity;
+        if (granularity == 0 || (base == 0 && cuMemAddressReserve(&base, max_size, 0, 0, 0) != CUDA_SUCCESS)) {
+            base = 0;
+            return nullptr;
+        }
+        size = GGML_PAD(size, granularity);
+
+        size_t offs = 0;
+        for (const auto & [o, s] : used) {
+            if (offs + size <= o) {
+                break;
+            }
+            offs = o + s;
+        }
+        if (offs + size > max_size) {
+            return nullptr;
+        }
+
+        CUmemAllocationProp prop = {};
+        prop.type          = CU_MEM_ALLOCATION_TYPE_PINNED;
+        prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+        prop.location.id   = ggml_cuda_get_physical_device(device);
+        CUmemGenericAllocationHandle handle;
+        if (cuMemCreate(&handle, size, &prop, 0) != CUDA_SUCCESS) {
+            return nullptr;
+        }
+        const CUresult err = cuMemMap(base + offs, size, 0, handle, 0);
+        CU_CHECK(cuMemRelease(handle)); // the mapping keeps the memory
+        if (err != CUDA_SUCCESS) {
+            return nullptr;
+        }
+        CUmemAccessDesc access = {};
+        access.location = prop.location;
+        access.flags    = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+        CU_CHECK(cuMemSetAccess(base + offs, size, &access, 1));
+
+        used[offs] = size;
+        return (void *) (base + offs);
+    }
+
+    // false if the memory is not from here
+    bool free(void * ptr, const int device) {
+        std::lock_guard<std::mutex> lock(mutex);
+
+        const CUdeviceptr addr = (CUdeviceptr) ptr;
+        if (base == 0 || addr < base || addr >= base + max_size) {
+            return false;
+        }
+        const auto it = used.find(addr - base);
+        GGML_ASSERT(it != used.end());
+        // cudaFree waits for the device, cuMemUnmap does not
+        ggml_cuda_set_device(device);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        CU_CHECK(cuMemUnmap(addr, it->second));
+        used.erase(it);
+        return true;
+    }
+#else
+    void * alloc(size_t, int) { return nullptr; }
+    bool   free (void *, int) { return false; }
+#endif
+};
+
 struct ggml_backend_cuda_buffer_context {
     int device;
     void * dev_ptr = nullptr;
@@ -1150,7 +1237,10 @@ struct ggml_backend_cuda_buffer_context {
             CUDA_CHECK(cudaStreamDestroy(staged_stream));
         }
 #endif // GGML_USE_HIP
-        CUDA_CHECK(cudaFree(dev_ptr));
+        ggml_cuda_one_range * range = ggml_cuda_one_range::get(device);
+        if (range == nullptr || !range->free(dev_ptr, device)) {
+            CUDA_CHECK(cudaFree(dev_ptr));
+        }
     }
 };
 
@@ -1419,8 +1509,9 @@ static ggml_backend_buffer_t ggml_backend_cuda_buffer_type_alloc_buffer(ggml_bac
 
     ggml_cuda_set_device(buft_ctx->device);
 
-    void * dev_ptr;
-    cudaError_t err = ggml_cuda_device_malloc(&dev_ptr, size, buft_ctx->device);
+    ggml_cuda_one_range * range = ggml_cuda_one_range::get(buft_ctx->device);
+    void * dev_ptr = range != nullptr ? range->alloc(size, buft_ctx->device) : nullptr;
+    cudaError_t err = dev_ptr != nullptr ? cudaSuccess : ggml_cuda_device_malloc(&dev_ptr, size, buft_ctx->device);
     if (err != cudaSuccess) {
         // clear the error
         (void)cudaGetLastError();
