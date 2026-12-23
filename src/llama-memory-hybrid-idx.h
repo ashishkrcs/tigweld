@@ -94,6 +94,18 @@ public:
     const kpool_layout & kpool_layout_update();
     const kpool_layout & kpool_layout_get() const;
 
+    // true when the layout also keeps the graph inputs of its pools (TIGWELD_KPOOL_LISTS)
+    bool kpool_keep_lists() const;
+
+    // the marks of the last batch context: they are as large as the cache, a new batch must not clear them
+    struct kpool_marks {
+        std::vector<uint32_t> is_new;
+        std::vector<uint32_t> rep_gen;
+        uint32_t generation = 0;
+    };
+
+    kpool_marks kpool_marks_last;
+
     // Most pools the layout can hold, the graph reserve is made for it.
     // A stream of N cells gives N / kpool pools while each cell has one sequence. Sequences that share cells
     // (seq_cp in a unified cache, tokens of several sequences) each list the shared pools: then it is per sequence.
@@ -242,6 +254,14 @@ private:
     kpool_state kpool_build_sizes() const;
     void kpool_build_state(const llama_ubatch & ubatch);
     const kpool_state & kpool_cur() const;
+
+    // the inputs of set_input_kpool from a walk over all pools, or from the lists of the layout
+    void set_input_kpool_walk(ggml_tensor * pool_cells, ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
+                              ggml_tensor * sel_mask, ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_rep,
+                              const llama_ubatch * ubatch, ggml_tensor * new_pool_pos) const;
+    void set_input_kpool_lists(ggml_tensor * pool_cells, ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
+                               ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_rep,
+                               const llama_ubatch * ubatch, ggml_tensor * new_pool_pos) const;
 
     // unique_ptr because kpool_state is incomplete here.
     std::unique_ptr<kpool_state> kpool_st;
