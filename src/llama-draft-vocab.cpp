@@ -2,18 +2,26 @@
 
 #include "llama-impl.h"
 #include "llama-model.h"
+#include "llama-split-head.h"
 
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 
-std::unique_ptr<llama_draft_vocab> llama_draft_vocab::create(const llama_model & model) {
+std::shared_ptr<llama_draft_vocab> llama_draft_vocab::create(const llama_model & model, bool split) {
     const char * path = getenv("TIGWELD_DRAFT_VOCAB");
     if (path == nullptr || path[0] == 0 || model.no_alloc()) {
         return nullptr;
     }
     const ggml_tensor * output = model.output;
     if (output == nullptr || output->buffer == nullptr || ggml_n_dims(output) > 2 || !ggml_is_contiguous(output)) {
+        return nullptr;
+    }
+
+    const char * path_dirs = getenv("TIGWELD_SPLIT_HEAD");
+    if (split && (path_dirs == nullptr || path_dirs[0] == 0 || !ggml_backend_buffer_is_host(output->buffer) || model.dev_output() == nullptr ||
+            output->type != GGML_TYPE_Q6_K || output->ne[0] != GGML_SPLIT_HEAD_EMBD || output->ne[1] != model.vocab.n_tokens())) {
         return nullptr;
     }
 
@@ -25,11 +33,12 @@ std::unique_ptr<llama_draft_vocab> llama_draft_vocab::create(const llama_model &
     const size_t n_seen  = get("TIGWELD_DRAFT_VOCAB_SEEN", 4096);
     const int64_t n_vocab = output->ne[1];
 
-    std::unique_ptr<llama_draft_vocab> res(new llama_draft_vocab);
-    res->has.resize(n_vocab, false);
+    std::shared_ptr<llama_draft_vocab> res(new llama_draft_vocab);
+    res->output = output;
+    res->has.resize((n_vocab + 31)/32);
     const auto add = [&](llama_token id) {
-        if (id >= 0 && id < n_vocab && !res->has[id]) {
-            res->has[id] = true;
+        if (id >= 0 && id < n_vocab && !res->in_list(id)) {
+            res->has[id/32] |= 1u << (id%32);
             res->list.push_back(id);
         }
     };
@@ -57,20 +66,106 @@ std::unique_ptr<llama_draft_vocab> llama_draft_vocab::create(const llama_model &
     }
     res->n_fixed = n_fixed;
 
-    ggml_init_params params = { ggml_tensor_overhead(), nullptr, /*.no_alloc =*/ true };
+    ggml_backend_buffer_type_t buft = split ? ggml_backend_dev_buffer_type(model.dev_output()) : ggml_backend_buffer_get_type(output->buffer);
+
+    ggml_init_params params = { 3*ggml_tensor_overhead(), nullptr, /*.no_alloc =*/ true };
     res->ctx.reset(ggml_init(params));
     res->ids = ggml_new_tensor_1d(res->ctx.get(), GGML_TYPE_I32, res->list.size());
     ggml_set_name(res->ids, "draft_vocab");
-    res->buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(res->ctx.get(), ggml_backend_buffer_get_type(output->buffer)));
+    if (split) {
+        res->rows   = ggml_new_tensor_2d(res->ctx.get(), output->type, output->ne[0], res->list.size());
+        res->listed = ggml_new_tensor_1d(res->ctx.get(), GGML_TYPE_I32, res->has.size());
+        ggml_set_name(res->rows,   "draft_vocab_rows");
+        ggml_set_name(res->listed, "draft_vocab_listed");
+    }
+    res->buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(res->ctx.get(), buft));
     if (!res->buf) {
         LLAMA_LOG_WARN("%s: no memory for the list, the drafts use the whole vocabulary\n", __func__);
         return nullptr;
     }
     ggml_backend_buffer_set_usage(res->buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
-    ggml_backend_tensor_set(res->ids, res->list.data(), 0, ggml_nbytes(res->ids));
+    res->upload(0, res->list.size());
+    if (split && !res->create_split(path_dirs, buft)) {
+        return nullptr;
+    }
     LLAMA_LOG_INFO("%s: the drafts use %zu of %d tokens, %zu of them follow the context\n", __func__, res->list.size(), (int) n_vocab, n_seen);
 
     return res;
+}
+
+bool llama_draft_vocab::create_split(const char * path_dirs, ggml_backend_buffer_type_t buft) {
+    std::vector<float> dirs(GGML_SPLIT_HEAD_DIRS*GGML_SPLIT_HEAD_EMBD);
+    FILE * f = fopen(path_dirs, "rb");
+    const bool ok = f != nullptr && fread(dirs.data(), sizeof(float), dirs.size(), f) == dirs.size();
+    if (f != nullptr) {
+        fclose(f);
+    }
+    if (!ok) {
+        LLAMA_LOG_WARN("%s: cannot read %s\n", __func__, path_dirs);
+        return false;
+    }
+
+    const int64_t t_start_us = ggml_time_us();
+    const int64_t n_vocab    = output->ne[1];
+    const llama_split_head_copy copy = llama_split_head_encode(output->data, output->type, n_vocab, dirs.data());
+
+    ggml_init_params params = { 5*ggml_tensor_overhead(), nullptr, /*.no_alloc =*/ true };
+    ctx_split.reset(ggml_init(params));
+    std::vector<std::pair<ggml_tensor *, const void *>> tensors;
+    const auto add = [&](const auto & data) {
+        ggml_tensor * t = ggml_new_tensor_1d(ctx_split.get(), GGML_TYPE_I8, data.size()*sizeof(data[0]));
+        tensors.emplace_back(t, data.data());
+        return t;
+    };
+    ggml_tensor * sign   = add(copy.sign);
+    ggml_tensor * d      = add(copy.dirs);
+    ggml_tensor * plane1 = add(copy.plane1);
+    ggml_tensor * plane2 = add(copy.plane2);
+    ggml_tensor * row    = add(copy.row);
+    buf_split.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_split.get(), buft));
+    if (!buf_split) {
+        LLAMA_LOG_WARN("%s: no memory for the coarse copy of the output matrix\n", __func__);
+        return false;
+    }
+    ggml_backend_buffer_set_usage(buf_split.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    for (const auto & t : tensors) {
+        ggml_backend_tensor_set(t.first, t.second, 0, ggml_nbytes(t.first));
+    }
+
+    split.n_vocab = n_vocab;
+    split.n_list  = list.size();
+    split.rows    = output->data;
+    split.ids     = (const int32_t *)  ids->data;
+    split.listed  = (const uint32_t *) listed->data;
+    split.sign    = (const uint32_t *) sign->data;
+    split.dirs    = (const float *)    d->data;
+    split.plane1  = (const uint32_t *) plane1->data;
+    split.plane2  = (const uint32_t *) plane2->data;
+    split.row     = (const ggml_split_head_row *) row->data;
+    std::copy(std::begin(copy.dir_scale), std::end(copy.dir_scale), split.dir_scale);
+    // a row is missed with a probability of 1e-9
+    split.margin  = 6.0f;
+
+    LLAMA_LOG_INFO("%s: the output matrix stays in host memory (%.1f MiB), %.1f MiB on the device, made in %.1f s\n", __func__, ggml_nbytes(output)/1048576.0,
+        (ggml_backend_buffer_get_size(buf.get()) + ggml_backend_buffer_get_size(buf_split.get()))/1048576.0, (ggml_time_us() - t_start_us)/1e6);
+    return true;
+}
+
+void llama_draft_vocab::upload(size_t first, size_t last) {
+    ggml_backend_tensor_set(ids, list.data() + first, first*sizeof(llama_token), (last - first)*sizeof(llama_token));
+    if (rows) {
+        const size_t row_size = output->nb[1];
+        staging.resize((last - first)*row_size);
+        for (size_t i = first; i < last; ++i) {
+            memcpy(staging.data() + (i - first)*row_size, (const char *) output->data + list[i]*row_size, row_size);
+        }
+        ggml_backend_tensor_set(rows, staging.data(), first*row_size, staging.size());
+        ggml_backend_tensor_set(listed, has.data(), 0, ggml_nbytes(listed));
+    }
+}
+
+bool llama_draft_vocab::has_new(const llama_token * tokens, size_t n) const {
+    return list.size() > n_fixed && std::any_of(tokens, tokens + n, [&](llama_token id) { return is_new(id); });
 }
 
 void llama_draft_vocab::see(const llama_token * tokens, size_t n) {
@@ -82,18 +177,18 @@ void llama_draft_vocab::see(const llama_token * tokens, size_t n) {
     size_t last  = 0;
     for (size_t i = 0; i < n; ++i) {
         const llama_token id = tokens[i];
-        if (id < 0 || id >= (llama_token) has.size() || has[id]) {
+        if (!is_new(id)) {
             continue;
         }
         const size_t k = n_fixed + next;
         next = (next + 1)%n_seen;
-        has[list[k]] = false;
-        has[id]      = true;
-        list[k]      = id;
+        has[list[k]/32] &= ~(1u << (list[k]%32));
+        has[id/32]      |= 1u << (id%32);
+        list[k] = id;
         first = std::min(first, k);
         last  = std::max(last,  k + 1);
     }
     if (first < last) {
-        ggml_backend_tensor_set(ids, list.data() + first, first*sizeof(llama_token), (last - first)*sizeof(llama_token));
+        upload(first, last);
     }
 }

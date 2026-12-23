@@ -674,7 +674,7 @@ void llama_model_qwen4exp::graph::build_output(ggml_tensor * res_hc, ggml_tensor
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 
-    cur = build_lora_mm(model.output, cur);
+    cur = build_output_head(model.output, cur);
     cb(cur, "result_output", -1);
     res->t_logits = cur;
 }

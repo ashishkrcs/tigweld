@@ -11,6 +11,7 @@
 
 #include "ggml-cpp.h"
 #include "ggml-opt.h"
+#include "ggml-split-head.h"
 
 #include <array>
 #include <future>
@@ -397,7 +398,7 @@ private:
     llama_memory_ptr memory;
     llama_memory_params params_mem = {}; // kept to recreate the memory if auto flash attention resolves to disabled
     llama_moe_cache_ptr moe_cache;
-    std::unique_ptr<llama_draft_vocab> draft_vocab; // of a draft context, nullptr if none
+    std::shared_ptr<llama_draft_vocab> draft_vocab; // of a draft context, also of its parent if the output matrix is split; nullptr if none
     std::future<void> prefetching; // see llama_prefetch_tokens
 
     // the threads that read the rows of single tokens, only with TIGWELD_PLE_DRAFTS
@@ -425,11 +426,25 @@ private:
         // the full logits that are still on the device
         ggml_backend_t backend = nullptr;
         ggml_tensor  * t       = nullptr;
+
+        // the output matrix is split, see ggml-split-head.h: the device never has the full logits, the CPU makes them from the states
+        ggml_backend_split_head_t split_fn = nullptr;
+        bool      split  = false;   // the entries of the last decode are from split_fn
+        int       k_last = 0;       // k of these entries
+        int       k_next = 0;       // the largest k that was asked for since then
+        int32_t * n_cand = nullptr;
+        float   * states = nullptr; // [MAX_ROWS][n_embd]
     } logits_top;
 
+    void logits_top_init(ggml_backend_t backend);
     bool logits_top_start(ggml_backend_t backend, ggml_tensor * t, int64_t n_rows); // false: copy the full logits
-    void logits_top_fetch();   // copy the full logits if they are still on the device
+    void logits_top_fetch();   // get the full logits if they are not in host memory yet
     void logits_top_release(); // before the memory of the device is used for something else
+
+    // t: logits of the tokens in draft_vocab, x: the states; false: use logits_split_full
+    bool logits_split_start(ggml_backend_t backend, const ggml_tensor * t, const ggml_tensor * x, int64_t n_rows);
+    void logits_split_full (const float * x, int64_t n_rows, float * out);
+    void logits_split_check(int64_t row, int32_t k, const llama_token_logit * top, size_t n);
 
     // embeddings output (2-dimensional array: [n_outputs][n_embd])
     // populated only when pooling_type == LLAMA_POOLING_TYPE_NONE

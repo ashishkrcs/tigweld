@@ -1957,6 +1957,23 @@ ggml_tensor * llm_graph_context::build_lora_mm(
     return res;
 }
 
+ggml_tensor * llm_graph_context::build_output_head(
+          ggml_tensor * w,
+          ggml_tensor * cur) const {
+    if (draft_vocab == nullptr || draft_vocab->get_rows() == nullptr) {
+        return build_lora_mm(w, cur);
+    }
+    if (cur->ne[1] > GGML_SPLIT_HEAD_ROWS || !samplers.empty() || !loras->empty() || get_weight_scale(w) != nullptr || get_input_scale(w) != nullptr || build_hadamard_input(w, cur) != cur) {
+        // not on the device, it would need a copy of the matrix there
+        ggml_tensor * logits = build_lora_mm(w, cur);
+        ggml_backend_sched_set_tensor_backend(sched, logits, backend_cpu);
+        return logits;
+    }
+    res->t_logits_ids = draft_vocab->get_ids();
+
+    return ggml_mul_mat(ctx0, draft_vocab->get_rows(), cur);
+}
+
 ggml_tensor * llm_graph_context::build_draft_head(
           ggml_tensor * w,
           ggml_tensor * cur) const {
@@ -1968,11 +1985,20 @@ ggml_tensor * llm_graph_context::build_draft_head(
         }
     }
     if (all || build_hadamard_input(w, cur) != cur) {
-        return build_lora_mm(w, cur);
+        ggml_tensor * logits = build_lora_mm(w, cur);
+        if (draft_vocab != nullptr && draft_vocab->get_rows() != nullptr) {
+            ggml_backend_sched_set_tensor_backend(sched, logits, backend_cpu);
+        }
+        return logits;
+    }
+
+    ggml_tensor * ids = draft_vocab->get_ids();
+    if (draft_vocab->get_rows() != nullptr) {
+        res->t_logits_ids = ids;
+        return ggml_mul_mat(ctx0, draft_vocab->get_rows(), cur);
     }
 
     // each row of the output matrix is an expert
-    ggml_tensor * ids  = draft_vocab->get_ids();
     ggml_tensor * rows = ggml_reshape_3d(ctx0, w, w->ne[0], 1, w->ne[1]);
     ggml_tensor * sel  = cur->ne[1] == 1 ? ids : ggml_repeat_4d(ctx0, ids, ids->ne[0], cur->ne[1], 1, 1);
     ggml_tensor * res_mm = ggml_mul_mat_id(ctx0, rows, ggml_reshape_3d(ctx0, cur, cur->ne[0], 1, cur->ne[1]), sel);

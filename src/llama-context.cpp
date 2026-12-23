@@ -672,8 +672,15 @@ llama_context::llama_context(
             throw std::runtime_error("the experts that are not in host memory need a MoE cache (moe_cache_size > 0)");
         }
 
-        if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
-            draft_vocab = llama_draft_vocab::create(model);
+        if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT) {
+            draft_vocab = llama_draft_vocab::create(model, true);
+        } else if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
+            if (ctx_parent != nullptr && &ctx_parent->model == &model) {
+                draft_vocab = ctx_parent->draft_vocab;
+            }
+            if (!draft_vocab) {
+                draft_vocab = llama_draft_vocab::create(model, false);
+            }
         }
 
         sched_reserve();
@@ -1546,21 +1553,38 @@ enum llama_pooling_type llama_context::pooling_type() const {
     return cparams.pooling_type;
 }
 
-bool llama_context::logits_top_start(ggml_backend_t backend, ggml_tensor * t, int64_t n_rows) {
+void llama_context::logits_top_init(ggml_backend_t backend) {
     auto & lt = logits_top;
-    if (lt.k < 0) {
-        const char * env = getenv("TIGWELD_DEVICE_TOP_K");
-        lt.k = env ? std::max(0, atoi(env)) : 0;
-        ggml_backend_dev_t dev = ggml_backend_get_device(backend);
-        ggml_backend_buffer_type_t buft = dev ? ggml_backend_dev_host_buffer_type(dev) : nullptr;
-        if (lt.k > 0 && buft) {
-            lt.fn = (logits_top_data::fn_t) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "ggml_backend_cuda_logits_top");
-            lt.buf.reset(ggml_backend_buft_alloc_buffer(buft, lt.MAX_ROWS*lt.CAP*sizeof(llama_token_logit)));
-        }
-        if (!lt.fn || !lt.buf) {
-            lt.k = 0;
+    if (lt.k >= 0) {
+        return;
+    }
+    const char * env = getenv("TIGWELD_DEVICE_TOP_K");
+    lt.k = env ? std::max(0, atoi(env)) : 0;
+    ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+    ggml_backend_buffer_type_t buft = dev ? ggml_backend_dev_host_buffer_type(dev) : nullptr;
+    if (lt.k > 0 && buft) {
+        const size_t size_top    = lt.MAX_ROWS*lt.CAP*sizeof(llama_token_logit);
+        const size_t size_n_cand = 64;
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+        lt.fn       = (logits_top_data::fn_t)     ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_logits_top");
+        lt.split_fn = (ggml_backend_split_head_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_split_head");
+        lt.buf.reset(ggml_backend_buft_alloc_buffer(buft, size_top + size_n_cand + lt.MAX_ROWS*model.hparams.n_embd*sizeof(float)));
+        if (lt.buf) {
+            char * base = (char *) ggml_backend_buffer_get_base(lt.buf.get());
+            lt.n_cand = (int32_t *) (base + size_top);
+            lt.states = (float *)   (base + size_top + size_n_cand);
         }
     }
+    if (!lt.fn || !lt.buf) {
+        lt.k = 0;
+    }
+    lt.k_last = lt.k;
+}
+
+bool llama_context::logits_top_start(ggml_backend_t backend, ggml_tensor * t, int64_t n_rows) {
+    logits_top_init(backend);
+
+    auto & lt = logits_top;
     if (lt.k == 0 || n_rows > lt.MAX_ROWS || t->ne[1] != n_rows) {
         return false;
     }
@@ -1574,13 +1598,112 @@ bool llama_context::logits_top_start(ggml_backend_t backend, ggml_tensor * t, in
     lt.n_rows  = n_rows;
     lt.read    = false;
     lt.full    = false;
+    lt.split   = false;
     lt.backend = backend;
     lt.t       = t;
     return true;
 }
 
+bool llama_context::logits_split_start(ggml_backend_t backend, const ggml_tensor * t, const ggml_tensor * x, int64_t n_rows) {
+    logits_top_init(backend);
+
+    auto & lt = logits_top;
+    if (lt.k == 0 || !lt.split_fn || n_rows > lt.MAX_ROWS || t->ne[1] != n_rows || x->ne[1] != n_rows) {
+        return false;
+    }
+
+    // less rows are read from the host for a smaller k
+    const int k = lt.k_next > 0 ? lt.k_next : lt.k_last;
+
+    void * out = ggml_backend_buffer_get_base(lt.buf.get());
+    memset(out, 0xff, n_rows*lt.CAP*sizeof(llama_token_logit));
+    *lt.n_cand = 0;
+    if (!lt.split_fn(backend, &draft_vocab->get_split(), t, x, k, lt.CAP, (ggml_split_head_logit *) out, lt.n_cand)) {
+        return false;
+    }
+    ggml_backend_tensor_get_async(backend, x, lt.states, 0, ggml_nbytes(x));
+    lt.n_rows = n_rows;
+    lt.read   = false;
+    lt.full   = false;
+    lt.split  = true;
+    lt.k_last = k;
+    lt.k_next = 0;
+    lt.t      = nullptr;
+    return true;
+}
+
+void llama_context::logits_split_full(const float * x, int64_t n_rows, float * out) {
+    // no other graph may use the threads of the CPU backend
+    sched_sync_family();
+    synchronize();
+
+    ggml_init_params params = { 2*ggml_tensor_overhead() + ggml_graph_overhead_custom(2, false), nullptr, /*.no_alloc =*/ true };
+    ggml_context_ptr ctx { ggml_init(params) };
+    ggml_tensor * cur = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, model.output->ne[0], n_rows);
+    ggml_tensor * res = ggml_mul_mat(ctx.get(), model.output, cur);
+    ggml_backend_buffer_ptr buf_cur { ggml_backend_cpu_buffer_from_ptr(const_cast<float *>(x), ggml_nbytes(cur)) };
+    ggml_backend_buffer_ptr buf_res { ggml_backend_cpu_buffer_from_ptr(out,                    ggml_nbytes(res)) };
+    ggml_backend_tensor_alloc(buf_cur.get(), cur, const_cast<float *>(x));
+    ggml_backend_tensor_alloc(buf_res.get(), res, out);
+
+    ggml_cgraph * gf = ggml_new_graph_custom(ctx.get(), 2, false);
+    ggml_build_forward_expand(gf, res);
+    if (ggml_backend_graph_compute(backend_cpu, gf) != GGML_STATUS_SUCCESS) {
+        GGML_ABORT("cannot compute the full logits");
+    }
+}
+
+// TIGWELD_SPLIT_HEAD_CHECK=1: compare the entries with the full logits of the CPU, which have other rounding errors
+void llama_context::logits_split_check(int64_t row, int32_t k, const llama_token_logit * top, size_t n) {
+    static struct {
+        int64_t n_rows     = 0;
+        int64_t n_states   = 0;
+        int64_t n_cand     = 0;
+        int64_t n_cand_max = 0;
+        int64_t n_missing  = 0;    // tokens that the CPU puts above the k-th best entry
+        float   missing    = 0.0f; // the largest distance of one
+        float   diff       = 0.0f; // the largest difference of an entry
+    } stats;
+
+    logits_top_fetch();
+    const float * full = logits.data + row*model.vocab.n_tokens();
+
+    std::vector<float> sorted(n);
+    std::vector<bool>  found(model.vocab.n_tokens());
+    for (size_t i = 0; i < n; ++i) {
+        sorted[i] = top[i].logit;
+        if (found[top[i].id]) {
+            LLAMA_LOG_WARN("%s: token %d is there twice\n", __func__, top[i].id);
+        }
+        found[top[i].id] = true;
+        stats.diff = std::max(stats.diff, fabsf(full[top[i].id] - top[i].logit));
+    }
+    std::nth_element(sorted.begin(), sorted.begin() + k - 1, sorted.end(), std::greater<float>());
+    const float low = sorted[k - 1];
+    for (size_t id = 0; id < found.size(); ++id) {
+        if (full[id] > low && !found[id]) {
+            stats.n_missing++;
+            stats.missing = std::max(stats.missing, full[id] - low);
+        }
+    }
+    stats.n_rows++;
+    if (row == 0) {
+        stats.n_states += logits_top.n_rows;
+        stats.n_cand   += *logits_top.n_cand;
+        stats.n_cand_max = std::max(stats.n_cand_max, (int64_t) *logits_top.n_cand);
+    }
+    if (stats.n_rows%1000 == 0) {
+        LLAMA_LOG_WARN("%s: %" PRId64 " rows, k = %d, rows from the host: %.1f per state, at most %" PRId64 " at once, entries differ by at most %.4f, %" PRId64 " missing, by at most %.4f\n", __func__,
+            stats.n_rows, k, (double) stats.n_cand/stats.n_states, stats.n_cand_max, stats.diff, stats.n_missing, stats.missing);
+    }
+}
+
 void llama_context::logits_top_fetch() {
     auto & lt = logits_top;
+    if (lt.n_rows > 0 && lt.split && !lt.full) {
+        logits_split_full(lt.states, lt.n_rows, logits.data);
+        lt.full = true;
+    }
     if (lt.t) {
         ggml_backend_tensor_get_async(lt.backend, lt.t, logits.data, 0, lt.n_rows*model.vocab.n_tokens()*sizeof(float));
         ggml_backend_synchronize(lt.backend);
@@ -1624,6 +1747,12 @@ const llama_token_logit * llama_context::get_logits_top_ith(int32_t i, int32_t k
     if (lt.n_rows == 0 || k > lt.k || !output_swaps.empty()) {
         return nullptr;
     }
+    if (lt.split) {
+        lt.k_next = std::max(lt.k_next, k);
+        if (k > lt.k_last || *lt.n_cand > GGML_SPLIT_HEAD_CAND) {
+            return nullptr;
+        }
+    }
     int64_t row = -1;
     try {
         row = output_resolve_row(i);
@@ -1647,6 +1776,11 @@ const llama_token_logit * llama_context::get_logits_top_ith(int32_t i, int32_t k
         return nullptr;
     }
     lt.read = true;
+
+    static const bool check = getenv("TIGWELD_SPLIT_HEAD_CHECK") != nullptr && atoi(getenv("TIGWELD_SPLIT_HEAD_CHECK")) != 0;
+    if (check && lt.split) {
+        logits_split_check(row, k, res, n);
+    }
     return res;
 }
 
@@ -1688,7 +1822,7 @@ int64_t llama_context::output_resolve_row(int32_t i) const {
 
 float * llama_context::get_logits_ith(int32_t i) {
     // the memory of the full logits was used for another graph
-    const bool lost = logits_top.n_rows > 0 && logits_top.t == nullptr && logits_top.read && !logits_top.full;
+    const bool lost = logits_top.n_rows > 0 && logits_top.t == nullptr && logits_top.read && !logits_top.full && !logits_top.split;
 
     logits_top_fetch();
     output_reorder();
@@ -2558,7 +2692,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         }
     }
 
-    if (draft_vocab && ubatch.token != nullptr) {
+    if (draft_vocab && ubatch.token != nullptr && draft_vocab->has_new(ubatch.token, ubatch.n_tokens)) {
+        // the graph before can still read the list, the other contexts have no graph now
+        ggml_backend_sched_synchronize(sched.get());
         draft_vocab->see(ubatch.token, ubatch.n_tokens);
     }
 
@@ -3165,7 +3301,19 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             float * logits_out = logits.data + n_outputs_prev*n_vocab;
 
             // only if this is the whole batch, the memory of t_logits is used again by the next ubatch
-            const bool top = (int64_t) n_outputs == (int64_t) n_outputs_all && ubatch.n_tokens == n_tokens_all && n_tokens_all <= logits_top.MAX_ROWS && logits_top_start(backend_res, t_logits, n_outputs);
+            bool top = (int64_t) n_outputs == (int64_t) n_outputs_all && ubatch.n_tokens == n_tokens_all && n_tokens_all <= logits_top.MAX_ROWS && res->t_logits_ids == nullptr &&
+                logits_top_start(backend_res, t_logits, n_outputs);
+
+            if (res->t_logits_ids != nullptr) {
+                ggml_tensor * x = res->get_embd();
+                if ((int64_t) n_outputs != (int64_t) n_outputs_all || !logits_split_start(backend_res, t_logits, x, n_outputs)) {
+                    std::vector<float> states(ggml_nelements(x));
+                    ggml_backend_sched_synchronize(res->get_sched());
+                    ggml_backend_tensor_get(x, states.data(), 0, ggml_nbytes(x));
+                    logits_split_full(states.data(), n_outputs, logits_out);
+                }
+                top = true;
+            }
 
             if (n_outputs && !top) {
                 GGML_ASSERT( n_outputs_prev + n_outputs <= n_outputs_all);

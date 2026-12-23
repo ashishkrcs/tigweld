@@ -3,6 +3,7 @@
 #include "llama.h"
 
 #include "ggml-cpp.h"
+#include "ggml-split-head.h"
 
 #include <cstdint>
 #include <memory>
@@ -15,23 +16,45 @@ struct llama_model;
 // TIGWELD_DRAFT_VOCAB:      file with i32 token ids, the most used ones first
 // TIGWELD_DRAFT_VOCAB_N:    number of tokens that stay in the list
 // TIGWELD_DRAFT_VOCAB_SEEN: number of tokens that are replaced by the ones that the context reads
+//
+// TIGWELD_SPLIT_HEAD: file with the directions for llama_split_head_encode
+// the output matrix can stay in host memory then (-ot "^output\.weight$=CPU"), the target context also uses the list, see ggml-split-head.h
 class llama_draft_vocab {
 public:
     // nullptr if there is no list or the output matrix cannot be read by rows
-    static std::unique_ptr<llama_draft_vocab> create(const llama_model & model);
+    // split: only for an output matrix in host memory, with the coarse copy of its rows on the device
+    static std::shared_ptr<llama_draft_vocab> create(const llama_model & model, bool split);
 
-    // add tokens and write the changes to the device, no graph of the context may run
+    bool has_new(const llama_token * tokens, size_t n) const;
+
+    // add tokens and write the changes to the device, no graph of the contexts may run
     void see(const llama_token * tokens, size_t n);
 
-    ggml_tensor * get_ids() const { return ids; } // I32 [n]
+    ggml_tensor * get_ids()  const { return ids; }  // I32 [n]
+    ggml_tensor * get_rows() const { return rows; } // [n_embd, n], nullptr if the output matrix is on the device
+
+    const ggml_split_head & get_split() const { return split; }
 
 private:
+    bool create_split(const char * path_dirs, ggml_backend_buffer_type_t buft);
+
+    const ggml_tensor *     output = nullptr;
     ggml_context_ptr        ctx;
     ggml_backend_buffer_ptr buf;
-    ggml_tensor *           ids = nullptr;
+    ggml_context_ptr        ctx_split;
+    ggml_backend_buffer_ptr buf_split;
+    ggml_tensor *           ids    = nullptr;
+    ggml_tensor *           rows   = nullptr;
+    ggml_tensor *           listed = nullptr; // I32, a bit per token
+    ggml_split_head         split  = {};
 
     std::vector<llama_token> list;
-    std::vector<bool>        has;    // per token of the vocabulary
+    std::vector<uint32_t>    has;    // a bit per token of the vocabulary
+    std::vector<char>        staging;
     size_t n_fixed = 0;
     size_t next    = 0;              // the entry that the next new token replaces
+
+    bool in_list(llama_token id) const { return has[id/32] >> (id%32) & 1; }
+    bool is_new (llama_token id) const { return id >= 0 && id < output->ne[1] && !in_list(id); }
+    void upload(size_t first, size_t last);
 };

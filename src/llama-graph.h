@@ -1243,6 +1243,11 @@ struct llm_graph_context {
              ggml_tensor * cur,
                      int   il) const;
 
+    // the logits of the target model. If the output matrix is split, only of the tokens in draft_vocab, the context gets the others from t_embd
+    ggml_tensor * build_output_head(
+              ggml_tensor * w,
+              ggml_tensor * cur) const;
+
     // the logits of a draft model, only of the tokens in draft_vocab if it is set and the samplers run on the device
     ggml_tensor * build_draft_head(
               ggml_tensor * w,
