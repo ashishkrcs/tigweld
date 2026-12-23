@@ -1264,6 +1264,12 @@ static bool qwen4exp_graph_dag() {
     return res;
 }
 
+// the CUDA backend can run the front of an attention layer as one kernel (see attn-front.cuh), that kernel needs the usual order of the nodes
+static bool qwen4exp_graph_dag_attn() {
+    static const bool fuse = getenv("TIGWELD_ATTN_FUSE") != nullptr && atoi(getenv("TIGWELD_ATTN_FUSE")) != 0;
+    return qwen4exp_graph_dag() && !fuse;
+}
+
 // Dense GQA self-attention over the cells that the QSA mask keeps.
 ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
         llm_graph_input_attn_kv * inp,
@@ -1289,7 +1295,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
     // these nodes are added to the graph together so that they are not reordered
     // by doing so, the number of splits in the graph is reduced
     // expand k later to enable rope fusion which directly writes into k-v cache
-    const bool q_last = qwen4exp_graph_dag();
+    const bool q_last = qwen4exp_graph_dag_attn();
     if (!q_last) {
         ggml_build_forward_expand(gf, q_cur);
     }
@@ -1370,7 +1376,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     const bool qsa = inp_kpool != nullptr && hparams.dsv4_compress_ratios[il] > 0;
 
     // the matmul of Q first: its result is allocated before the tensors of the indexer, which can then run beside it
-    const bool q_first = qwen4exp_graph_dag();
+    const bool q_first = qwen4exp_graph_dag_attn();
 
     ggml_tensor * sel_rows = nullptr;
     ggml_tensor * sel = nullptr;

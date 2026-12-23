@@ -5,6 +5,7 @@
 #include "fusion.cuh"
 #include "gdn-block.cuh"
 #include "hc-mix.cuh"
+#include "match-utils.cuh"
 #include "mmvq.cuh"
 #include "moe-router.cuh"
 #include "q8-share.cuh"
@@ -204,10 +205,6 @@ struct q8_chain {
     int           end() const { return idxs[n - 1]; }
     ggml_tensor * out() const { return nodes[n - 1]; } // its q8_1 rows are written
 };
-
-static bool is_f32(const ggml_tensor * t) {
-    return t != nullptr && t->type == GGML_TYPE_F32 && t->nb[0] == sizeof(float);
-}
 
 static bool is_unary(const ggml_tensor * t, ggml_unary_op op) {
     return t->op == GGML_OP_UNARY && ggml_get_unary_op(t) == op;
@@ -418,6 +415,11 @@ static T * hc_mix_memory(T (& symbol)[HC_MIX_MAX_CTX][n], const int slot) {
     return data[slot];
 }
 
+uint32_t * ggml_cuda_barrier_counter(const ggml_backend_cuda_context & ctx, const int index) {
+    const int slot = hc_mix_slot(ctx);
+    return slot < 0 ? nullptr : hc_mix_memory(hc_mix_arrived, slot) + index;
+}
+
 struct hc_mix_nodes {
     int end;
     ggml_tensor * post;
@@ -433,11 +435,6 @@ struct hc_mix_nodes {
     float inject_scale;
     float eps;
 };
-
-// t is a view of all the data of src
-static bool is_view_of(const ggml_tensor * t, const ggml_tensor * src) {
-    return t == src || (t->view_src == src && t->view_offs == 0 && ggml_nelements(t) == ggml_nelements(src) && ggml_is_contiguous(t) && t->type == src->type);
-}
 
 static bool hc_mix_match(const ggml_cgraph * cgraph, const int i, hc_mix_nodes & m) {
     static constexpr ggml_op ops[] = {
@@ -836,24 +833,6 @@ struct gdn_block_nodes {
     int  n_pend;
     bool keep;
 };
-
-// t has the values of src from value offs on, with this shape and these strides (in values)
-static bool is_part_of(const ggml_tensor * t, const ggml_tensor * src, const int64_t offs, const std::array<int64_t, 4> & ne, const std::array<int64_t, 3> & stride) {
-    const auto root = [](const ggml_tensor * v) { return v->view_src != nullptr ? v->view_src : v; };
-    if (!is_f32(t) || root(t) != root(src) || t->view_offs != src->view_offs + offs*sizeof(float)) {
-        return false;
-    }
-    for (int d = 0; d < 4; ++d) {
-        if (t->ne[d] != ne[d] || (d > 0 && ne[d] > 1 && t->nb[d] != stride[d - 1]*sizeof(float))) {
-            return false;
-        }
-    }
-    return true;
-}
-
-static bool is_i32(const ggml_tensor * t, const int64_t n) {
-    return t != nullptr && t->type == GGML_TYPE_I32 && t->nb[0] == sizeof(int32_t) && t->ne[0] == n && ggml_nelements(t) == n;
-}
 
 // no checks of the data pointers
 static bool gdn_block_match(const ggml_cgraph * cgraph, const int i, gdn_block_nodes & m) {
