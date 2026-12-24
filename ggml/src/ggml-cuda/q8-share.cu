@@ -776,7 +776,7 @@ static int moe_router_try(ggml_backend_cuda_context & ctx, const ggml_cgraph * c
     ggml_cuda_stream_context & host = ctx.stream_context();
     const auto get_host = [&](const ggml_tensor * t) -> void * {
         // a later node can have the same place
-        for (int j = m.end; j < cgraph->n_nodes && t != nullptr; ++j) {
+        for (int j = m.end + 1; j < cgraph->n_nodes && t != nullptr; ++j) {
             const ggml_tensor * node = cgraph->nodes[j];
             if (!ggml_cuda_is_view_or_noop(node) && ggml_cuda_tensors_overlap(node, t)) {
                 return nullptr;
