@@ -22,6 +22,11 @@
 // llama_memory_hybrid_idx
 //
 
+// the index keys stay at 8 bits when K and V have 4
+static ggml_type kpool_type(ggml_type type_k) {
+    return type_k == GGML_TYPE_NVFP4 ? GGML_TYPE_Q8_0 : type_k;
+}
+
 // the layout of the K tensors of the indexer cache with TIGWELD_KPOOL_PACK=1, see kpool_pack
 struct kpool_pack_layout {
     uint32_t n_ring  = 0; // 0: no such layout
@@ -72,7 +77,7 @@ static uint32_t kv_slots_ring() {
 static uint32_t kv_slots_rows(const llama_hparams & hparams, ggml_type type_k, ggml_type type_v, bool v_trans, uint32_t kv_size, uint32_t n_seq_max, uint32_t n_ubatch) {
     const int n_env = env_int("TIGWELD_KV_SLOTS", 0);
     // the graphs have lists of blocks only with TIGWELD_QSA_ONE=1, which needs the packed index keys
-    if (n_env <= 0 || env_int("TIGWELD_QSA_ONE", 0) == 0 || v_trans || kpool_pack_layout(hparams, type_k, kv_size, n_seq_max, n_ubatch).n_ring == 0) {
+    if (n_env <= 0 || env_int("TIGWELD_QSA_ONE", 0) == 0 || v_trans || kpool_pack_layout(hparams, kpool_type(type_k), kv_size, n_seq_max, n_ubatch).n_ring == 0) {
         return 0;
     }
     // the CUDA kernels copy words of 16 bytes and know blocks of 4 cells
@@ -138,9 +143,9 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
         LLAMA_LOG_INFO("%s: creating indexer KV cache, size = %u cells\n", __func__, kv_size);
 
         return new llama_kv_cache(
-            model, no_alloc, hparams_idx, type_k, type_v, v_trans, offload, unified,
+            model, no_alloc, hparams_idx, kpool_type(type_k), type_v, v_trans, offload, unified,
             kv_size, n_seq_max, n_swa, swa_type,
-            nullptr, filter_idx, nullptr, nullptr, "idx_", false, kpool_pack_layout(hparams_idx, type_k, kv_size, n_seq_max, n_ubatch).n_rows);
+            nullptr, filter_idx, nullptr, nullptr, "idx_", false, kpool_pack_layout(hparams_idx, kpool_type(type_k), kv_size, n_seq_max, n_ubatch).n_rows);
     }()) {}
 
 llama_memory_context_ptr llama_memory_hybrid_idx::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {

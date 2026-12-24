@@ -1,7 +1,7 @@
 #pragma once
 
 // Attention of the sparse layers of qwen4exp for the large batches of a prompt, with the m16n8k8 FP16 MMA (Turing).
-// A block has 64 queries: 8 tokens, they share one list of cells, and 8 Q heads, they share one K/V head. It reads the listed Q8_0 rows directly from the caches.
+// A block has 64 queries: 8 tokens, they share one list of cells, and 8 Q heads, they share one K/V head. It reads the listed Q8_0 or NVFP4 rows directly from the caches.
 // 8 warps go through the list in rounds of 128 cells: each warp multiplies 16 keys with all queries, then each warp adds up 32 of the 256 values for all queries.
 // Each load is issued one step ahead of its use, so the latency of the VRAM hides behind the MMAs of the step before.
 
@@ -25,8 +25,8 @@ constexpr size_t PP_FA_SHARED = (PP_FA_Q_SH + PP_FA_P_SH + PP_FA_X_SH)*16 + 2*PP
 
 struct pp_fattn_args {
     const uint8_t * q;    // F32  [256, n_tokens, 8*n_head_kv]
-    const uint8_t * k;    // Q8_0 [256, n_kv, n_head_kv]
-    const uint8_t * v;    // Q8_0 [256, n_kv, n_head_kv]
+    const uint8_t * k;    // Q8_0 or NVFP4 [256, n_kv, n_head_kv]
+    const uint8_t * v;    // Q8_0 or NVFP4 [256, n_kv, n_head_kv]
     const uint8_t * mask; // F16  [n_res, n_groups*8]
     const uint8_t * rows; // I32  [n_res, n_groups]
     const int     * n_rows;
@@ -51,8 +51,37 @@ static __device__ __forceinline__ uint32_t pp_fa_decode(const uint32_t w, const 
     return *(const uint32_t *) &h;
 }
 
+// NVFP4: a block of 64 values has 4 scales of 1 byte (E4M3 without a sign), then 4 groups of 16 codes (E2M1), byte j of a group has the values j and j + 8.
+// The products are exact in FP16. They are 1/PP_FA_NV4_UP of the values, so that every scale has a place in FP16.
+constexpr float PP_FA_NV4_UP = 128.0f;
+
+// __hmul2 flushes subnormal numbers with -use_fast_math
+static __device__ __forceinline__ uint32_t pp_fa_mul2(const uint32_t a, const uint32_t b) {
+    uint32_t r;
+    asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(r) : "r"(a), "r"(b));
+    return r;
+}
+
+// a nibble of the selector: 0 to 3 a byte of x, 4 to 7 a byte of y, 8 more: 0 if the byte is less than 0x80
+static __device__ __forceinline__ uint32_t pp_fa_prmt(const uint32_t x, const uint32_t y, const uint32_t sel) {
+    uint32_t r;
+    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(r) : "r"(x), "r"(y), "r"(sel));
+    return r;
+}
+
+// scales in the bytes 0 and 2 of b, the other bytes are 0. In the place of the FP16 exponent they are 2^-8 of their value, also the subnormal ones
+static __device__ __forceinline__ uint32_t pp_fa_scales_nv4(const uint32_t b) {
+    return pp_fa_mul2(b << 7, 0x78007800u);
+}
+
+// the values of the nibbles n and n + 4 of w. The bits of a code are 2^-14 of its value in FP16, also for the codes without an exponent
+static __device__ __forceinline__ uint32_t pp_fa_decode_nv4(const uint32_t w, const int n, const uint32_t d) {
+    const uint32_t m = n == 3 ? w >> 3 : w << (9 - 4*n);
+    return pp_fa_mul2((m & 0x0E000E00u) | ((w << (12 - 4*n)) & 0x80008000u), d);
+}
+
 // used length of each list: the place behind the last entry that is not -1. One block per list
-__global__ void pp_fattn_len_kernel(const uint8_t * __restrict__ rows_all, int * __restrict__ n_rows, const int64_t rs1, const int n_res) {
+static __global__ void pp_fattn_len_kernel(const uint8_t * __restrict__ rows_all, int * __restrict__ n_rows, const int64_t rs1, const int n_res) {
     __shared__ int warp_len[PP_FA_WARPS];
     const int tid  = threadIdx.y*32 + threadIdx.x;
     const int step = 32*PP_FA_WARPS;
@@ -85,8 +114,19 @@ __global__ void pp_fattn_len_kernel(const uint8_t * __restrict__ rows_all, int *
 // Order of the 256 values in the MMA steps: a lane takes 8 values of each Q8_0 block, as 2 words in 4 steps. The words are the ones in memory, a block has 34 bytes,
 // so the words of the even blocks begin with value 2.
 
-// the words of two blocks for this lane: d0 b0[0..1] | b0[2..] | b0[30..31] d1 | b1[..]
+// NVFP4: a lane takes one group of 16 values of each block, as 2 words in 8 steps.
+
+// Q8_0: the words of two blocks for this lane: d0 b0[0..1] | b0[2..] | b0[30..31] d1 | b1[..]
+// NVFP4: the scales and the group of this lane
+template <bool nv4>
 static __device__ __forceinline__ void pp_fa_load_keys(uint32_t (&w)[6], const uint8_t * row, const int pair, const int lc) {
+    if constexpr (nv4) {
+        const uint8_t * p = row + pair*36;
+        w[0] = pp_fa_ld(p);
+        w[1] = pp_fa_ld(p + 4 + lc*8);
+        w[2] = pp_fa_ld(p + 8 + lc*8);
+        return;
+    }
     const uint8_t * p = row + pair*68;
     w[0] = pp_fa_ld(p);
     w[1] = pp_fa_ld(p +  4 + lc*8);
@@ -136,7 +176,8 @@ static __device__ __forceinline__ void pp_fa_reduce_warp(float (&x)[PP_FA_HEADS]
     }
 }
 
-__global__ void __launch_bounds__(32*PP_FA_WARPS, 1) pp_fattn_kernel(const pp_fattn_args a) {
+template <bool nv4>
+static __global__ void __launch_bounds__(32*PP_FA_WARPS, 1) pp_fattn_kernel(const pp_fattn_args a) {
     const int lane = threadIdx.x;
     const int warp = threadIdx.y;
     const int tid  = warp*32 + lane;
@@ -154,7 +195,10 @@ __global__ void __launch_bounds__(32*PP_FA_WARPS, 1) pp_fattn_kernel(const pp_fa
     const int       n_list = a.n_rows[blockIdx.x];
     const int     * rows   = (const int *) (a.rows + (int64_t) blockIdx.x*a.rs1);
     const uint8_t * k_head = a.k + hkv*a.ks2;
-    const uint8_t * v_head = a.v + hkv*a.vs2 + ((34*warp) & ~3); // the values of this warp
+    const uint8_t * v_head = a.v + hkv*a.vs2 + (nv4 ? 36*(warp >> 1) : (34*warp) & ~3); // the values of this warp
+    const int       v_sub  = 2*(warp & 1) + (lr >> 2); // NVFP4: the lane has 4 values of this group
+    const int       v_word = nv4 ? 4 + 8*v_sub + (lr & 2)*2 : 4 + lr*4;
+    const float     q_up   = nv4 ? PP_FA_NV4_UP*a.scale : a.scale;
 
 #pragma unroll 4
     for (int i = tid; i < 64*PP_FA_GROUP*PP_FA_HEADS; i += 32*PP_FA_WARPS) {
@@ -162,7 +206,7 @@ __global__ void __launch_bounds__(32*PP_FA_WARPS, 1) pp_fattn_kernel(const pp_fa
         const int block = n >> 3;
         const int token = (i >> 6) & 7;
         const int head  = i >> 9;
-        const int n0    = (n & 7)*4 + (block & 1 ? 0 : 2);
+        const int n0    = (n & 7)*4 + (nv4 || (block & 1) ? 0 : 2);
         float2 x = make_float2(0.0f, 0.0f);
         float2 y = make_float2(0.0f, 0.0f);
         if (tok0 + token < a.n_tokens) {
@@ -170,9 +214,11 @@ __global__ void __launch_bounds__(32*PP_FA_WARPS, 1) pp_fattn_kernel(const pp_fa
             x = q[n0/2];
             y = q[((n0 + 2) & 31)/2];
         }
-        uint32_t * d = (uint32_t *) (q_sh + ((block*4 + (n & 1)*2)*2 + (head >> 2))*32 + token*4 + ((n >> 1) & 3)) + (head & 3);
-        d[0]      = pp_half2(a.scale*x.x, a.scale*y.x);
-        d[2*32*4] = pp_half2(a.scale*x.y, a.scale*y.y);
+        const int step = nv4 ? (n >> 4)*8 + (n & 1)*4 + ((n >> 1) & 1) : block*4 + (n & 1)*2;
+        const int col  = nv4 ? (n >> 2) & 3 : (n >> 1) & 3;
+        uint32_t * d = (uint32_t *) (q_sh + (step*2 + (head >> 2))*32 + token*4 + col) + (head & 3);
+        d[0]                    = pp_half2(q_up*x.x, q_up*y.x);
+        d[(nv4 ? 2 : 1)*2*32*4] = pp_half2(q_up*x.y, q_up*y.y);
     }
     if (tid < PP_FA_CELLS) {
         r_sh[tid] = tid < n_list ? rows[tid] : -1;
@@ -200,7 +246,7 @@ __global__ void __launch_bounds__(32*PP_FA_WARPS, 1) pp_fattn_kernel(const pp_fa
 #pragma unroll
         for (int e = 0; e < 2; ++e) {
             kp[e] = k_head + (int64_t) max(rc[ck + e*8], 0)*a.ks1;
-            pp_fa_load_keys(kw[e], kp[e], 0, lc);
+            pp_fa_load_keys<nv4>(kw[e], kp[e], 0, lc);
         }
     };
     const auto load_values = [&](const int * rc, const int s4) {
@@ -210,7 +256,7 @@ __global__ void __launch_bounds__(32*PP_FA_WARPS, 1) pp_fattn_kernel(const pp_fa
             for (int e = 0; e < 2; ++e) {
                 const uint8_t * p = v_head + (int64_t) max(rc[((s4*4 + s) >> 1)*16 + (s & 1)*4 + lc + e*8], 0)*a.vs1;
                 vw[s][e][0] = pp_fa_ld(p);
-                vw[s][e][1] = pp_fa_ld(p + 4 + lr*4);
+                vw[s][e][1] = pp_fa_ld(p + v_word);
             }
         }
     };
@@ -246,6 +292,12 @@ __global__ void __launch_bounds__(32*PP_FA_WARPS, 1) pp_fattn_kernel(const pp_fa
                 uint32_t d[2][2];
 #pragma unroll
                 for (int e = 0; e < 2; ++e) {
+                    if constexpr (nv4) {
+                        w[0][e] = kw[e][1];
+                        w[1][e] = kw[e][2];
+                        d[0][e] = pp_fa_scales_nv4(((kw[e][0] >> (8*lc)) & 0xFFu)*0x00010001u);
+                        continue;
+                    }
                     w[0][e] = kw[e][1];
                     w[1][e] = lc == 3 ? (kw[e][2] & 0xFFFFu) | (kw[e][0] & 0xFFFF0000u) : kw[e][2];
                     w[2][e] = kw[e][4];
@@ -254,15 +306,15 @@ __global__ void __launch_bounds__(32*PP_FA_WARPS, 1) pp_fattn_kernel(const pp_fa
                     d[1][e] = (kw[e][3] >> 16) | (kw[e][3] & 0xFFFF0000u);
                 }
                 if (pair < 3) {
-                    pp_fa_load_keys(kw[0], kp[0], pair + 1, lc);
-                    pp_fa_load_keys(kw[1], kp[1], pair + 1, lc);
+                    pp_fa_load_keys<nv4>(kw[0], kp[0], pair + 1, lc);
+                    pp_fa_load_keys<nv4>(kw[1], kp[1], pair + 1, lc);
                 } else {
                     load_values(rc, 0);
                 }
 #pragma unroll
                 for (int s = 0; s < 8; ++s) {
-                    const uint32_t a0 = pp_fa_decode(w[s >> 1][0] >> (8*(s & 1)), d[s >> 2][0]);
-                    const uint32_t a1 = pp_fa_decode(w[s >> 1][1] >> (8*(s & 1)), d[s >> 2][1]);
+                    const uint32_t a0 = nv4 ? pp_fa_decode_nv4(w[s >> 2][0], s & 3, d[0][0]) : pp_fa_decode(w[s >> 1][0] >> (8*(s & 1)), d[s >> 2][0]);
+                    const uint32_t a1 = nv4 ? pp_fa_decode_nv4(w[s >> 2][1], s & 3, d[0][1]) : pp_fa_decode(w[s >> 1][1] >> (8*(s & 1)), d[s >> 2][1]);
                     const uint4 b0 = q_sh[((pair*8 + s)*2 + 0)*32 + lane];
                     const uint4 b1 = q_sh[((pair*8 + s)*2 + 1)*32 + lane];
                     pp_mma_f16(c[0], a0, a1, b0.x);
@@ -352,6 +404,11 @@ __global__ void __launch_bounds__(32*PP_FA_WARPS, 1) pp_fattn_kernel(const pp_fa
             uint32_t d[4];
 #pragma unroll
             for (int s = 0; s < 4; ++s) {
+                if constexpr (nv4) {
+                    w[s][0] = pp_fa_prmt(vw[s][0][1], vw[s][1][1], lr & 1 ? 0x7632 : 0x5410);
+                    d[s]    = pp_fa_scales_nv4(pp_fa_prmt(vw[s][0][0], vw[s][1][0], 0xC480 + 0x1111*v_sub));
+                    continue;
+                }
 #pragma unroll
                 for (int e = 0; e < 2; ++e) {
                     w[s][e] = even && lr == 7 ? (vw[s][e][1] & 0xFFFFu) | (vw[s][e][0] & 0xFFFF0000u) : vw[s][e][1];
@@ -365,10 +422,10 @@ __global__ void __launch_bounds__(32*PP_FA_WARPS, 1) pp_fattn_kernel(const pp_fa
             }
 #pragma unroll
             for (int s = 0; s < 4; ++s) {
-                const uint32_t a00 = pp_fa_decode(__byte_perm(w[s][0], w[s][1], 0x4400), d[s]);
-                const uint32_t a01 = pp_fa_decode(__byte_perm(w[s][0], w[s][1], 0x5511), d[s]);
-                const uint32_t a10 = pp_fa_decode(__byte_perm(w[s][0], w[s][1], 0x6622), d[s]);
-                const uint32_t a11 = pp_fa_decode(__byte_perm(w[s][0], w[s][1], 0x7733), d[s]);
+                const uint32_t a00 = nv4 ? pp_fa_decode_nv4(w[s][0], 0, d[s]) : pp_fa_decode(__byte_perm(w[s][0], w[s][1], 0x4400), d[s]);
+                const uint32_t a01 = nv4 ? pp_fa_decode_nv4(w[s][0], 1, d[s]) : pp_fa_decode(__byte_perm(w[s][0], w[s][1], 0x5511), d[s]);
+                const uint32_t a10 = nv4 ? pp_fa_decode_nv4(w[s][0], 2, d[s]) : pp_fa_decode(__byte_perm(w[s][0], w[s][1], 0x6622), d[s]);
+                const uint32_t a11 = nv4 ? pp_fa_decode_nv4(w[s][0], 3, d[s]) : pp_fa_decode(__byte_perm(w[s][0], w[s][1], 0x7733), d[s]);
                 const uint4 b0 = p_sh[((s4*4 + s)*2 + 0)*32 + (lane ^ ((s & 1)*4))];
                 const uint4 b1 = p_sh[((s4*4 + s)*2 + 1)*32 + (lane ^ ((s & 1)*4))];
                 const uint32_t b[PP_FA_HEADS] = { b0.x, b0.y, b0.z, b0.w, b1.x, b1.y, b1.z, b1.w };
@@ -396,8 +453,14 @@ __global__ void __launch_bounds__(32*PP_FA_WARPS, 1) pp_fattn_kernel(const pp_fa
         if (token < a.n_tokens) {
 #pragma unroll
             for (int t = 0; t < PP_FA_HEADS; ++t) {
-                const float f = r[t][j] > 0.0f ? 1.0f/r[t][j] : 0.0f;
+                const float f = r[t][j] > 0.0f ? (nv4 ? PP_FA_NV4_UP : 1.0f)/r[t][j] : 0.0f;
                 float * d = (float *) (a.dst + (int64_t) token*a.ds2 + (int64_t) (hkv*PP_FA_HEADS + t)*a.ds1);
+                if constexpr (nv4) {
+                    d += (warp >> 1)*64 + v_sub*16 + (lr & 3)*2;
+                    *(float2 *) (d + 0) = make_float2(o[0][t][j]*f,     o[1][t][j]*f);
+                    *(float2 *) (d + 8) = make_float2(o[0][t][j + 2]*f, o[1][t][j + 2]*f);
+                    continue;
+                }
                 *(float2 *) (d + x0) = make_float2(o[0][t][j]*f, o[0][t][j + 2]*f);
                 *(float2 *) (d + x1) = make_float2(o[1][t][j]*f, o[1][t][j + 2]*f);
             }
@@ -406,9 +469,10 @@ __global__ void __launch_bounds__(32*PP_FA_WARPS, 1) pp_fattn_kernel(const pp_fa
 }
 
 // n_rows: n_groups ints of device memory
+template <bool nv4 = false>
 static inline void pp_fattn_launch(pp_fattn_args a, int * n_rows, const int n_res, const int n_head_kv, cudaStream_t stream) {
     const int n_groups = (a.n_tokens + PP_FA_GROUP - 1)/PP_FA_GROUP;
     pp_fattn_len_kernel<<<dim3(n_groups), dim3(32, PP_FA_WARPS), 0, stream>>>(a.rows, n_rows, a.rs1, n_res);
     a.n_rows = n_rows;
-    pp_fattn_kernel<<<dim3(n_groups, n_head_kv), dim3(32, PP_FA_WARPS), PP_FA_SHARED, stream>>>(a);
+    pp_fattn_kernel<nv4><<<dim3(n_groups, n_head_kv), dim3(32, PP_FA_WARPS), PP_FA_SHARED, stream>>>(a);
 }

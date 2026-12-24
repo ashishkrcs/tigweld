@@ -313,10 +313,16 @@ llama_kv_cache::llama_kv_cache(
                     model.attn_rot ? "LLAMA_ATTN_ROT_DISABLE" : "llama_model_set_attn_rot");
         }
 
+        // models that are trained for K and V in NVFP4 expect the plain values
+        const auto wants_rot = [](const ggml_type type) {
+            static const char * env = getenv("TIGWELD_NVFP4_ROT");
+            return ggml_is_quantized(type) && (type != GGML_TYPE_NVFP4 || (env != nullptr && atoi(env) != 0));
+        };
+
         bool attn_rot_k =
             !attn_rot_disable &&
             n_embd_head_k_all > 0 &&
-            ggml_is_quantized(type_k) &&
+            wants_rot(type_k) &&
             hparams.n_embd_head_k() % 64 == 0;
 
         // always create Hadamard rotation tensors for lightning indexer keys
@@ -327,7 +333,7 @@ llama_kv_cache::llama_kv_cache(
         const bool attn_rot_v =
             !attn_rot_disable &&
             n_embd_head_v_all > 0 &&
-            ggml_is_quantized(type_v) &&
+            wants_rot(type_v) &&
             hparams.n_embd_head_v() % 64 == 0;
 
         if (attn_rot_k) {
@@ -1586,7 +1592,8 @@ ggml_tensor * llama_kv_cache::get_v(ggml_context * ctx, int32_t il, uint32_t n_k
 }
 
 ggml_tensor * llama_kv_cache::get_k_scale(int32_t il) const {
-    if (!ggml_needs_scale(type_k())) {
+    // the blocks of NVFP4 have scales of their own
+    if (type_k() != GGML_TYPE_F8_E4M3) {
         return nullptr;
     }
 
@@ -1596,7 +1603,7 @@ ggml_tensor * llama_kv_cache::get_k_scale(int32_t il) const {
 }
 
 ggml_tensor * llama_kv_cache::get_v_scale(int32_t il) const {
-    if (!ggml_needs_scale(type_v())) {
+    if (type_v() != GGML_TYPE_F8_E4M3) {
         return nullptr;
     }
 

@@ -2,7 +2,7 @@
 
 // One kernel for the front of an attention layer that selects its cells with a block index, for batches of 1 to 8 tokens:
 //   index query, K, V, index key = matmuls of the input of the layer with BF16 matrices,
-//   Q and K = Hadamard transform(rope(RMS norm * gamma)), V = Hadamard transform(V), K and V go to the Q8_0 cache,
+//   Q and K = Hadamard transform(rope(RMS norm * gamma)), V = Hadamard transform(V), K and V go to the Q8_0 cache, or without the transforms to a NVFP4 cache,
 //   index query = rope(RMS norm * gamma), index key: goes to the Q8_0 cache of the index,
 //   pooled keys = rope(RMS norm(mean of 4 index keys) * gamma), go to the second half of the rows of the index or to rows of their own.
 // As 4 matmuls and 20 small kernels, half of the time goes to starts and ends. Here each block does its part of the matmuls,
@@ -12,6 +12,7 @@
 #include "common.cuh"
 #include "common-math.cuh"
 #include "common-reduce.cuh"
+#include "cpy-utils.cuh"
 #include "hc-mix.cuh"
 #include "mmvf-few.cuh"
 
@@ -48,7 +49,7 @@ struct attn_front_args {
     const float   * gamma_ik;
     char          * cache_i;    // Q8_0 rows [2*idx]: index key, pooled key or zeros
     char          * cache_p;    // Q8_0 rows [idx]: pooled keys, in the rows of cache_i or after them
-    char          * cache_k;    // Q8_0 rows [head*KV]
+    char          * cache_k;    // Q8_0 or NVFP4 rows [head*KV]
     char          * cache_v;
     const int64_t * cells_i;    // [nt] rows of the caches for the tokens
     const int64_t * cells_k;
@@ -75,6 +76,8 @@ struct attn_front_args {
     float           pool_scale;
     float           had_k;      // scale of the Hadamard transforms
     float           had_v;
+    bool            rotated;    // with the Hadamard transforms
+    bool            nvfp4;      // type of the K/V rows
     int             n_head;     // ATTN_FRONT_HEAD and ATTN_FRONT_IDX, as divisors that the compiler does not know
     int             n_idx;
 };
@@ -147,6 +150,28 @@ static __device__ __forceinline__ void attn_front_store_q8(char * block, const f
     }
 }
 
+// 32 values as a half of a NVFP4 block, as quantize_f32_nvfp4_block
+static __device__ __forceinline__ void attn_front_store_nvfp4(char * block, const int half, const float v, const int lane) {
+    float amax = fabsf(v);
+#pragma unroll
+    for (int k = 1; k < QK_NVFP4_SUB; k <<= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, k));
+    }
+    const uint32_t d    = nvfp4_scale(amax);
+    const uint32_t low  = nvfp4_code(v, ggml_cuda_ue4m3_to_fp32(d));
+    const uint32_t high = __shfl_xor_sync(0xffffffff, low, QK_NVFP4_SUB/2);
+
+    block_nvfp4 * y = (block_nvfp4 *) block;
+    const int     s = 2*half + lane/QK_NVFP4_SUB;
+    const int     j = lane % QK_NVFP4_SUB;
+    if (j < QK_NVFP4_SUB/2) {
+        y->qs[s*QK_NVFP4_SUB/2 + j] = low | (high << 4);
+    }
+    if (j == 0) {
+        y->d[s] = d;
+    }
+}
+
 // a head of Q, K or V
 static __device__ __forceinline__ void attn_front_head(const attn_front_args & a, const int h, const int t, const int lane) {
     const bool is_q = h < ATTN_FRONT_Q;
@@ -176,31 +201,33 @@ static __device__ __forceinline__ void attn_front_head(const attn_front_args & a
         x[1] = attn_front_turn1(x0, x1, r);
     }
 
-    // as fwht_cuda, V has rows of 64 values
-    const float had = is_v ? a.had_v : a.had_k;
-#pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        x[i] = x[i]*had;
-    }
-#pragma unroll
-    for (int b = 1; b < WARP_SIZE; b *= 2) {
+    if (a.rotated) {
+        // as fwht_cuda, V has rows of 64 values
+        const float had = is_v ? a.had_v : a.had_k;
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
-            const float val  = x[i];
-            const float val2 = __shfl_xor_sync(0xffffffff, val, b);
-            x[i] = (lane & b) == 0 ? val + val2 : val2 - val;
+            x[i] = x[i]*had;
         }
-    }
 #pragma unroll
-    for (int step = 1; step < 8; step *= 2) {
-        if (step == 1 || !is_v) {
+        for (int b = 1; b < WARP_SIZE; b *= 2) {
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
-                if ((i & step) == 0) {
-                    const float u = x[i];
-                    const float v = x[i + step];
-                    x[i]        = u + v;
-                    x[i + step] = u - v;
+                const float val  = x[i];
+                const float val2 = __shfl_xor_sync(0xffffffff, val, b);
+                x[i] = (lane & b) == 0 ? val + val2 : val2 - val;
+            }
+        }
+#pragma unroll
+        for (int step = 1; step < 8; step *= 2) {
+            if (step == 1 || !is_v) {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    if ((i & step) == 0) {
+                        const float u = x[i];
+                        const float v = x[i + step];
+                        x[i]        = u + v;
+                        x[i + step] = u - v;
+                    }
                 }
             }
         }
@@ -213,10 +240,19 @@ static __device__ __forceinline__ void attn_front_head(const attn_front_args & a
             dst[i*WARP_SIZE + lane] = x[i];
         }
     } else {
-        char * dst = (is_v ? a.cache_v + a.cells_v[t]*a.stride_v : a.cache_k + a.cells_k[t]*a.stride_k) + ih*(ATTN_FRONT_HEAD/QK8_0)*sizeof(block_q8_0);
+        char * row = is_v ? a.cache_v + a.cells_v[t]*a.stride_v : a.cache_k + a.cells_k[t]*a.stride_k;
+        if (a.nvfp4) {
+            char * dst = row + ih*(ATTN_FRONT_HEAD/QK_NVFP4)*sizeof(block_nvfp4);
 #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            attn_front_store_q8(dst + i*sizeof(block_q8_0), x[i], lane);
+            for (int i = 0; i < 8; ++i) {
+                attn_front_store_nvfp4(dst + i/2*sizeof(block_nvfp4), i % 2, x[i], lane);
+            }
+        } else {
+            char * dst = row + ih*(ATTN_FRONT_HEAD/QK8_0)*sizeof(block_q8_0);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                attn_front_store_q8(dst + i*sizeof(block_q8_0), x[i], lane);
+            }
         }
     }
 }

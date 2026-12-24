@@ -29,7 +29,7 @@ static __device__ __forceinline__ int pp_qsa_visible(const int32_t * cells, cons
 // keys -> FP16 tiles, one warp per group of 8 keys. Lane: key lane/4 of the group, values 2*(lane%4) and the next one of each step of 8
 // with cells: Q8_0 rows, key p is in the row cells[p], else F32 rows in the order of the keys
 // with last: Q8_0 rows in the order of the keys, *last is the cell of the last token
-__global__ void pp_qsa_keys_kernel(
+static __global__ void pp_qsa_keys_kernel(
         const char * __restrict__ k, const int32_t * __restrict__ cells, uint8_t * __restrict__ kf, const int64_t nbk, const int n_max, const int32_t * __restrict__ last) {
     const int lane = threadIdx.x;
     const int lc   = lane & 3;
@@ -70,7 +70,7 @@ enum pp_qsa_vis {
 
 // nt: groups of 4 tokens per warp
 template <int nt, pp_qsa_vis vis>
-__global__ void __launch_bounds__(32, 16) pp_qsa_score_kernel(
+static __global__ void __launch_bounds__(32, 16) pp_qsa_score_kernel(
         const char * __restrict__ q, const uint8_t * __restrict__ kf, const char * __restrict__ m, char * __restrict__ dst,
         const float weight, const int n_pool, const int n_tokens, const int n_chunk,
         const int64_t nbq1, const int64_t nbq2, const int64_t nbm, const int64_t nbd) {
@@ -237,7 +237,7 @@ static __device__ __forceinline__ int pp_find_lane(const int count, int & need, 
     return lane;
 }
 
-__global__ void __launch_bounds__(PP_QSA_NWARPS*32, 2) pp_qsa_select_kernel(
+static __global__ void __launch_bounds__(PP_QSA_NWARPS*32, 2) pp_qsa_select_kernel(
         const char * __restrict__ score_all, const int4 * __restrict__ members, const char * __restrict__ extra_all,
         char * __restrict__ rows_all, char * __restrict__ mask_all, uint32_t * __restrict__ marks_all,
         const int n_pool, const int n_tokens, const int n_top, const int n_extra, const int n_res, const int n_kv,

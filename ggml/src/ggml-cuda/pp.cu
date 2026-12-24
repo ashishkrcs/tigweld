@@ -145,7 +145,7 @@ bool ggml_cuda_pp_flash_attn_supported(const int device, const ggml_tensor * dst
         return false;
     }
     const auto cache = [&](const ggml_tensor * t) {
-        return t->type == GGML_TYPE_Q8_0 && t->ne[0] == PP_FA_D && t->ne[2]*PP_FA_HEADS == q->ne[2] && t->ne[3] == 1 && t->nb[1] % 4 == 0 && t->nb[2] % 4 == 0;
+        return (t->type == GGML_TYPE_Q8_0 || t->type == GGML_TYPE_NVFP4) && t->type == dst->src[1]->type && t->ne[0] == PP_FA_D && t->ne[2]*PP_FA_HEADS == q->ne[2] && t->ne[3] == 1 && t->nb[1] % 4 == 0 && t->nb[2] % 4 == 0;
     };
     return cache(dst->src[1]) && cache(dst->src[2]) && pp_is_f32(q) && q->ne[0] == PP_FA_D && q->ne[1] == PP_FA_GROUP && q->nb[3] == PP_FA_GROUP*q->nb[1] &&
         pp_is_f32(dst) && ggml_is_contiguous(dst) && mask->type == GGML_TYPE_F16 && ggml_is_contiguous(mask) && mask->ne[1] == PP_FA_GROUP && mask->ne[2] == 1 && mask->ne[3] == q->ne[3] &&
@@ -181,8 +181,13 @@ void ggml_cuda_pp_flash_attn(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
     a.n_tokens = q->ne[1]*q->ne[3];
 
     ggml_cuda_pool_alloc<int> n_rows(ctx.pool(), q->ne[3]);
-    CUDA_SET_SHARED_MEMORY_LIMIT(pp_fattn_kernel, PP_FA_SHARED);
-    pp_fattn_launch(a, n_rows.get(), rows->ne[0], k->ne[2], ctx.stream());
+    if (k->type == GGML_TYPE_NVFP4) {
+        CUDA_SET_SHARED_MEMORY_LIMIT(pp_fattn_kernel<true>, PP_FA_SHARED);
+        pp_fattn_launch<true>(a, n_rows.get(), rows->ne[0], k->ne[2], ctx.stream());
+    } else {
+        CUDA_SET_SHARED_MEMORY_LIMIT(pp_fattn_kernel<false>, PP_FA_SHARED);
+        pp_fattn_launch<false>(a, n_rows.get(), rows->ne[0], k->ne[2], ctx.stream());
+    }
     CUDA_CHECK(cudaGetLastError());
     g_pp_counts.add(GGML_CUDA_PP_FATTN);
 }

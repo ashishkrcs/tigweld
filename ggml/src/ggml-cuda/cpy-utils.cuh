@@ -153,6 +153,52 @@ static __device__ void quantize_f32_q8_0_block(const float * __restrict__ x, blo
     }
 }
 
+// scale of 16 values, the same bits as ggml_fp32_to_ue4m3(amax/6.0f)
+static __device__ __forceinline__ uint32_t nvfp4_scale(const float amax) {
+    const float x = fminf(__fdiv_rn(amax, 6.0f), 448.0f);
+    if (x < 0.015625f) {
+        return min(int(x*512.0f + 0.5f), 7);
+    }
+    // the exponent and the first 3 bits of the mantissa, rounded up from the middle on
+    const int code = int((__float_as_uint(x) + (1u << 19)) >> 20) - (120 << 3);
+    return code < 0x78 ? code : 0x7E;
+}
+
+// the nearest code for the scale d (halved, see ggml_ue4m3_to_fp32), the smaller one from the middle, never -0
+static __device__ __forceinline__ uint32_t nvfp4_code(const float x, const float d) {
+    const float a = fabsf(x);
+    uint32_t code = 0;
+    code += a > 0.5f*d;
+    code += a > 1.5f*d;
+    code += a > 2.5f*d;
+    code += a > 3.5f*d;
+    code += a > 5.0f*d;
+    code += a > 7.0f*d;
+    code += a > 10.0f*d;
+    if (d == 0.0f || code == 0) {
+        return 0;
+    }
+    return x < 0.0f ? code | 8 : code;
+}
+
+static __device__ void quantize_f32_nvfp4_block(const float * __restrict__ x, block_nvfp4 * __restrict__ y) {
+#pragma unroll
+    for (int s = 0; s < QK_NVFP4/QK_NVFP4_SUB; ++s) {
+        const float * xs = x + s*QK_NVFP4_SUB;
+        float amax = 0.0f;
+#pragma unroll
+        for (int j = 0; j < QK_NVFP4_SUB; ++j) {
+            amax = fmaxf(amax, fabsf(xs[j]));
+        }
+        y->d[s] = nvfp4_scale(amax);
+        const float d = ggml_cuda_ue4m3_to_fp32(nvfp4_scale(amax));
+#pragma unroll
+        for (int j = 0; j < QK_NVFP4_SUB/2; ++j) {
+            y->qs[s*QK_NVFP4_SUB/2 + j] = nvfp4_code(xs[j], d) | (nvfp4_code(xs[j + QK_NVFP4_SUB/2], d) << 4);
+        }
+    }
+}
+
 static __device__ void quantize_f32_iq4_nl_block(const float * __restrict__ x, block_iq4_nl * __restrict__ y) {
     float amax = 0.0f;
     float vmax = 0.0f;

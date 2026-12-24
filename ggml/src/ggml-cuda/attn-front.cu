@@ -41,6 +41,7 @@ struct attn_front_nodes {
     float               pool_scale;
     ggml_tensor *       q_out;
     ggml_tensor *       iq_out;   // the ropes have equal parameters
+    bool                rotated;  // Q, K and V go through Hadamard transforms
 
     // what the kernel reads besides weights and caches
     std::array<const ggml_tensor *, 13> inputs() const {
@@ -57,7 +58,7 @@ static bool attn_front_match(const ggml_cgraph * cgraph, const int i, attn_front
         GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ROPE, GGML_OP_SET_ROWS,                         // 13: store of the pooled keys
         GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ROPE, GGML_OP_MUL_MAT,                          // 17: Q
         GGML_OP_MUL_MAT,                                                                       // 21: V
-        GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ROPE, GGML_OP_MUL_MAT,                          // 22: K
+        GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ROPE, GGML_OP_MUL_MAT,                          // 22: K, the 3 MUL_MAT are not there without rotation
         GGML_OP_SET_ROWS, GGML_OP_SET_ROWS, GGML_OP_PAD,                                       // 26: stores of K and V
         GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ROPE,                                           // 29: index query
     };
@@ -89,6 +90,7 @@ static bool attn_front_match(const ggml_cgraph * cgraph, const int i, attn_front
     const ggml_tensor * nd[n_ops] = {};
     int n      = 0;
     int n_outs = 0;
+    m.rotated  = true;
     const auto root = [](const ggml_tensor * t) { return t->view_src != nullptr ? t->view_src : t; };
     const auto is_in = [&](const int * list, const int n_list, const ggml_tensor * t) {
         for (int k = 0; k < n_list; ++k) {
@@ -109,6 +111,12 @@ static bool attn_front_match(const ggml_cgraph * cgraph, const int i, attn_front
                 continue;
             }
         } else {
+            if (step == 20 && node->op != ops[step]) {
+                m.rotated = false;
+                step = 22;
+            } else if (step == 25 && !m.rotated) {
+                step = 26;
+            }
             if (node->op != ops[step] || (step < 4 && (node->src[0]->type != GGML_TYPE_BF16 || node->src[1] != cgraph->nodes[i]->src[1]))) {
                 return no(__LINE__);
             }
@@ -123,9 +131,15 @@ static bool attn_front_match(const ggml_cgraph * cgraph, const int i, attn_front
         m.end = j;
     }
 
-    const auto is_store = [&](const ggml_tensor * t, const ggml_tensor * src, const int64_t n_values, const int64_t n_rows) {
+    if (!m.rotated) {
+        nd[20] = nd[19];
+        nd[21] = root(nd[27]->src[0]);
+        nd[25] = nd[24];
+    }
+
+    const auto is_store = [&](const ggml_tensor * t, const ggml_type type, const ggml_tensor * src, const int64_t n_values, const int64_t n_rows) {
         const ggml_tensor * rows = t->src[1];
-        return t->type == GGML_TYPE_Q8_0 && ggml_is_matrix(t) && t->ne[0] == n_values && is_part_of(t->src[0], src, 0, { n_values, n_rows, 1, 1 }, { n_values }) &&
+        return t->type == type && ggml_is_matrix(t) && t->ne[0] == n_values && is_part_of(t->src[0], src, 0, { n_values, n_rows, 1, 1 }, { n_values }) &&
             rows->type == GGML_TYPE_I64 && ggml_is_contiguous(rows) && rows->ne[0] == n_rows && ggml_nelements(rows) == n_rows;
     };
     const auto is_hadamard = [&](const ggml_tensor * t, const ggml_tensor * src, const int64_t n_values) {
@@ -136,7 +150,7 @@ static bool attn_front_match(const ggml_cgraph * cgraph, const int i, attn_front
     const int64_t nt = nd[28]->ne[2];
     m.mm[0] = root(nd[29]->src[0]);
     m.mm[1] = root(nd[22]->src[0]);
-    m.mm[2] = root(nd[21]->src[1]);
+    m.mm[2] = m.rotated ? root(nd[21]->src[1]) : nd[21];
     m.mm[3] = nd[5]->src[0];
     m.cur   = matmuls ? nd[0]->src[1] : nullptr;
     for (int k = 0; k < 4; ++k) {
@@ -161,7 +175,7 @@ static bool attn_front_match(const ggml_cgraph * cgraph, const int i, attn_front
     const ggml_tensor * cat  = nd[5];
     m.store_i = nd[6];
     if (!is_f32(zero) || !ggml_are_same_shape(zero, m.mm[3]) || ggml_get_op_params_f32(zero, 0) != 0.0f || cat->src[1] != zero || ggml_get_op_params_i32(cat, 0) != 0 ||
-            !ggml_is_contiguous(cat) || !is_store(m.store_i, cat, 2*I, nt)) {
+            !ggml_is_contiguous(cat) || !is_store(m.store_i, GGML_TYPE_Q8_0, cat, 2*I, nt)) {
         return no(__LINE__);
     }
 
@@ -208,7 +222,7 @@ static bool attn_front_match(const ggml_cgraph * cgraph, const int i, attn_front
     // the pooled keys are the second half of the rows of the index keys, or they have rows of their own after these
     const bool side_by_side = m.store_p->view_offs == m.store_i->view_offs + ggml_row_size(GGML_TYPE_Q8_0, I) && m.store_p->nb[1] == m.store_i->nb[1];
     const bool apart        = m.store_p->view_offs >= m.store_i->view_offs + ggml_nbytes(m.store_i);
-    if (nd[13]->src[0] != nd[12] || !is_norm_rope(13, 3, I, 1, n_new) || !is_store(m.store_p, nd[15], I, n_new) || root(m.store_p) != root(m.store_i) || !(side_by_side || apart)) {
+    if (nd[13]->src[0] != nd[12] || !is_norm_rope(13, 3, I, 1, n_new) || !is_store(m.store_p, GGML_TYPE_Q8_0, nd[15], I, n_new) || root(m.store_p) != root(m.store_i) || !(side_by_side || apart)) {
         return no(__LINE__);
     }
 
@@ -216,7 +230,11 @@ static bool attn_front_match(const ggml_cgraph * cgraph, const int i, attn_front
     m.q_out   = const_cast<ggml_tensor *>(nd[28]);
     m.store_k = nd[26];
     m.store_v = nd[27];
-    if (m.q->ne[0] != D || m.q->ne[1] != H || m.q->ne[2] != nt || !is_norm_rope(17, 0, D, H, nt) || !is_hadamard(nd[20], nd[19], D) ||
+    const ggml_type kv_type = m.store_k->type;
+    if (kv_type != GGML_TYPE_Q8_0 && kv_type != GGML_TYPE_NVFP4) {
+        return no(__LINE__);
+    }
+    if (m.q->ne[0] != D || m.q->ne[1] != H || m.q->ne[2] != nt || !is_norm_rope(17, 0, D, H, nt) || (m.rotated && !is_hadamard(nd[20], nd[19], D)) ||
             !is_f32(m.q_out) || !ggml_is_contiguous(m.q_out) || !is_view_of(m.q_out->src[0], nd[20]) || ggml_nelements(m.q_out) != D*H*nt) {
         return no(__LINE__);
     }
@@ -225,8 +243,8 @@ static bool attn_front_match(const ggml_cgraph * cgraph, const int i, attn_front
             return no(__LINE__); // rows of padding
         }
     }
-    if (!is_part_of(nd[22]->src[0], m.mm[1], 0, { D, W/D, nt, 1 }, { D, W }) || !is_norm_rope(22, 1, D, W/D, nt) || !is_hadamard(nd[25], nd[24], D) || !is_store(m.store_k, nd[25], W, nt) ||
-            !is_hadamard(nd[21], m.mm[2], D/4) || !is_store(m.store_v, nd[21], W, nt)) {
+    if (!is_part_of(nd[22]->src[0], m.mm[1], 0, { D, W/D, nt, 1 }, { D, W }) || !is_norm_rope(22, 1, D, W/D, nt) || (m.rotated && !is_hadamard(nd[25], nd[24], D)) || !is_store(m.store_k, kv_type, nd[25], W, nt) ||
+            (m.rotated && !is_hadamard(nd[21], m.mm[2], D/4)) || !is_store(m.store_v, kv_type, nd[21], W, nt)) {
         return no(__LINE__);
     }
 
@@ -340,6 +358,8 @@ int ggml_cuda_try_fuse_attn_front(ggml_backend_cuda_context * cuda_ctx, ggml_cgr
     a.attn_factor = ggml_get_op_params_f32(m.iq_out, 8);
     a.had_k       = 1/sqrtf(ATTN_FRONT_HEAD);
     a.had_v       = 1/sqrtf(ATTN_FRONT_HEAD/4);
+    a.rotated     = m.rotated;
+    a.nvfp4       = m.store_k->type == GGML_TYPE_NVFP4;
     a.n_head      = ATTN_FRONT_HEAD;
     a.n_idx       = ATTN_FRONT_IDX;
 
