@@ -76,6 +76,9 @@ public:
     // the mode of the last ubatch
     mode get_mode() const { return cur; }
 
+    // the cells that host memory has after the last ubatch, 0 in MODE_ROWS
+    uint32_t get_n_host() const { return n_host; }
+
     // the cells from n on are gone
     void cut(uint32_t n);
 

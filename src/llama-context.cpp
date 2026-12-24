@@ -2678,7 +2678,8 @@ static void qsa_trace(ggml_backend_sched_t sched, ggml_cgraph * gf, const llama_
 }
 
 // debug: compares the rows that the QSA layers read from the K/V store or the stage with the cells in host memory, see TIGWELD_KV_SLOTS_CHECK and llama_kv_slots
-static void kv_slots_check(ggml_backend_sched_t sched, ggml_cgraph * gf) {
+// n_cells: the cells with those of the ubatch
+static void kv_slots_check(ggml_backend_sched_t sched, ggml_cgraph * gf, int32_t n_cells) {
     static int64_t n_rows = 0, n_store = 0, n_bad = 0, n_graphs[2] = {};
 
     std::vector<const ggml_tensor *> nodes;
@@ -2708,7 +2709,6 @@ static void kv_slots_check(ggml_backend_sched_t sched, ggml_cgraph * gf) {
         memcpy(host, (const char *) t->op_params + GGML_MAX_OP_PARAMS - sizeof(host), sizeof(host));
 
         const auto lists = get(t->src[0]);
-        const auto cells = get(t->src[1]);
         const auto tab   = get(t->src[2]);
         const auto rows  = is_stage ? lists : get(t);
 
@@ -2727,10 +2727,10 @@ static void kv_slots_check(ggml_backend_sched_t sched, ggml_cgraph * gf) {
             for (int64_t s = 0; s < p[1]; ++s) {
                 if (block_of[s] >= 0) {
                     ++n_store;
-                    n_bad += slot_of[block_of[s]] != s || memcmp(dev.data() + s*p[3]*nb, host[kv] + (size_t) block_of[s]*p[3]*nb, p[3]*nb) != 0;
+                    n_bad += slot_of[block_of[s]] != s || block_of[s]*p[3] >= tab[4] || memcmp(dev.data() + s*p[3]*nb, host[kv] + (size_t) block_of[s]*p[3]*nb, p[3]*nb) != 0;
                 }
             }
-            for (int32_t c = tab[4]; c <= cells.back(); ++c) {
+            for (int32_t c = tab[4]; c < n_cells; ++c) {
                 ++n_store;
                 n_bad += memcmp(dev.data() + ((size_t) p[1]*p[3] + c % p[2])*nb, host[kv] + c*nb, nb) != 0;
             }
@@ -2741,7 +2741,7 @@ static void kv_slots_check(ggml_backend_sched_t sched, ggml_cgraph * gf) {
                     continue;
                 }
                 store = t->src[5 + kv];
-                dev.resize((cells.back() + 1)*nb);
+                dev.resize(n_cells*nb);
                 ggml_backend_tensor_get(store, dev.data(), 0, dev.size());
             }
             for (size_t e = 0; e < lists.size(); ++e) {
@@ -2916,7 +2916,11 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     }
     static const bool check_slots = getenv("TIGWELD_KV_SLOTS_CHECK") != nullptr;
     if (check_slots) {
-        kv_slots_check(sched_ub, res->get_gf());
+        for (llama_kv_cache * kv : kv_caches_lent()) {
+            if (kv->get_slots()) {
+                kv_slots_check(sched_ub, res->get_gf(), kv->get_slots()->get_n_host());
+            }
+        }
     }
 
     ret = GGML_STATUS_SUCCESS;

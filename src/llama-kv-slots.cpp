@@ -199,8 +199,8 @@ void llama_kv_slots::log(const char * what, uint32_t n, int64_t t_start_us) cons
 llama_kv_slots::mode llama_kv_slots::prepare(uint32_t c0, uint32_t c1, uint32_t n_pad, const use_rows_cb & use) {
     GGML_ASSERT(c0 < c1 && c1 <= n_size && st);
 
-    // a sequence that gets a bit shorter stays in host memory
-    if (c1 + (on_device ? 0 : n_ring/2) <= n_rows()) {
+    // a sequence that gets a bit shorter stays in host memory. the store always needs more cells than the ring has
+    if (c1 + (on_device ? 0 : std::min(n_ring/2, kpool*n_cache)) <= n_rows()) {
         use_stage(0);
         use(std::min(n_pad, n_rows()));
         if (!on_device) {
@@ -225,11 +225,13 @@ llama_kv_slots::mode llama_kv_slots::prepare(uint32_t c0, uint32_t c1, uint32_t 
         }
         use(n_rows());
         ring_begin = first;
+        // the table never has blocks of the ring: a cut to a cell of the ring keeps the table
+        const uint32_t n_blocks = std::min(c0, first)/kpool;
         if (on_device) {
             copy(true, n_host, c0);
-            tab_reset(std::min(n_cache, c0/kpool), true);
+            tab_reset(std::min(n_blocks, n_cache), true);
         } else {
-            tab_reset(std::min(n_store, c0)/kpool, false);
+            tab_reset(std::min(n_blocks, n_store/kpool), false);
         }
         ring_fill(first, c0);
         on_device = false;
