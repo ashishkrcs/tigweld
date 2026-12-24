@@ -118,7 +118,9 @@ public:
         // a model can hold more than one cache, so the tensor names have to stay unique
                  const char *   name_tag = "",
         // lightning indexer keys are rotated with the indexer RoPE parameters
-                       bool   is_indexer = false);
+                       bool   is_indexer = false,
+        // rows of the K tensors if they have a layout of their own, see set_k_layout. 0: one row per cell
+                   uint32_t   n_rows_k = 0);
 
     ~llama_kv_cache() = default;
 

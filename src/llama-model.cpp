@@ -3156,7 +3156,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
             /* unified           */ cparams.kv_unified,
             /* filter_attn       */ std::move(layers.attn),
             /* filter_recr       */ std::move(layers.recr),
-            /* filter_idx        */ std::move(layers.idx));
+            /* filter_idx        */ std::move(layers.idx),
+            /* n_ubatch          */ cparams.n_ubatch);
         res->kpool_pack_init(cparams.n_ubatch, params.no_alloc);
         return res;
     }

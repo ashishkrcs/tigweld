@@ -22,6 +22,41 @@
 // llama_memory_hybrid_idx
 //
 
+// the layout of the K tensors of the indexer cache with TIGWELD_KPOOL_PACK=1, see kpool_pack
+struct kpool_pack_layout {
+    uint32_t n_ring  = 0; // 0: no such layout
+    uint32_t n_pad   = 0;
+    size_t   row_key = 0; // bytes of a key
+    size_t   fixed   = 0; // bytes before the first pooled key
+    uint32_t n_rows  = 0; // rows of 2 keys for all of it
+
+    kpool_pack_layout(const llama_hparams & hparams, ggml_type type_k, uint32_t kv_size, uint32_t n_seq_max, uint32_t n_ubatch) {
+        static const bool on = [] {
+            const char * env = getenv("TIGWELD_KPOOL_PACK");
+            return env != nullptr && atoi(env) != 0;
+        }();
+        const uint32_t kpool = hparams.indexer_kpool;
+        if (!on || kpool == 0 || !hparams.indexer_kpool_by_order || hparams.indexer_kpool_row != 2 || n_seq_max != 1 || n_ubatch == 0) {
+            return;
+        }
+        row_key = ggml_row_size(type_k, hparams.indexer_head_size);
+        if (ggml_row_size(type_k, 2*hparams.indexer_head_size) != 2*row_key || row_key % kpool != 0 || kv_size % kpool != 0) {
+            return;
+        }
+        // the rows before a ubatch are the open pool, more of them let the end of the sequence move back
+        const uint32_t n_raw = GGML_PAD(n_ubatch + 256, 256);
+        n_pad  = GGML_PAD(n_ubatch/kpool + 1, 64);
+        fixed  = 2*row_key*n_raw + n_pad*row_key;
+        n_rows = GGML_PAD(n_raw + (n_pad + kv_size/kpool + 1)/2, 64);
+        if (n_rows > kv_size) {
+            LLAMA_LOG_WARN("%s: the context is too small for the packed index keys\n", __func__);
+            n_rows = 0;
+            return;
+        }
+        n_ring = n_raw;
+    }
+};
+
 llama_memory_hybrid_idx::llama_memory_hybrid_idx(
         const llama_model & model,
                      bool   no_alloc,
@@ -45,7 +80,8 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
                             /* layer filters */
     const layer_filter_cb & filter_attn,
     const layer_filter_cb & filter_recr,
-    const layer_filter_cb & filter_idx) :
+    const layer_filter_cb & filter_idx,
+                 uint32_t   n_ubatch) :
     llama_memory_hybrid(
         model,
         no_alloc,
@@ -74,7 +110,7 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
         return new llama_kv_cache(
             model, no_alloc, hparams_idx, type_k, type_v, v_trans, offload, unified,
             kv_size, n_seq_max, n_swa, swa_type,
-            nullptr, filter_idx, nullptr, nullptr, "idx_");
+            nullptr, filter_idx, nullptr, nullptr, "idx_", false, kpool_pack_layout(hparams_idx, type_k, kv_size, n_seq_max, n_ubatch).n_rows);
     }()) {}
 
 llama_memory_context_ptr llama_memory_hybrid_idx::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {
@@ -361,34 +397,25 @@ void llama_memory_hybrid_idx::state_drop(llama_seq_id seq_id) {
 //
 
 void llama_memory_hybrid_idx::kpool_pack_init(uint32_t n_ubatch, bool no_alloc) {
-    static const bool on = [] {
-        const char * env = getenv("TIGWELD_KPOOL_PACK");
-        return env != nullptr && atoi(env) != 0;
-    }();
-    const uint32_t kpool = get_kpool();
-    if (!on || !mem_idx || kpool == 0 || !get_kpool_by_order() || mem_idx->get_n_stream() != 1 || mem_idx->get_n_seq_max() != 1 || mem_idx->get_layer_ids().empty()) {
+    if (!mem_idx || mem_idx->get_layer_ids().empty()) {
         return;
     }
-
-    // the rows before a ubatch are the open pool, more of them let the end of the sequence move back
-    const uint32_t n_ring = GGML_PAD(n_ubatch + 256, 256);
-    const uint32_t n_pad  = GGML_PAD(n_ubatch/kpool + 1, 64);
-
-    const ggml_tensor * k = mem_idx->get_k_storage(mem_idx->get_layer_ids()[0]);
+    const ggml_tensor * k  = mem_idx->get_k_storage(mem_idx->get_layer_ids()[0]);
+    const uint32_t kpool   = get_kpool();
     const uint32_t size    = mem_idx->get_size();
-    const size_t   row_key = ggml_row_size(k->type, hparams_idx.indexer_head_size);
-    const size_t   fixed   = n_ring*k->nb[1] + n_pad*row_key;
-    if (k->nb[1] != 2*row_key || row_key % kpool != 0 || size % kpool != 0 || fixed + size/kpool*row_key > ggml_nbytes(k)) {
-        LLAMA_LOG_WARN("%s: the context is too small for the packed index keys\n", __func__);
+    const kpool_pack_layout lay(hparams_idx, k->type, size, mem_idx->get_n_seq_max(), n_ubatch);
+    if (lay.n_ring == 0) {
         return;
     }
+    // the constructor has made the tensors for it
+    GGML_ASSERT(mem_idx->get_n_stream() == 1 && k->ne[1] == (int64_t) lay.n_rows && k->nb[1] == 2*lay.row_key);
 
-    pack.n_ring = n_ring;
-    pack.n_pad  = n_pad;
-    mem_idx->set_k_layout(fixed, row_key/kpool);
+    pack.n_ring = lay.n_ring;
+    pack.n_pad  = lay.n_pad;
+    mem_idx->set_k_layout(lay.fixed, lay.row_key/kpool);
 
-    LLAMA_LOG_WARN("%s: TIGWELD_KPOOL_PACK = 1: %u raw index keys, %u + %u pooled keys, %.2f of %.2f MiB per layer\n", __func__,
-            n_ring, n_pad, size/kpool, (fixed + size/kpool*row_key)/1024.0/1024.0, ggml_nbytes(k)/1024.0/1024.0);
+    LLAMA_LOG_WARN("%s: TIGWELD_KPOOL_PACK = 1: %u raw index keys, %u + %u pooled keys, %.2f MiB per layer\n", __func__,
+            pack.n_ring, pack.n_pad, size/kpool, ggml_nbytes(k)/1024.0/1024.0);
 
     static const bool one = [] {
         const char * env = getenv("TIGWELD_QSA_ONE");
@@ -998,15 +1025,16 @@ llama_memory_hybrid_idx_context::kpool_access::kpool_access(ggml_context * ctx, 
     const int64_t n_tok = k->ne[0] - n_embd;
     GGML_ASSERT(n_tok > 0 && n_tok % n_embd == 0);
 
-    const int64_t n_cells = k->ne[1]*k->ne[2];
-
     const auto & pack = mem.kpool_pack_get();
     if (pack.n_ring > 0) {
+        const int64_t n_pool = mem.get_mem_idx()->get_size()/mem.get_kpool();
         rows     = ggml_view_2d(ctx, k, k->ne[0], pack.n_ring, k->nb[1], 0);
         key_gate = ggml_view_2d(ctx, k, n_tok,    pack.n_ring, k->nb[1], 0);
-        pooled   = ggml_view_2d(ctx, k, n_embd,   pack.n_pad + n_cells/mem.get_kpool(), ggml_row_size(k->type, n_embd), pack.n_ring*k->nb[1]);
+        pooled   = ggml_view_2d(ctx, k, n_embd,   pack.n_pad + n_pool, ggml_row_size(k->type, n_embd), pack.n_ring*k->nb[1]);
         return;
     }
+
+    const int64_t n_cells = k->ne[1]*k->ne[2];
 
     // Pool indices can refer to other streams. Revisit these full-storage views if that changes:
     // https://github.com/ggml-org/llama.cpp/pull/27773#discussion_r4130905603

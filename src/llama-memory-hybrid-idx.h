@@ -40,7 +40,9 @@ public:
     const layer_filter_cb & filter_attn,
     const layer_filter_cb & filter_recr,
                             /* the indexer cache exists only if this is given */
-    const layer_filter_cb & filter_idx);
+    const layer_filter_cb & filter_idx,
+                            /* for the packed layout, see kpool_pack */
+                 uint32_t   n_ubatch = 0);
 
     // Defined out of line because kpool_layout is incomplete here.
     ~llama_memory_hybrid_idx();
@@ -116,7 +118,7 @@ public:
         bool one = false;
     };
 
-    // choose the layout, once and before the first use
+    // use the layout if it is possible, once and before the first use
     void kpool_pack_init(uint32_t n_ubatch, bool no_alloc);
 
     const kpool_pack & kpool_pack_get() const { return pack; }
