@@ -5782,6 +5782,8 @@ llama_context * llama_init_from_model(
     }
 
     try {
+        // the caches of the other contexts can have taken the memory that this one needs
+        llama_release_spare_memory();
         auto * ctx = new llama_context(*model, params);
         const auto & cparams = ctx->get_cparams();
 
