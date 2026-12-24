@@ -20,3 +20,16 @@ struct ggml_cuda_qsa_select_args {
 bool ggml_cuda_qsa_select_supported(const ggml_cuda_qsa_select_args & args);
 
 void ggml_cuda_op_qsa_select(ggml_backend_cuda_context & ctx, const ggml_cuda_qsa_select_args & args);
+
+// ggml_internal_qsa_rows: the same selection for one sequence, without lists of the keys and their cells in the graph
+bool ggml_cuda_qsa_rows_supported(const ggml_tensor * op);
+
+void ggml_cuda_op_qsa_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+
+// ggml_internal_kv_slots: lists of cells to lists of rows in the K/V store of the sparse attention
+bool ggml_cuda_kv_slots_supported(const ggml_tensor * op);
+
+void ggml_cuda_op_kv_slots(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+
+// the row lists and their mask with one run of the kernels, returns the number of nodes to skip
+int ggml_cuda_try_fuse_qsa_rows(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i);

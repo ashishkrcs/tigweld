@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cfloat>
 #include <cmath>
+#include <numeric>
 
 // ggml_compute_forward_dup
 
@@ -12458,6 +12459,227 @@ static void ggml_compute_forward_internal_saxpy(
     }
 }
 
+// the cells that each token of the sparse attention of qwen4exp reads, for one sequence with token i in cell i
+// block p is the cells [kpool*p, kpool*(p + 1)), a token in cell c sees the full blocks up to c and the cells of the open block up to c
+// the score of a block is the sum of the rectified dot products of the heads with its key, times the weight
+//
+// src: q F32 [n_embd, n_head, n_tokens], keys [n_embd, n_first + n_blocks], cells I32 [n_tokens]
+// params: n_top, n_group, kpool, n_first (the row of the key of block 0), weight (f32)
+// I32 dst: [n_res, n_groups + rows for the work memory of a backend] per group of n_group tokens the cells of the blocks that are in the n_top best of a token, in block order,
+//          then the cells of the open block of each token, last cell first, then -1. with n_group = 1 the open block has its place after kpool*n_top entries
+// F16, F32 dst: [n_res, n_groups*n_group] 0 for the cells that the token reads, else -inf
+static void ggml_compute_forward_internal_qsa_rows(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const ggml_tensor * q     = dst->src[0];
+    const ggml_tensor * k     = dst->src[1];
+    const ggml_tensor * cells = dst->src[2];
+
+    const int64_t n_top   = ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS + 0);
+    const int64_t n_group = ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS + 1);
+    const int64_t kpool   = ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS + 2);
+    const int64_t n_first = ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS + 3);
+    const float   weight  = ggml_get_op_params_f32(dst, GGML_INTERNAL_OP_PARAMS + 4);
+
+    const int64_t n_embd   = q->ne[0];
+    const int64_t n_head   = q->ne[1];
+    const int64_t n_tokens = q->ne[2];
+    const int64_t n_blocks = k->ne[1] - n_first;
+    const int64_t n_groups = (n_tokens + n_group - 1)/n_group;
+    const int64_t n_res    = dst->ne[0];
+    const bool    is_list  = dst->type == GGML_TYPE_I32;
+
+    ggml_to_float_t const k_to_float = ggml_get_type_traits(k->type)->to_float;
+
+    GGML_ASSERT(q->type == GGML_TYPE_F32 && cells->type == GGML_TYPE_I32 && (k->type == GGML_TYPE_F32 || k_to_float));
+    GGML_ASSERT(n_group >= 1 && n_group <= 32 && n_top >= 1 && n_top <= n_blocks);
+    // the backends can use rows after the lists as work memory
+    GGML_ASSERT(is_list ? dst->ne[1] >= n_groups : dst->ne[1] == n_groups*n_group);
+
+    std::vector<float>    key(n_embd);
+    std::vector<float>    score(n_blocks);
+    std::vector<int32_t>  top(n_blocks);
+    std::vector<uint32_t> rows_of(n_blocks); // bit j: token j of the group reads the block
+
+    for (int64_t g = params->ith; g < n_groups; g += params->nth) {
+        const int64_t n_in = std::min(n_group, n_tokens - g*n_group);
+
+        std::fill(rows_of.begin(), rows_of.end(), 0);
+        for (int64_t j = 0; j < n_in; ++j) {
+            const int64_t t = g*n_group + j;
+            const int64_t n_visible = std::min<int64_t>((((const int32_t *) cells->data)[t] + 1)/kpool, n_blocks);
+
+            std::fill(score.begin(), score.end(), -INFINITY);
+            for (int64_t p = 0; p < n_visible; ++p) {
+                const char * k_row = (const char *) k->data + (n_first + p)*k->nb[1];
+                if (k_to_float) {
+                    k_to_float(k_row, key.data(), n_embd);
+                } else {
+                    memcpy(key.data(), k_row, n_embd*sizeof(float));
+                }
+                float sum = 0.0f;
+                for (int64_t h = 0; h < n_head; ++h) {
+                    float qk = 0.0f;
+                    ggml_vec_dot_f32(n_embd, &qk, 0, (const float *) ((const char *) q->data + h*q->nb[1] + t*q->nb[2]), 0, key.data(), 0, 1);
+                    sum += MAX(qk, 0.0f)*weight;
+                }
+                score[p] = sum;
+            }
+
+            // the same picks as ggml_top_k
+            std::iota(top.begin(), top.end(), 0);
+            std::partial_sort(top.begin(), top.begin() + n_top, top.end(), cmp_top_k{score.data()});
+            for (int64_t i = 0; i < n_top; ++i) {
+                if (score[top[i]] > -INFINITY) {
+                    rows_of[top[i]] |= 1u << j;
+                }
+            }
+        }
+
+        const auto store = [&](int64_t e, int64_t c, uint32_t rows) {
+            GGML_ASSERT(e < n_res);
+            if (is_list) {
+                ((int32_t *) ((char *) dst->data + g*dst->nb[1]))[e] = (int32_t) c;
+                return;
+            }
+            for (int64_t j = 0; j < n_group; ++j) {
+                void * row = (char *) dst->data + (g*n_group + j)*dst->nb[1];
+                const float v = c >= 0 && ((rows >> j) & 1) ? 0.0f : -INFINITY;
+                if (dst->type == GGML_TYPE_F16) {
+                    ((ggml_fp16_t *) row)[e] = GGML_CPU_FP32_TO_FP16(v);
+                } else {
+                    ((float *) row)[e] = v;
+                }
+            }
+        };
+
+        int64_t e = 0;
+        for (int64_t p = 0; p < n_blocks; ++p) {
+            for (int64_t i = 0; i < kpool && rows_of[p] != 0; ++i) {
+                store(e++, kpool*p + i, rows_of[p]);
+            }
+        }
+        while (n_group == 1 && e < kpool*n_top) {
+            store(e++, -1, 0);
+        }
+        for (int64_t j = 0; j < n_group; ++j) {
+            const int64_t c      = j < n_in ? ((const int32_t *) cells->data)[g*n_group + j] : -1;
+            const int64_t n_open = (c + 1) % kpool;
+            for (int64_t i = 0; i < kpool - 1; ++i) {
+                store(e++, i < n_open ? c - i : -1, 1u << j);
+            }
+        }
+        while (e < n_res) {
+            store(e++, -1, 0);
+        }
+    }
+}
+
+// lists of cells -> lists of rows in a store that has the blocks of kpool cells that were used last and a ring with the last cells, see llama_kv_slots
+// the missing blocks come from host memory into the slots that were not used for the longest time, the rows of the new tokens go to host memory
+//
+// src: rows I32 [n_res, n_tokens] (n_top blocks, then single cells of the ring, -1: none), cells I32 [n_tokens] (the cells of the new tokens),
+//      tab I32 [16 + n_blocks + 2*n_cache], K [n_embd_k, n_cells], V [n_embd_v, n_cells]
+// params: n_top, n_cache, n_ring, kpool, pointers to K and V in host memory
+// tab: the step, 3 counters (blocks in the lists, of them in the ring, copied blocks), the first cell that is in the ring,
+//      from 16 on the slot of each block, the block of each slot, the step of its last use
+static void ggml_compute_forward_internal_kv_slots(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    if (params->ith != 0) {
+        return;
+    }
+    const ggml_tensor * rows  = dst->src[0];
+    const ggml_tensor * cells = dst->src[1];
+    const ggml_tensor * tab   = dst->src[2];
+
+    struct { int32_t n_top, n_cache, n_ring, kpool; char * host[2]; } p;
+    memcpy(&p, &dst->op_params[GGML_INTERNAL_OP_PARAMS], sizeof(p));
+
+    const int64_t n_res    = dst->ne[0];
+    const int64_t n_tokens = dst->ne[1];
+    const int64_t n_blocks = tab->ne[0] - 16 - 2*p.n_cache;
+
+    int32_t * head     = (int32_t *) tab->data;
+    int32_t * slot_of  = head + 16;
+    int32_t * block_of = slot_of + n_blocks;
+    int32_t * last_use = block_of + p.n_cache;
+
+    // it never goes back: the rows of cells that a cut removed were written over older cells
+    const int32_t first = MAX(head[4], GGML_PAD(((const int32_t *) cells->data)[n_tokens - 1] + 1 - p.n_ring, p.kpool));
+    head[4] = first;
+
+    GGML_ASSERT(rows->type == GGML_TYPE_I32 && dst->type == GGML_TYPE_I32 && rows->ne[0] == n_res && rows->ne[1] == n_tokens && first % p.kpool == 0);
+
+    const auto ring_row = [&](int64_t c) { return (int64_t) p.kpool*p.n_cache + c % p.n_ring; };
+    const auto row_ptr  = [&](int kv, int64_t row) { return (char *) dst->src[3 + kv]->data + row*dst->src[3 + kv]->nb[1]; };
+    const auto list     = [&](int64_t t) { return (const int32_t *) ((const char *) rows->data + t*rows->nb[1]); };
+
+    for (int64_t t = 0; t < n_tokens; ++t) {
+        const int64_t c = ((const int32_t *) cells->data)[t];
+        for (int kv = 0; kv < 2; ++kv) {
+            const size_t nb = dst->src[3 + kv]->nb[1];
+            memcpy(p.host[kv] + c*nb, row_ptr(kv, ring_row(c)), nb);
+        }
+    }
+
+    const int32_t now = ++head[0];
+    std::vector<int32_t> miss;
+    for (int64_t t = 0; t < n_tokens; ++t) {
+        for (int64_t i = 0; i < p.n_top; ++i) {
+            const int32_t c = list(t)[i*p.kpool];
+            if (c < 0) {
+                continue;
+            }
+            ++head[1];
+            if (c >= first) {
+                ++head[2];
+                continue;
+            }
+            int32_t & s = slot_of[c/p.kpool];
+            if (s >= 0) {
+                last_use[s] = now;
+            } else if (s == -1) {
+                s = -2;
+                miss.push_back(c/p.kpool);
+            }
+        }
+    }
+    head[3] += miss.size();
+
+    if (!miss.empty()) {
+        std::vector<int32_t> order(p.n_cache);
+        std::iota(order.begin(), order.end(), 0);
+        std::partial_sort(order.begin(), order.begin() + std::min<size_t>(miss.size(), order.size()), order.end(), [&](int32_t a, int32_t b) {
+            return last_use[a] != last_use[b] ? last_use[a] < last_use[b] : a < b;
+        });
+        for (size_t m = 0; m < miss.size(); ++m) {
+            GGML_ASSERT(m < order.size() && last_use[order[m]] < now);
+            const int32_t s = order[m];
+            const int32_t b = miss[m];
+            if (block_of[s] >= 0 && slot_of[block_of[s]] == s) {
+                slot_of[block_of[s]] = -1;
+            }
+            block_of[s] = b;
+            slot_of[b]  = s;
+            last_use[s] = now;
+            for (int kv = 0; kv < 2; ++kv) {
+                const size_t nb = p.kpool*dst->src[3 + kv]->nb[1];
+                memcpy(row_ptr(kv, (int64_t) s*p.kpool), p.host[kv] + b*nb, nb);
+            }
+        }
+    }
+
+    for (int64_t t = 0; t < n_tokens; ++t) {
+        int32_t * res = (int32_t *) ((char *) dst->data + t*dst->nb[1]);
+        for (int64_t e = 0; e < n_res; ++e) {
+            const int32_t c = list(t)[e];
+            GGML_ASSERT(e < (int64_t) p.n_top*p.kpool || c < 0 || c >= first);
+            res[e] = c < 0 ? -1 : c >= first ? ring_row(c) : slot_of[c/p.kpool]*p.kpool + c % p.kpool;
+        }
+    }
+}
+
 typedef void (*ggml_internal_op_fun)(const ggml_compute_params * params, ggml_tensor * dst);
 
 static const struct {
@@ -12466,6 +12688,8 @@ static const struct {
 } ggml_internal_ops[] = {
     { "ggml_internal_saxpy",      ggml_compute_forward_internal_saxpy },
     { "ggml_internal_top_k_rows", ggml_compute_forward_top_k_rows     },
+    { "ggml_internal_qsa_rows",   ggml_compute_forward_internal_qsa_rows },
+    { "ggml_internal_kv_slots",   ggml_compute_forward_internal_kv_slots },
 };
 
 static ggml_internal_op_fun ggml_internal_op_find(const char * id) {

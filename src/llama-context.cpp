@@ -1244,6 +1244,17 @@ void llama_context::sched_reserve() {
     // only the recreate above uses the memory parameters
     params_mem.mem_other = nullptr;
 
+    if (sched_created) {
+        for (llama_kv_cache * kv : kv_caches_lent()) {
+            if (kv->get_slots()) {
+                kv->get_slots()->set_sync([this] {
+                    sched_sync_family();
+                    ggml_backend_sched_synchronize(sched.get());
+                });
+            }
+        }
+    }
+
     // the MoE cache keeps experts in the free cells
     if (llama_moe_cache * cache = moe_cache_lent(); sched_created && cache && cache->elastic() >= 3 && !model.no_alloc() && !cparams.training) {
         for (llama_kv_cache * kv : kv_caches_lent()) {
@@ -2644,6 +2655,48 @@ static void qsa_trace(ggml_backend_sched_t sched, ggml_cgraph * gf, const llama_
     fflush(text);
 }
 
+// debug: compares the rows that the QSA layers read from the K/V store with the cells in host memory, see TIGWELD_KV_SLOTS_CHECK and llama_kv_slots
+static void kv_slots_check(ggml_backend_sched_t sched, ggml_cgraph * gf) {
+    static int64_t n_rows = 0, n_bad = 0, n_graphs = 0;
+    const int64_t  n_rows_0 = n_rows;
+
+    ggml_backend_sched_synchronize(sched);
+
+    static const std::string prefix = "indexer_slot_rows-";
+
+    for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
+        const ggml_tensor * t = ggml_graph_node(gf, i);
+        if (strncmp(t->name, prefix.c_str(), prefix.size()) != 0) {
+            continue;
+        }
+        const char * host[2];
+        memcpy(host, (const char *) t->op_params + GGML_MAX_OP_PARAMS - sizeof(host), sizeof(host));
+
+        std::vector<int32_t> cells(ggml_nelements(t));
+        std::vector<int32_t> rows (ggml_nelements(t));
+        ggml_backend_tensor_get(t->src[0], cells.data(), 0, ggml_nbytes(t));
+        ggml_backend_tensor_get(t,         rows .data(), 0, ggml_nbytes(t));
+
+        const int32_t row_max = *std::max_element(rows.begin(), rows.end());
+        for (int kv = 0; kv < 2; ++kv) {
+            const size_t nb = t->src[3 + kv]->nb[1];
+            std::vector<char> dev((row_max + 1)*nb);
+            ggml_backend_tensor_get(t->src[3 + kv], dev.data(), 0, dev.size());
+            for (size_t e = 0; e < cells.size(); ++e) {
+                if (cells[e] < 0 || rows[e] < 0) {
+                    n_bad += cells[e] != rows[e];
+                    continue;
+                }
+                ++n_rows;
+                n_bad += memcmp(dev.data() + rows[e]*nb, host[kv] + cells[e]*nb, nb) != 0;
+            }
+        }
+    }
+    if (n_rows > n_rows_0 && ++n_graphs % 100 == 0) {
+        LLAMA_LOG_WARN("%s: %lld graphs, %lld rows, %lld wrong\n", __func__, (long long) n_graphs, (long long) n_rows, (long long) n_bad);
+    }
+}
+
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
     if (mctx && !mctx->apply()) {
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
@@ -2797,6 +2850,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     static const bool trace = getenv("TIGWELD_QSA_TRACE") != nullptr;
     if (trace && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT) {
         qsa_trace(sched_ub, res->get_gf(), ubatch);
+    }
+    static const bool check_slots = getenv("TIGWELD_KV_SLOTS_CHECK") != nullptr;
+    if (check_slots) {
+        kv_slots_check(sched_ub, res->get_gf());
     }
 
     ret = GGML_STATUS_SUCCESS;

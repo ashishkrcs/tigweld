@@ -55,5 +55,11 @@ int ggml_cuda_pp_match_gdn_stores(const ggml_cgraph * cgraph, int gdn_idx, int s
 void ggml_cuda_pp_gated_delta_net(ggml_backend_cuda_context & ctx, const ggml_tensor * gdn, float * state_out,
         const ggml_cuda_gated_delta_net_prologue & pro, const ggml_cuda_pp_gdn_store * st, int64_t n_st);
 
+// ggml_internal_qsa_rows with one row list per 8 tokens, for any number of tokens. work: ggml_cuda_pp_qsa_rows_work(n) bytes per key,
+// n (a multiple of 8) is the number of tokens that go through the kernels at once
+size_t ggml_cuda_pp_qsa_rows_work(int n_slice);
+void   ggml_cuda_pp_qsa_rows(ggml_backend_cuda_context & ctx, const char * q, const char * keys, const int32_t * cells, char * rows, char * mask, char * work, size_t n_work,
+        float weight, int n_max, int n_tokens, int n_top, int n_res, int64_t nbq1, int64_t nbq2);
+
 // the chains, returns the number of nodes to skip
 int ggml_cuda_try_fuse_pp(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i);

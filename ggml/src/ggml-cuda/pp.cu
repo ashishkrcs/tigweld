@@ -829,6 +829,24 @@ static int pp_try_fuse_qsa(ggml_backend_cuda_context & ctx, const ggml_cgraph * 
     return c.at[5] - i;
 }
 
+size_t ggml_cuda_pp_qsa_rows_work(const int n_slice) {
+    return pp_qsa_rows_work(n_slice);
+}
+
+void ggml_cuda_pp_qsa_rows(ggml_backend_cuda_context & ctx, const char * q, const char * keys, const int32_t * cells, char * rows, char * mask, char * work, const size_t n_work,
+        const float weight, const int n_max, const int n_tokens, const int n_top, const int n_res, const int64_t nbq1, const int64_t nbq2) {
+    const int n_all   = GGML_PAD(n_tokens, PP_QSA_GROUP);
+    int       n_slice = n_all;
+    while (n_slice > PP_QSA_GROUP && n_max*pp_qsa_rows_work(n_slice) > n_work) {
+        n_slice -= PP_QSA_GROUP;
+    }
+    GGML_ASSERT(n_max*pp_qsa_rows_work(n_slice) <= n_work);
+
+    pp_qsa_rows_launch(q, keys, cells, rows, mask, (uint8_t *) work, weight, n_max, n_tokens, n_slice, n_top, n_res, nbq1, nbq2, ggml_row_size(GGML_TYPE_Q8_0, 128), n_res*sizeof(int32_t), n_res*sizeof(uint16_t), ctx.stream());
+    CUDA_CHECK(cudaGetLastError());
+    g_pp_counts.add(GGML_CUDA_PP_QSA);
+}
+
 // all matmuls of a MoE FFN: MUL_MAT_ID(up), MUL_MAT_ID(gate) -> GLU -> MUL_MAT_ID(down). They share the order of the columns, the GLU goes directly to int8
 static int pp_try_fuse_moe(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i) {
     pp_chain c;

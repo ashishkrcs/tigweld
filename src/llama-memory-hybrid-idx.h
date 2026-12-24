@@ -110,10 +110,14 @@ public:
         // the cells with a valid raw key in the ring
         uint32_t raw_begin = 0;
         uint32_t raw_end   = 0;
+
+        // TIGWELD_QSA_ONE=1: one op scores the pooled keys in place and lists the cells of the best pools (ggml_internal_qsa_rows)
+        // it finds the visible pools from the cell of a token, so no input and no node has the length of the sequence
+        bool one = false;
     };
 
     // choose the layout, once and before the first use
-    void kpool_pack_init(uint32_t n_ubatch);
+    void kpool_pack_init(uint32_t n_ubatch, bool no_alloc);
 
     const kpool_pack & kpool_pack_get() const { return pack; }
 
@@ -209,6 +213,8 @@ public:
         ggml_tensor * gather_key_gate(ggml_tensor * idxs) const;
         ggml_tensor * scatter_pooled(ggml_tensor * values, ggml_tensor * idxs) const;
         ggml_tensor * gather_pooled(ggml_tensor * idxs) const;
+        // all pooled keys, the one of pool p is in row kpool_pack::n_pad + p with kpool_pack
+        ggml_tensor * all_pooled() const { return pooled; }
 
     private:
         friend class llama_memory_hybrid_idx_context;
@@ -274,6 +280,11 @@ public:
     void set_input_kpool(ggml_tensor * pool_cells, ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
                          ggml_tensor * sel_mask, ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_rep,
                          const llama_ubatch * ubatch, ggml_tensor * new_pool_pos = nullptr) const;
+
+    // with kpool_pack::one, cells (I32 [n_tokens]): the cell of each token
+    const llama_memory_hybrid_idx::kpool_pack & kpool_pack_get() const { return mem->kpool_pack_get(); }
+    void set_input_kpool_one(ggml_tensor * cells, ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_rep, ggml_tensor * new_pool_pos,
+                             const llama_ubatch * ubatch) const;
 
 private:
     llama_memory_hybrid_idx * mem = nullptr;

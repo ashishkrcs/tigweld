@@ -19,28 +19,38 @@ static __device__ __forceinline__ uint32_t pp_half2(const float x, const float y
     return *(const uint32_t *) &h;
 }
 
+// without lists of the keys: ggml_internal_qsa_rows, key p has the cells 4*p to 4*p + 3, and the cells of the tokens (ascending) say which keys are visible
+constexpr int PP_QSA_MEMBERS = 4;
+
+static __device__ __forceinline__ int pp_qsa_visible(const int32_t * cells, const int tok) {
+    return (cells[tok] + 1)/PP_QSA_MEMBERS;
+}
+
 // keys -> FP16 tiles, one warp per group of 8 keys. Lane: key lane/4 of the group, values 2*(lane%4) and the next one of each step of 8
 // with cells: Q8_0 rows, key p is in the row cells[p], else F32 rows in the order of the keys
+// with last: Q8_0 rows in the order of the keys, *last is the cell of the last token
 __global__ void pp_qsa_keys_kernel(
-        const char * __restrict__ k, const int32_t * __restrict__ cells, uint8_t * __restrict__ kf, const int64_t nbk, const int n_pool) {
+        const char * __restrict__ k, const int32_t * __restrict__ cells, uint8_t * __restrict__ kf, const int64_t nbk, const int n_max, const int32_t * __restrict__ last) {
     const int lane = threadIdx.x;
     const int lc   = lane & 3;
     const int g    = blockIdx.x*blockDim.y + threadIdx.y;
     const int key  = g*PP_QSA_KEYS + (lane >> 2);
+    const int n_pool = last ? pp_qsa_visible(last, 0) : n_max;
     if (g*PP_QSA_KEYS >= n_pool) {
         return;
     }
     const bool   live = key < n_pool;
+    const bool   q8   = cells || last;
     const char * row  = live ? k + (int64_t) (cells ? cells[key] : key)*nbk : nullptr;
 #pragma unroll
     for (int s4 = 0; s4 < 4; ++s4) {
         const char * block = row + s4*34;
-        const float  d     = live && cells ? __half2float(*(const half *) block) : 0.0f;
+        const float  d     = live && q8 ? __half2float(*(const half *) block) : 0.0f;
         uint32_t w[4];
 #pragma unroll
         for (int s = 0; s < 4; ++s) {
             float2 v = make_float2(0.0f, 0.0f);
-            if (live && cells) {
+            if (live && q8) {
                 const uint32_t b = *(const uint16_t *) (block + 2 + s*8 + lc*2);
                 v = make_float2(d*float(int8_t(b)), d*float(int8_t(b >> 8)));
             } else if (live) {
@@ -52,8 +62,14 @@ __global__ void pp_qsa_keys_kernel(
     }
 }
 
-// nt: groups of 4 tokens per warp. range: the mask has {first visible key, number of visible keys} per token, else one FP16 value per key
-template <int nt, bool range>
+enum pp_qsa_vis {
+    PP_QSA_MASK,  // one FP16 value per key and token
+    PP_QSA_RANGE, // {first visible key, number of visible keys} per token
+    PP_QSA_CELLS, // the cell of each token, see pp_qsa_visible
+};
+
+// nt: groups of 4 tokens per warp
+template <int nt, pp_qsa_vis vis>
 __global__ void __launch_bounds__(32, 16) pp_qsa_score_kernel(
         const char * __restrict__ q, const uint8_t * __restrict__ kf, const char * __restrict__ m, char * __restrict__ dst,
         const float weight, const int n_pool, const int n_tokens, const int n_chunk,
@@ -84,15 +100,19 @@ __global__ void __launch_bounds__(32, 16) pp_qsa_score_kernel(
         }
         lo[t] = 0;
         hi[t] = 0;
-        if (range && live) {
+        if (vis == PP_QSA_RANGE && live) {
             const int2 r = *(const int2 *) (m + (int64_t) tok*nbm);
             lo[t] = r.x;
             hi[t] = r.x + r.y;
         }
+        if (vis == PP_QSA_CELLS && live) {
+            hi[t] = pp_qsa_visible((const int32_t *) m, tok);
+        }
     }
 
+    const int n_keys = vis == PP_QSA_CELLS ? pp_qsa_visible((const int32_t *) m, n_tokens - 1) : n_pool;
     const int g0 = blockIdx.y*n_chunk;
-    const int g1 = min(g0 + n_chunk, (n_pool + PP_QSA_KEYS - 1)/PP_QSA_KEYS);
+    const int g1 = min(g0 + n_chunk, (n_keys + PP_QSA_KEYS - 1)/PP_QSA_KEYS);
 
     for (int g = g0; g < g1; ++g) {
         const uint8_t * kg = kf + (int64_t) g*PP_QSA_KB + lane*16;
@@ -130,7 +150,7 @@ __global__ void __launch_bounds__(32, 16) pp_qsa_score_kernel(
 
             const int tok = tok0 + t*4;
             if (tok < n_tokens && key < n_pool) {
-                if (range) {
+                if (vis != PP_QSA_MASK) {
                     score = key >= lo[t] && key < hi[t] ? score : -INFINITY;
                 } else {
                     score += __half2float(((const half *) (m + (int64_t) tok*nbm))[key]);
@@ -150,20 +170,21 @@ static inline void pp_qsa_score_launch(
         const char * q, const char * k, const int32_t * cells, const char * m, const bool range, char * dst, uint8_t * kf, const float weight, const int n_pool, const int n_tokens,
         const int64_t nbq1, const int64_t nbq2, const int64_t nbk, const int64_t nbm, const int64_t nbd, cudaStream_t stream, const int n_chunk = 128) {
     const int n_groups = (n_pool + PP_QSA_KEYS - 1)/PP_QSA_KEYS;
-    pp_qsa_keys_kernel<<<dim3((n_groups + 3)/4), dim3(32, 4), 0, stream>>>(k, cells, kf, nbk, n_pool);
+    pp_qsa_keys_kernel<<<dim3((n_groups + 3)/4), dim3(32, 4), 0, stream>>>(k, cells, kf, nbk, n_pool, nullptr);
 
     constexpr int nt = 2;
     const dim3 grid((n_tokens + nt*4 - 1)/(nt*4), (n_groups + n_chunk - 1)/n_chunk);
     if (range) {
-        pp_qsa_score_kernel<nt, true ><<<grid, dim3(32), 0, stream>>>(q, kf, m, dst, weight, n_pool, n_tokens, n_chunk, nbq1, nbq2, nbm, nbd);
+        pp_qsa_score_kernel<nt, PP_QSA_RANGE><<<grid, dim3(32), 0, stream>>>(q, kf, m, dst, weight, n_pool, n_tokens, n_chunk, nbq1, nbq2, nbm, nbd);
     } else {
-        pp_qsa_score_kernel<nt, false><<<grid, dim3(32), 0, stream>>>(q, kf, m, dst, weight, n_pool, n_tokens, n_chunk, nbq1, nbq2, nbm, nbd);
+        pp_qsa_score_kernel<nt, PP_QSA_MASK ><<<grid, dim3(32), 0, stream>>>(q, kf, m, dst, weight, n_pool, n_tokens, n_chunk, nbq1, nbq2, nbm, nbd);
     }
 }
 
 // Selection for groups of 8 tokens: the n_top best keys of each token, then the members of the keys that at least one token takes, in key order.
 // One block per group. The scores are >= 0 or -inf, equal scores: the lowest key wins. Two passes over the scores of a token:
 // a histogram finds the bin of the last taken score, then the scores of this bin are ranked.
+// With cells there are no lists of the members and of the extra cells: a token reads the cells of the open block up to its own, last cell first.
 
 constexpr int PP_QSA_GROUP  = 8;
 constexpr int PP_QSA_NWARPS = 16;
@@ -220,13 +241,13 @@ __global__ void __launch_bounds__(PP_QSA_NWARPS*32, 2) pp_qsa_select_kernel(
         const char * __restrict__ score_all, const int4 * __restrict__ members, const char * __restrict__ extra_all,
         char * __restrict__ rows_all, char * __restrict__ mask_all, uint32_t * __restrict__ marks_all,
         const int n_pool, const int n_tokens, const int n_top, const int n_extra, const int n_res, const int n_kv,
-        const int64_t nbs, const int64_t nbe, const int64_t nbr, const int64_t nbm) {
+        const int64_t nbs, const int64_t nbe, const int64_t nbr, const int64_t nbm, const int32_t * __restrict__ cells) {
     constexpr int nthreads = PP_QSA_NWARPS*32;
 
     const int tid     = threadIdx.y*32 + threadIdx.x;
-    const int n_words = n_pool/4;
+    const int n_words = cells ? (pp_qsa_visible(cells, min(blockIdx.x*PP_QSA_GROUP + PP_QSA_GROUP, n_tokens) - 1) + 3)/4 : n_pool/4;
 
-    uint32_t * marks = marks_all + (int64_t) blockIdx.x*n_words; // a byte per key, a bit per token
+    uint32_t * marks = marks_all + (int64_t) blockIdx.x*(n_pool/4); // a byte per key, a bit per token
     int32_t  * rows  = (int32_t *) (rows_all + (int64_t) blockIdx.x*nbr);
     char     * mask  = mask_all + (int64_t) blockIdx.x*PP_QSA_GROUP*nbm;
 
@@ -420,11 +441,17 @@ __global__ void __launch_bounds__(PP_QSA_NWARPS*32, 2) pp_qsa_select_kernel(
             if (taken == 0) {
                 continue;
             }
-            int4 m = members[w*4 + i];
-            m.x = (uint32_t) m.x < (uint32_t) n_kv ? m.x : -1;
-            m.y = (uint32_t) m.y < (uint32_t) n_kv ? m.y : -1;
-            m.z = (uint32_t) m.z < (uint32_t) n_kv ? m.z : -1;
-            m.w = (uint32_t) m.w < (uint32_t) n_kv ? m.w : -1;
+            int4 m;
+            if (cells) {
+                const int c0 = (w*4 + i)*PP_QSA_MEMBERS;
+                m = make_int4(c0, c0 + 1, c0 + 2, c0 + 3);
+            } else {
+                m = members[w*4 + i];
+                m.x = (uint32_t) m.x < (uint32_t) n_kv ? m.x : -1;
+                m.y = (uint32_t) m.y < (uint32_t) n_kv ? m.y : -1;
+                m.z = (uint32_t) m.z < (uint32_t) n_kv ? m.z : -1;
+                m.w = (uint32_t) m.w < (uint32_t) n_kv ? m.w : -1;
+            }
             ((int4 *) rows)[slot] = m;
 #pragma unroll
             for (int t = 0; t < PP_QSA_GROUP; ++t) {
@@ -441,7 +468,15 @@ __global__ void __launch_bounds__(PP_QSA_NWARPS*32, 2) pp_qsa_select_kernel(
         const int k   = e - e_extra;
         const int own = k/n_extra;
         const int tok = blockIdx.x*PP_QSA_GROUP + own;
-        int32_t c = own < PP_QSA_GROUP && tok < n_tokens ? ((const int32_t *) (extra_all + (int64_t) tok*nbe))[k % n_extra] : -1;
+        int32_t c = -1;
+        if (own < PP_QSA_GROUP && tok < n_tokens) {
+            if (cells) {
+                const int cell = cells[tok];
+                c = k % n_extra < (cell + 1) % PP_QSA_MEMBERS ? cell - k % n_extra : -1;
+            } else {
+                c = ((const int32_t *) (extra_all + (int64_t) tok*nbe))[k % n_extra];
+            }
+        }
         c = c >= 0 && c < n_kv ? c : -1;
         rows[e] = c;
 #pragma unroll
@@ -462,5 +497,37 @@ static inline void pp_qsa_select_launch(
         const int n_pool, const int n_tokens, const int n_top, const int n_extra, const int n_res, const int n_kv,
         const int64_t nbs, const int64_t nbe, const int64_t nbr, const int64_t nbm, cudaStream_t stream) {
     pp_qsa_select_kernel<<<dim3((n_tokens + PP_QSA_GROUP - 1)/PP_QSA_GROUP), dim3(32, PP_QSA_NWARPS), 0, stream>>>(
-        score, members, extra, rows, mask, marks, n_pool, n_tokens, n_top, n_extra, n_res, n_kv, nbs, nbe, nbr, nbm);
+        score, members, extra, rows, mask, marks, n_pool, n_tokens, n_top, n_extra, n_res, n_kv, nbs, nbe, nbr, nbm, nullptr);
+}
+
+// bytes per key of the work memory of pp_qsa_rows_launch for slices of n_slice tokens (a multiple of 8): FP16 keys, scores and marks
+static inline size_t pp_qsa_rows_work(const int n_slice) {
+    return PP_QSA_KB/PP_QSA_KEYS + n_slice*sizeof(float) + n_slice/PP_QSA_GROUP;
+}
+
+// score and select for Q8_0 keys in the order of the blocks, with the cell of each token (ascending)
+// q: F32 [128, 4, n_tokens], n_max: number of keys, a multiple of 8. rows: I32 [n_res, n_groups], mask: F16 [n_res, n_groups*8], work: n_max*pp_qsa_rows_work(n_slice) bytes
+static inline void pp_qsa_rows_launch(
+        const char * q, const char * k, const int32_t * cells, char * rows, char * mask, uint8_t * work, const float weight, const int n_max, const int n_tokens, const int n_slice,
+        const int n_top, const int n_res, const int64_t nbq1, const int64_t nbq2, const int64_t nbk, const int64_t nbr, const int64_t nbm, cudaStream_t stream) {
+    constexpr int nt      = 2;
+    constexpr int n_chunk = 128;
+    const int     n_groups = n_max/PP_QSA_KEYS;
+
+    uint8_t  * kf    = work;
+    char     * score = (char     *) (kf    + pp_qsa_keys_size(n_max));
+    uint32_t * marks = (uint32_t *) (score + (size_t) n_max*n_slice*sizeof(float));
+
+    pp_qsa_keys_kernel<<<dim3((n_groups + 3)/4), dim3(32, 4), 0, stream>>>(k, nullptr, kf, nbk, n_max, cells + n_tokens - 1);
+
+    for (int t0 = 0; t0 < n_tokens; t0 += n_slice) {
+        const int  T = n_tokens - t0 < n_slice ? n_tokens - t0 : n_slice;
+        const int  G = (T + PP_QSA_GROUP - 1)/PP_QSA_GROUP;
+        const dim3 grid((T + nt*4 - 1)/(nt*4), (n_groups + n_chunk - 1)/n_chunk);
+        const int64_t nbs = n_max*sizeof(float);
+        pp_qsa_score_kernel<nt, PP_QSA_CELLS><<<grid, dim3(32), 0, stream>>>(
+            q + t0*nbq2, kf, (const char *) (cells + t0), score, weight, n_max, T, n_chunk, nbq1, nbq2, sizeof(int32_t), nbs);
+        pp_qsa_select_kernel<<<dim3(G), dim3(32, PP_QSA_NWARPS), 0, stream>>>(
+            score, nullptr, nullptr, rows + t0/PP_QSA_GROUP*nbr, mask + t0*nbm, marks, n_max, T, n_top, PP_QSA_MEMBERS - 1, n_res, n_max*PP_QSA_MEMBERS, nbs, 0, nbr, nbm, cells + t0);
+    }
 }

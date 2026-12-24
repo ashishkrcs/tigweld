@@ -360,7 +360,7 @@ void llama_memory_hybrid_idx::state_drop(llama_seq_id seq_id) {
 // the packed layout, see kpool_pack
 //
 
-void llama_memory_hybrid_idx::kpool_pack_init(uint32_t n_ubatch) {
+void llama_memory_hybrid_idx::kpool_pack_init(uint32_t n_ubatch, bool no_alloc) {
     static const bool on = [] {
         const char * env = getenv("TIGWELD_KPOOL_PACK");
         return env != nullptr && atoi(env) != 0;
@@ -389,6 +389,29 @@ void llama_memory_hybrid_idx::kpool_pack_init(uint32_t n_ubatch) {
 
     LLAMA_LOG_WARN("%s: TIGWELD_KPOOL_PACK = 1: %u raw index keys, %u + %u pooled keys, %.2f of %.2f MiB per layer\n", __func__,
             n_ring, n_pad, size/kpool, (fixed + size/kpool*row_key)/1024.0/1024.0, ggml_nbytes(k)/1024.0/1024.0);
+
+    static const bool one = [] {
+        const char * env = getenv("TIGWELD_QSA_ONE");
+        return env != nullptr && atoi(env) != 0;
+    }();
+    if (one) {
+        pack.one = true;
+        mem_idx->set_full_views();
+        get_mem_attn()->set_full_views();
+        LLAMA_LOG_WARN("%s: TIGWELD_QSA_ONE = 1\n", __func__);
+
+        // TIGWELD_KV_SLOTS=n: the number of blocks per layer, TIGWELD_KV_RING: the number of cells behind them
+        const auto env_int = [](const char * name, int def) {
+            const char * env = getenv(name);
+            return env != nullptr ? atoi(env) : def;
+        };
+        const int n_cache   = env_int("TIGWELD_KV_SLOTS", 0);
+        const int n_last    = GGML_PAD(env_int("TIGWELD_KV_RING", 1024), 256);
+        const int n_cache_0 = llama_kv_slots::n_tokens_max*hparams_idx.indexer_top_k/kpool; // each token can read other blocks
+        if (n_cache > 0) {
+            get_mem_attn()->slots_init(kpool, std::max(n_cache, n_cache_0), n_last, no_alloc);
+        }
+    }
 }
 
 bool llama_memory_hybrid_idx::kpool_pack_has_open(uint32_t n_cells) const {
@@ -1356,6 +1379,52 @@ void llama_memory_hybrid_idx_context::set_input_kpool_lists(ggml_tensor * pool_c
         fill_rows((ggml_fp16_t *) pool_mask->data);
     } else {
         fill_rows((float *) pool_mask->data);
+    }
+}
+
+void llama_memory_hybrid_idx_context::set_input_kpool_one(ggml_tensor * cells, ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_rep, ggml_tensor * new_pool_pos,
+        const llama_ubatch * ubatch) const {
+    const auto & pack = mem->kpool_pack_get();
+    const auto & st   = kpool_cur();
+    const auto & idxs = sinfos_kpool[i_cur].idxs[0];
+
+    for (const ggml_tensor * t : { cells, new_pool_idxs, new_pool_rep, new_pool_pos }) {
+        GGML_ASSERT(ggml_backend_buffer_is_host(t->buffer));
+    }
+    GGML_ASSERT(pack.one && idxs.size() == ubatch->n_tokens && cells->ne[0] == (int64_t) ubatch->n_tokens);
+
+    std::copy(idxs.begin(), idxs.end(), (int32_t *) cells->data);
+
+    // the cells follow each other, pool p has the cells from kpool*p on: these are the pools that the ubatch completes
+    const uint32_t kpool = mem->get_kpool();
+    const uint32_t c0    = idxs.front();
+    const uint32_t p0    = c0/kpool;
+    const uint32_t n_new = (idxs.back() + 1)/kpool - p0;
+    const uint32_t n_new_g = st.n_new_g;
+    GGML_ASSERT(n_new == st.n_new);
+    GGML_ASSERT(ggml_nelements(new_pool_idxs) == (int64_t) kpool*n_new_g && new_pool_rep->ne[0] == (int64_t) n_new_g && new_pool_pos->ne[0] == 4*(int64_t) n_new_g);
+
+    const auto & kv_cells = mem->get_mem_idx()->get_cells(0);
+
+    int32_t * nidx = (int32_t *) new_pool_idxs->data;
+    int64_t * nrep = (int64_t *) new_pool_rep->data;
+    int32_t * npos = (int32_t *) new_pool_pos->data;
+    for (uint32_t i = 0; i < n_new_g; ++i) {
+        // the padded entries write rows of their own
+        const bool     live  = i < n_new;
+        const uint32_t first = live ? kpool*(p0 + i) : c0;
+        for (uint32_t m = 0; m < kpool; ++m) {
+            nidx[(size_t) i*kpool + m] = (first + (live ? m : 0)) % pack.n_ring;
+        }
+        nrep[i] = live ? pack.n_pad + p0 + i : i - n_new;
+
+        // a pooled key is rotated to the M-RoPE position of its first member
+        const llama_pos p = live ? kv_cells.pos_get(first) : 0;
+        const auto      e = live ? kv_cells.ext_get(first) : llama_kv_cell_ext{};
+        npos[0*n_new_g + i] = p;
+        npos[1*n_new_g + i] = e.y;
+        npos[2*n_new_g + i] = e.x;
+        npos[3*n_new_g + i] = p;
     }
 }
 

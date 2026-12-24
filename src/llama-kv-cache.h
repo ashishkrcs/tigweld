@@ -3,6 +3,7 @@
 #include "llama-batch.h"
 #include "llama-graph.h"
 #include "llama-kv-cells.h"
+#include "llama-kv-slots.h"
 #include "llama-memory.h"
 
 #include <functional>
@@ -221,6 +222,21 @@ public:
     // TODO: allow slices with coupled sequences
     static uint32_t get_n_kv_slices(const llama_ubatch & ubatch);
 
+    // the graphs get views of all cells at any length of the sequence, so their shape does not change
+    // only for graphs that read listed cells: the cells without a token can be lent, see lend_cells
+    void set_full_views() { full_views = true; }
+    bool get_full_views() const { return full_views; }
+
+    // with few tokens per ubatch only the last cells and the n_cache blocks of kpool cells that were read last are on the device, see llama_kv_slots
+    // only for one sequence with token i in cell i, and for graphs that read listed blocks
+    void slots_init(uint32_t kpool, uint32_t n_cache, uint32_t n_ring, bool no_alloc);
+    llama_kv_slots * get_slots() const { return slots.get(); }
+
+    // before the graph of the ubatch in the cells of sinfo, takes the place of use_cells(n_kv, true). returns true if the graph works on the slots
+    bool slots_prepare(const slot_info & sinfo, uint32_t n_kv);
+
+    ggml_tensor * build_slot_rows(ggml_context * ctx, ggml_tensor * rows, ggml_tensor * cells, uint32_t n_top, int32_t il) const;
+
     // padded length of the longest cell list of the slices; 0 if kv_rows are not used (multiple streams)
     uint32_t get_n_kv_rows(const llama_ubatch & ubatch) const;
 
@@ -370,6 +386,11 @@ private:
     size_t k_fixed = 0;
     size_t k_row   = 0;
 
+    // see set_full_views
+    bool full_views = false;
+
+    std::unique_ptr<llama_kv_slots> slots;
+
     std::shared_ptr<llama_kv_cells_vec> v_cells_impl;
 
     llama_kv_cells_vec & v_cells;
@@ -463,6 +484,12 @@ public:
     uint32_t get_n_kv() const;
     uint32_t get_n_kv_rows() const;
 
+    // the graph of the current ubatch reads and writes the slots of the cache, see llama_kv_slots
+    bool get_in_slots() const { return in_slots; }
+    ggml_tensor * build_slot_rows(ggml_context * ctx, ggml_tensor * rows, ggml_tensor * cells, uint32_t n_top, int32_t il) const {
+        return kv->build_slot_rows(ctx, rows, cells, n_top, il);
+    }
+
     ggml_type type_k() const;
     ggml_type type_v() const;
 
@@ -539,4 +566,6 @@ private:
 
     // see llama_kv_cache::get_n_kv_rows
     uint32_t n_kv_rows = 0;
+
+    bool in_slots = false;
 };
