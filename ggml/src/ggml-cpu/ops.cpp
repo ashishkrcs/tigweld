@@ -12464,7 +12464,9 @@ static void ggml_compute_forward_internal_saxpy(
 // the score of a block is the sum of the rectified dot products of the heads with its key, times the weight
 //
 // src: q F32 [n_embd, n_head, n_tokens], keys [n_embd, n_first + n_blocks], cells I32 [n_tokens]
-// params: n_top, n_group, kpool, n_first (the row of the key of block 0), weight (f32)
+//      copy (optional, with n_group = 1): memory of a backend for the keys in another format, 0 at first. it keeps it between the runs,
+//      cells has one more value then: the number of the first keys that did not change since the last run
+// params: n_top, n_group, kpool, n_first (the row of the key of block 0), weight (f32), the number of keys from which on the copy is used
 // I32 dst: [n_res, n_groups + rows for the work memory of a backend] per group of n_group tokens the cells of the blocks that are in the n_top best of a token, in block order,
 //          then the cells of the open block of each token, last cell first, then -1. with n_group = 1 the open block has its place after kpool*n_top entries
 // F16, F32 dst: [n_res, n_groups*n_group] 0 for the cells that the token reads, else -inf

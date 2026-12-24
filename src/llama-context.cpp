@@ -2644,7 +2644,9 @@ static void qsa_trace(ggml_backend_sched_t sched, ggml_cgraph * gf, const llama_
     static const char * env_pos = getenv("TIGWELD_QSA_TRACE_POS");
     static const llama_pos pos_min = env_pos ? atoi(env_pos) : 0;
 
-    if (file == nullptr || text == nullptr || ubatch.pos[ubatch.n_tokens - 1] < pos_min) {
+    static const bool only_few = getenv("TIGWELD_QSA_TRACE_FEW") != nullptr; // only the ubatches with up to 8 tokens
+
+    if (file == nullptr || text == nullptr || ubatch.pos[ubatch.n_tokens - 1] < pos_min || (only_few && ubatch.n_tokens > 8)) {
         return;
     }
 

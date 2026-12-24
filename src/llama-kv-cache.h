@@ -191,6 +191,9 @@ public:
     using use_cells_cb = std::function<void(uint32_t n, bool shrink)>;
     std::vector<lent_tensor> lend_cells(use_cells_cb use);
 
+    // a tensor of the owner of the cache with data for each cell, lend_cells returns it too
+    void lend_also(ggml_tensor * tensor, size_t fixed, size_t row) { lent_also.push_back({ tensor, fixed, row }); }
+
     const llama_kv_cells & get_cells(llama_seq_id seq_id) const;
 
     // The stream holding seq_id's cells.
@@ -384,6 +387,7 @@ private:
 
     // see lend_cells
     use_cells_cb use_cells_fn;
+    std::vector<lent_tensor> lent_also;
 
     // see set_k_layout, k_row == 0: one row of K per cell
     size_t k_fixed = 0;

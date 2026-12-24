@@ -10,7 +10,6 @@
 #include <cstring>
 #include <iterator>
 #include <limits>
-#include <set>
 #include <vector>
 
 #if defined(__GNUC__)
@@ -71,11 +70,213 @@ struct llama_kv_rows_slice {
     llama_pos p_min = -1;
 };
 
+// a sorted set in blocks of up to N elements: a long sequence has no tree node per cell, and adding or removing the last elements touches one block
+template <typename T, size_t N = 1024>
+class llama_block_set {
+public:
+    class const_iterator {
+    public:
+        using iterator_category = std::bidirectional_iterator_tag;
+        using value_type        = T;
+        using difference_type   = std::ptrdiff_t;
+        using pointer           = const T *;
+        using reference         = const T &;
+
+        const_iterator() = default;
+        const_iterator(const llama_block_set * set, size_t b, size_t i) : set(set), b(b), i(i) {}
+
+        reference operator*()  const { return set->blocks[b][i]; }
+        pointer   operator->() const { return &set->blocks[b][i]; }
+
+        const_iterator & operator++() {
+            if (++i == set->blocks[b].size()) {
+                ++b;
+                i = 0;
+            }
+            return *this;
+        }
+
+        const_iterator & operator--() {
+            if (i == 0) {
+                i = set->blocks[--b].size();
+            }
+            --i;
+            return *this;
+        }
+
+        bool operator==(const const_iterator & other) const { return b == other.b && i == other.i; }
+        bool operator!=(const const_iterator & other) const { return !(*this == other); }
+
+    private:
+        const llama_block_set * set = nullptr;
+        size_t b = 0;
+        size_t i = 0;
+    };
+
+    bool   empty() const { return n == 0; }
+    size_t size()  const { return n; }
+
+    const T & front() const { return blocks.front().front(); }
+    const T & back()  const { return blocks.back().back(); }
+
+    const_iterator begin() const { return { this, 0, 0 }; }
+    const_iterator end()   const { return { this, blocks.size(), 0 }; }
+
+    void clear() {
+        blocks.clear();
+        n = 0;
+    }
+
+    // the first element that is not less than x
+    const_iterator lower_bound(const T & x) const {
+        if (empty() || back() < x) {
+            return end();
+        }
+        const size_t b = find_block(x);
+        const auto & v = blocks[b];
+        const size_t i = std::lower_bound(v.begin(), v.end(), x) - v.begin();
+        return i < v.size() ? const_iterator(this, b, i) : const_iterator(this, b + 1, 0);
+    }
+
+    // the first element that is greater than x
+    const_iterator upper_bound(const T & x) const {
+        auto it = lower_bound(x);
+        if (it != end() && !(x < *it)) {
+            ++it;
+        }
+        return it;
+    }
+
+    void insert(const T & x) {
+        if (empty() || back() < x) {
+            if (blocks.empty() || blocks.back().size() == N) {
+                blocks.emplace_back();
+                blocks.back().reserve(N);
+            }
+            blocks.back().push_back(x);
+            ++n;
+            return;
+        }
+        const size_t b = find_block(x);
+        auto & v = blocks[b];
+        const auto it = std::lower_bound(v.begin(), v.end(), x);
+        if (it != v.end() && !(x < *it)) {
+            return;
+        }
+        v.insert(it, x);
+        ++n;
+        if (v.size() > N) {
+            std::vector<T> half(v.begin() + N/2, v.end());
+            v.resize(N/2);
+            blocks.insert(blocks.begin() + b + 1, std::move(half));
+        }
+    }
+
+    // returns the number of removed elements
+    size_t erase(const T & x) {
+        if (empty()) {
+            return 0;
+        }
+        const size_t b = find_block(x);
+        auto & v = blocks[b];
+        const auto it = std::lower_bound(v.begin(), v.end(), x);
+        if (it == v.end() || x < *it) {
+            return 0;
+        }
+        v.erase(it);
+        --n;
+        if (v.empty()) {
+            blocks.erase(blocks.begin() + b);
+        }
+        return 1;
+    }
+
+private:
+    // no block is empty
+    std::vector<std::vector<T>> blocks;
+
+    size_t n = 0;
+
+    // the last block that does not start behind x, or the first block
+    size_t find_block(const T & x) const {
+        if (!(x < blocks.back().front())) {
+            return blocks.size() - 1;
+        }
+        const auto it = std::upper_bound(blocks.begin(), blocks.end(), x, [](const T & a, const std::vector<T> & v) { return a < v.front(); });
+        return it == blocks.begin() ? 0 : it - blocks.begin() - 1;
+    }
+};
+
+// a set of cell indices as bits, with its first and last element
+class llama_cell_set {
+public:
+    bool     empty() const { return n == 0; }
+    uint32_t size()  const { return n; }
+    uint32_t front() const { return first; }
+    uint32_t back()  const { return last; }
+
+    void clear() {
+        std::fill(bits.begin(), bits.end(), 0);
+        n = 0;
+    }
+
+    void insert(uint32_t i) {
+        if (i/64 >= bits.size()) {
+            bits.resize(i/64 + 1, 0);
+        }
+        const uint64_t bit = 1ull << (i%64);
+        if (bits[i/64] & bit) {
+            return;
+        }
+        bits[i/64] |= bit;
+        first = n == 0 ? i : std::min(first, i);
+        last  = n == 0 ? i : std::max(last,  i);
+        ++n;
+    }
+
+    void erase(uint32_t i) {
+        const uint64_t bit = 1ull << (i%64);
+        if (i/64 >= bits.size() || !(bits[i/64] & bit)) {
+            return;
+        }
+        bits[i/64] &= ~bit;
+        if (--n == 0) {
+            return;
+        }
+        if (i == first) {
+            uint32_t w = i/64;
+            while (bits[w] == 0) {
+                ++w;
+            }
+            first = 64*w + ctz64(bits[w]);
+        }
+        if (i == last) {
+            uint32_t w = i/64;
+            while (bits[w] == 0) {
+                --w;
+            }
+            uint64_t b = bits[w];
+            while (b & (b - 1)) {
+                b &= b - 1;
+            }
+            last = 64*w + ctz64(b);
+        }
+    }
+
+private:
+    std::vector<uint64_t> bits;
+
+    uint32_t n     = 0;
+    uint32_t first = 0;
+    uint32_t last  = 0;
+};
+
 // meta information about KV cells that can be part of multiple sequences at the same time
 // TODO: add unit tests
 class llama_kv_cells {
 public:
     using seq_set_t = std::bitset<LLAMA_MAX_SEQ>;
+    using seq_pos_t = llama_block_set<std::pair<llama_pos, uint32_t>>;
 
     void reset() {
         for (uint32_t i = 0; i < pos.size(); ++i) {
@@ -134,13 +335,13 @@ public:
     // the index of the first cell that is used
     // return 0 if no cells are used
     uint32_t used_min() const {
-        return used.empty() ? 0 : *used.begin();
+        return used.empty() ? 0 : used.front();
     }
 
     // the index of the last cell that is used + 1
     // return 0 if no cells are used
     uint32_t used_max_p1() const {
-        return used.empty() ? 0 : *used.rbegin() + 1;
+        return used.empty() ? 0 : used.back() + 1;
     }
 
     bool get_has_shift() const {
@@ -316,13 +517,15 @@ public:
 
         uint32_t res = size();
 
+        // from the last cell to the first one: the end of a sequence goes without moving other elements
+        std::vector<uint32_t> cells;
         const auto & sp = seq_pos[seq_id];
-        for (auto it = sp.lower_bound({ p0, 0 }); it != sp.end() && it->first < p1; ) {
-            const uint32_t i = it->second;
-            ++it; // advance first: seq_rm(i, seq_id) erases this entry from sp
-
-            if (seq_rm(i, seq_id)) {
-                res = std::min(res, i);
+        for (auto it = sp.lower_bound({ p0, 0 }); it != sp.end() && it->first < p1; ++it) {
+            cells.push_back(it->second);
+        }
+        for (size_t k = cells.size(); k-- > 0; ) {
+            if (seq_rm(cells[k], seq_id)) {
+                res = std::min(res, cells[k]);
             }
         }
 
@@ -385,7 +588,7 @@ public:
     }
 
     // the (pos, cell) pairs of sequence seq_id, ordered by position
-    const std::set<std::pair<llama_pos, uint32_t>> & seq_pos_get(llama_seq_id seq_id) const {
+    const seq_pos_t & seq_pos_get(llama_seq_id seq_id) const {
         assert(seq_id >= 0);
         assert(seq_id < LLAMA_MAX_SEQ);
 
@@ -480,7 +683,7 @@ public:
                 }
 
                 const llama_pos base = sp.begin()->first;
-                bool dense = base >= pm && int64_t(sp.rbegin()->first) - base + 1 == int64_t(sp.size());
+                bool dense = base >= pm && int64_t(sp.back().first) - base + 1 == int64_t(sp.size());
                 if (dense) {
                     GGML_ASSERT(sp.size() <= (size_t) n_per_seq);
                     const auto & bits = seq_bits[seq_id];
@@ -549,7 +752,7 @@ public:
             return -1;
         }
 
-        return seq_pos[seq_id].rbegin()->first;
+        return seq_pos[seq_id].back().first;
     }
 
     // note: call only if the cell is not empty
@@ -652,7 +855,7 @@ private:
     bool has_shift = false;
 
     // set of indices of used cells (i.e. pos[i] != -1, allowed to not have any seq_id)
-    std::set<uint32_t> used;
+    llama_cell_set used;
 
     std::vector<llama_pos> pos;
 
@@ -680,14 +883,14 @@ private:
     std::vector<seq_set_t> seq;
 
     // the set seq_pos[s] holds one (pos, cell) pair per cell that carries sequence s, ordered by position
-    // this way seq_pos[s].begin() and seq_pos[s].rbegin() give us the min/max positions currently in the cache
+    // this way seq_pos[s].front() and seq_pos[s].back() give us the min/max positions currently in the cache
     // and upper_bound() on a position finds the nearest cell of the sequence in logarithmic time
     //
     // the cell index is part of the key because a position can occur more than once for the same seq:
     //  - during performing a cache reuse via (rm + add)
     //  - some vision models have input embeddings with repeating positions
     //
-    std::set<std::pair<llama_pos, uint32_t>> seq_pos[LLAMA_MAX_SEQ];
+    seq_pos_t seq_pos[LLAMA_MAX_SEQ];
 
     // bit i of seq_bits[s] is set if cell i carries sequence s (the transpose of `seq`), used to build the cell lists
     // allocated on the first cell of the sequence, so the copies made by cp() never allocate it

@@ -2,8 +2,10 @@
 
 #include "llama-memory-hybrid.h"
 
+#include <algorithm>
 #include <array>
 #include <limits>
+#include <map>
 #include <memory>
 #include <vector>
 
@@ -116,6 +118,12 @@ public:
         // TIGWELD_QSA_ONE=1: one op scores the pooled keys in place and lists the cells of the best pools (ggml_internal_qsa_rows)
         // it finds the visible pools from the cell of a token, so no input and no node has the length of the sequence
         bool one = false;
+
+        // TIGWELD_QSA_SCAN=1: in a long sequence a few tokens find the best pools with a copy of the pooled keys that has fewer bits.
+        // the op makes the copy, and makes it again for the pools that changed since its last run
+        uint32_t scan_min  = 0; // pools from which on it is used, 0: no copy
+        uint32_t scan_from = 0; // the first cell that changed
+        std::map<int32_t, ggml_tensor *> scan_copy; // for each layer
     };
 
     // use the layout if it is possible, once and before the first use
@@ -125,6 +133,9 @@ public:
 
     // the ubatch writes the raw keys of the cells [c0, c1)
     void kpool_pack_apply(uint32_t c0, uint32_t c1);
+
+    // the number of the first pools that did not change since the last call, for a graph that runs the op with the copy
+    uint32_t kpool_scan_next();
 
     // the marks of the last batch context: they are as large as the cache, a new batch must not clear them
     struct kpool_marks {
@@ -173,7 +184,11 @@ private:
     // unique_ptr because kpool_layout is incomplete here
     std::unique_ptr<kpool_layout> kpool_lay;
 
-    kpool_pack pack;
+    kpool_pack        pack;
+    llama_memory_bufs pack_bufs;
+
+    void kpool_scan_init();
+    void kpool_scan_changed(uint32_t cell) { pack.scan_from = std::min(pack.scan_from, cell); }
 
     // the number of cells that are left after the removal of [p0, p1), false if cells after the removed ones stay
     bool kpool_pack_cut(llama_seq_id seq_id, llama_pos p0, llama_pos p1, uint32_t & n_left) const;
@@ -283,7 +298,7 @@ public:
                          ggml_tensor * sel_mask, ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_rep,
                          const llama_ubatch * ubatch, ggml_tensor * new_pool_pos = nullptr) const;
 
-    // with kpool_pack::one, cells (I32 [n_tokens]): the cell of each token
+    // with kpool_pack::one, cells (I32 [n_tokens]): the cell of each token, then the result of kpool_scan_next() if it has one more value
     const llama_memory_hybrid_idx::kpool_pack & kpool_pack_get() const { return mem->kpool_pack_get(); }
     void set_input_kpool_one(ggml_tensor * cells, ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_rep, ggml_tensor * new_pool_pos,
                              const llama_ubatch * ubatch) const;

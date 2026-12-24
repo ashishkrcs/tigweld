@@ -210,6 +210,7 @@ void llama_kv_slots::tab_reset(uint32_t n, bool in_place) const {
                 last_use[s] = 0;
             }
         } else {
+            tab[0] = std::max(tab[0], 1); // a slot with last_use 0 is free in the first step
             for (uint32_t b = n; b < n_blocks; ++b) {
                 slot_of[b] = -1;
             }

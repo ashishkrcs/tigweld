@@ -86,7 +86,8 @@ static uint32_t kv_slots_rows(const llama_hparams & hparams, ggml_type type_k, g
         LLAMA_LOG_WARN("%s: the rows of K and V do not fit the kernels, no store\n", __func__);
         return 0;
     }
-    const uint32_t n_blocks = std::max<uint32_t>(n_env, llama_kv_slots::n_tokens_max*hparams.indexer_top_k/kpool); // each token can read other blocks
+    // each token can read other blocks. a CUDA kernel has a list of all blocks in its shared memory
+    const uint32_t n_blocks = std::max<uint32_t>(std::min(n_env, 12288), llama_kv_slots::n_tokens_max*hparams.indexer_top_k/kpool);
     const uint32_t n_rows   = kpool*n_blocks + kv_slots_ring();
     return n_rows < kv_size ? n_rows : 0;
 }
@@ -146,7 +147,8 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
             model, no_alloc, hparams_idx, kpool_type(type_k), type_v, v_trans, offload, unified,
             kv_size, n_seq_max, n_swa, swa_type,
             nullptr, filter_idx, nullptr, nullptr, "idx_", false, kpool_pack_layout(hparams_idx, kpool_type(type_k), kv_size, n_seq_max, n_ubatch).n_rows);
-    }()) {}
+    }()),
+    pack_bufs(no_alloc) {}
 
 llama_memory_context_ptr llama_memory_hybrid_idx::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {
     // note: repeats llama_memory_hybrid::init_batch, as the indexer needs the attention slot infos that the base context hides
@@ -238,6 +240,7 @@ void llama_memory_hybrid_idx::clear(bool data) {
         mem_idx->clear(data);
         mem_idx_stale_set(-1, 0);
         pack.raw_begin = pack.raw_end = 0;
+        kpool_scan_changed(0);
     }
 }
 
@@ -291,6 +294,7 @@ bool llama_memory_hybrid_idx::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_po
     if (pack.n_ring > 0) {
         pack.raw_end   = std::min(pack.raw_end,   n_left);
         pack.raw_begin = std::min(pack.raw_begin, pack.raw_end);
+        kpool_scan_changed(n_left);
     }
 
     return get_mem_attn()->seq_rm(seq_id, p0, p1);
@@ -354,6 +358,9 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_memory_hybrid_idx::memory_bre
 
     if (mem_idx) {
         for (const auto & buft_size : mem_idx->memory_breakdown()) {
+            mb[buft_size.first] += buft_size.second;
+        }
+        for (const auto & buft_size : pack_bufs.memory_breakdown()) {
             mb[buft_size.first] += buft_size.second;
         }
     }
@@ -424,6 +431,7 @@ void llama_memory_hybrid_idx::state_drop(llama_seq_id seq_id) {
         mem_idx->state_clear(seq_id);
         mem_idx_stale_set(seq_id, 0);
         pack.raw_begin = pack.raw_end = 0;
+        kpool_scan_changed(0);
     }
 }
 
@@ -463,12 +471,48 @@ void llama_memory_hybrid_idx::kpool_pack_init(uint32_t n_ubatch, bool no_alloc) 
         mem_idx->set_full_views();
         attn->set_full_views();
         LLAMA_LOG_WARN("%s: TIGWELD_QSA_ONE = 1\n", __func__);
+        kpool_scan_init();
     }
     if (store) {
         GGML_ASSERT(pack.one);
         const uint32_t n_last = kv_slots_ring();
         attn->slots_init(kpool, (n_rows_kv - n_last)/kpool, n_last, no_alloc);
     }
+}
+
+void llama_memory_hybrid_idx::kpool_scan_init() {
+    // for shorter sequences the op with the keys themselves is as fast
+    const uint32_t n_min  = std::max(1, env_int("TIGWELD_QSA_SCAN_MIN", 16384));
+    const uint32_t n_pool = mem_idx->get_size()/get_kpool();
+    if (env_int("TIGWELD_QSA_SCAN", 0) == 0 || get_kpool() != 4 || n_pool <= n_min) {
+        return;
+    }
+    // the bytes of the CUDA kernel, see qs_copy_size: a head, then groups of 128 keys
+    const size_t head  = 256 + 32768;
+    const size_t group = 8832;
+    const size_t fixed = head + group;
+    const size_t row   = 18; // per cell, a bit more than the 17.25 of the groups
+
+    const auto & ids = mem_idx->get_layer_ids();
+    ggml_init_params params = { ids.size()*ggml_tensor_overhead(), nullptr, true };
+    ggml_context_ptr ctx(ggml_init(params));
+    for (const uint32_t il : ids) {
+        ggml_tensor * t = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I8, fixed + row*mem_idx->get_size());
+        ggml_format_name(t, "cache_idx_scan_l%d", il);
+        pack.scan_copy[il] = t;
+        mem_idx->lend_also(t, fixed, row);
+    }
+    const ggml_tensor * t = pack.scan_copy.begin()->second;
+    pack_bufs.emplace(std::move(ctx), ggml_backend_buffer_get_type(mem_idx->get_k_storage(ids[0])->buffer), "indexer scan");
+    pack.scan_min = n_min;
+
+    LLAMA_LOG_WARN("%s: TIGWELD_QSA_SCAN = 1: a 4-bit copy of the pooled keys from %u pools on, %.2f MiB per layer\n", __func__, n_min, ggml_nbytes(t)/1024.0/1024.0);
+}
+
+uint32_t llama_memory_hybrid_idx::kpool_scan_next() {
+    const uint32_t res = std::min(pack.scan_from, mem_idx->get_size())/get_kpool();
+    pack.scan_from = UINT32_MAX;
+    return res;
 }
 
 bool llama_memory_hybrid_idx::kpool_pack_has_open(uint32_t n_cells) const {
@@ -491,6 +535,7 @@ void llama_memory_hybrid_idx::kpool_pack_apply(uint32_t c0, uint32_t c1) {
     const bool follows = c0 >= pack.raw_begin && c0 <= pack.raw_end;
     pack.raw_begin = std::max(follows ? pack.raw_begin : c0, c1 - std::min(c1, pack.n_ring));
     pack.raw_end   = c1;
+    kpool_scan_changed(c0);
 }
 
 bool llama_memory_hybrid_idx::kpool_pack_cut(llama_seq_id seq_id, llama_pos p0, llama_pos p1, uint32_t & n_left) const {
@@ -504,7 +549,7 @@ bool llama_memory_hybrid_idx::kpool_pack_cut(llama_seq_id seq_id, llama_pos p0, 
     if (first == cells.end() || (p1 >= 0 && first->first >= p1)) {
         return true; // no cell in the range
     }
-    if (p1 >= 0 && cells.rbegin()->first >= p1) {
+    if (p1 >= 0 && cells.back().first >= p1) {
         return false;
     }
     n_left = first->second;
@@ -599,6 +644,8 @@ void llama_memory_hybrid_idx::kpool_pack_read(llama_io_read_i & io, llama_state_
             io.read_tensor(k, i*row, n*row);
         });
     }
+
+    kpool_scan_changed(partial ? st.n_cells : 0);
 
     // a partial state of a cell that is still in the ring changes nothing
     if (!partial || st.n_cells - st.n_raw < pack.raw_begin || st.n_cells > pack.raw_end) {
@@ -1449,9 +1496,13 @@ void llama_memory_hybrid_idx_context::set_input_kpool_one(ggml_tensor * cells, g
     for (const ggml_tensor * t : { cells, new_pool_idxs, new_pool_rep, new_pool_pos }) {
         GGML_ASSERT(ggml_backend_buffer_is_host(t->buffer));
     }
-    GGML_ASSERT(pack.one && idxs.size() == ubatch->n_tokens && cells->ne[0] == (int64_t) ubatch->n_tokens);
+    const bool scan = cells->ne[0] == (int64_t) ubatch->n_tokens + 1;
+    GGML_ASSERT(pack.one && idxs.size() == ubatch->n_tokens && (scan || cells->ne[0] == (int64_t) ubatch->n_tokens));
 
     std::copy(idxs.begin(), idxs.end(), (int32_t *) cells->data);
+    if (scan) {
+        ((int32_t *) cells->data)[idxs.size()] = (int32_t) mem->kpool_scan_next();
+    }
 
     // the cells follow each other, pool p has the cells from kpool*p on: these are the pools that the ubatch completes
     const uint32_t kpool = mem->get_kpool();

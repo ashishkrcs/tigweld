@@ -1373,6 +1373,7 @@ std::vector<llama_kv_cache::lent_tensor> llama_kv_cache::lend_cells(use_cells_cb
             }
         }
     }
+    res.insert(res.end(), lent_also.begin(), lent_also.end());
     use_cells_fn = std::move(use);
     return res;
 }

@@ -958,7 +958,7 @@ public:
     }
 
     ggml_tensor * k_idxs        = nullptr; // I64 [n_tokens]
-    ggml_tensor * cells         = nullptr; // I32 [n_tokens]       the cell of each token, takes the place of the next 4 inputs, see kpool_pack::one
+    ggml_tensor * cells         = nullptr; // I32 [n_tokens]       the cell of each token, takes the place of the next 4 inputs, see kpool_pack::one. one more value with n_scan
     ggml_tensor * pool_cells    = nullptr; // I32 [n_pool]         cell caching each block's pooled key
     ggml_tensor * pool_idxs     = nullptr; // I32 [kpool, n_pool]  member cells per block, n_kv sentinel for the padded blocks
     ggml_tensor * pool_mask     = nullptr; // F16 [n_pool, n_tokens] or I32 [2, n_tokens], see ggml_lightning_indexer
@@ -975,6 +975,7 @@ public:
     uint32_t n_kv  = 0;
     uint32_t n_group = 0; // see sel_group
     uint32_t n_first = 0; // with cells: the row of the first pooled key
+    uint32_t n_scan  = 0; // with cells: see kpool_pack::scan_min, 0: the graph does not use the copy of the keys
     llama_kv_slots::mode slots_mode = llama_kv_slots::MODE_ROWS; // where the attention finds K and V
 };
 
@@ -1006,7 +1007,8 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     if (pack.one && inp->n_group > 0) {
         inp->n_first = pack.n_pad;
         inp->n_sel   = kpool*std::min<uint32_t>(inp->n_kv/kpool, hparams.indexer_top_k / kpool) + kpool - 1;
-        inp->cells   = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
+        inp->n_scan  = inp->n_group == 1 && n_tokens <= 8 ? pack.scan_min : 0;
+        inp->cells   = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens + (inp->n_scan > 0));
         ggml_set_input(inp->cells);
         ggml_build_forward_expand(gf, inp->cells);
         inp->slots_mode = mctx_hyb->get_attn()->get_slots_mode();
@@ -1114,11 +1116,14 @@ static ggml_tensor * qsa_top_k_rows(
 // internal op "ggml_internal_qsa_rows", see ggml_compute_forward_internal_qsa_rows in ggml-cpu/ops.cpp
 //
 // q [n_embd, n_head, n_tokens], keys: the pooled keys, the one of block p in row n_first + p, cells: the cell of each token
+// copy: memory for the keys in another format, used from min_keys keys on, or null
 static std::pair<ggml_tensor *, ggml_tensor *> qsa_one_rows(
         ggml_context * ctx,
          ggml_tensor * q,
          ggml_tensor * keys,
          ggml_tensor * cells,
+         ggml_tensor * copy,
+             int64_t   min_keys,
              int64_t   n_top,
              int64_t   n_group,
              int64_t   kpool,
@@ -1129,18 +1134,20 @@ static std::pair<ggml_tensor *, ggml_tensor *> qsa_one_rows(
     const int64_t n_tokens = q->ne[2];
     const int64_t n_blocks = keys->ne[1] - n_first;
     const int64_t n_groups = (n_tokens + n_group - 1)/n_group;
-    GGML_ASSERT(ggml_is_matrix(keys) && n_blocks >= n_top && ggml_nelements(cells) == n_tokens);
+    GGML_ASSERT(ggml_is_matrix(keys) && n_blocks >= n_top && ggml_nelements(cells) == n_tokens + (copy != nullptr));
 
     // work memory of the CUDA kernels behind the lists: the scores of all tokens, or of a slice of a prompt with FP16 keys and a mark per block and group
     const int64_t n_slice = n_group == 1 ? n_tokens : std::min<int64_t>(n_groups*n_group, 576);
     const int64_t n_work  = GGML_PAD(n_blocks, 8)*(n_group == 1 ? 4*n_slice : 4*n_slice + n_slice/n_group + 2*q->ne[0]);
     const int64_t n_lists = n_groups + (n_work + 128 + 4*n_res - 1)/(4*n_res); // the kernels align it to 128 bytes
 
-    struct { int32_t n_top, n_group, kpool, n_first; float weight; } params = { (int32_t) n_top, (int32_t) n_group, (int32_t) kpool, (int32_t) n_first, weight };
+    struct { int32_t n_top, n_group, kpool, n_first; float weight; int32_t min_keys; } params = {
+        (int32_t) n_top, (int32_t) n_group, (int32_t) kpool, (int32_t) n_first, weight, (int32_t) min_keys };
 
-    ggml_tensor * args[] = { q, keys, cells };
-    ggml_tensor * rows = ggml_custom_4d(ctx, GGML_TYPE_I32, n_res, n_lists,          1, 1, args, 3, nullptr, GGML_N_TASKS_MAX, const_cast<char *>("ggml_internal_qsa_rows"));
-    ggml_tensor * mask = ggml_custom_4d(ctx, type_mask,     n_res, n_groups*n_group, 1, 1, args, 3, nullptr, GGML_N_TASKS_MAX, const_cast<char *>("ggml_internal_qsa_rows"));
+    ggml_tensor * args[] = { q, keys, cells, copy };
+    const int n_args = copy != nullptr ? 4 : 3;
+    ggml_tensor * rows = ggml_custom_4d(ctx, GGML_TYPE_I32, n_res, n_lists,          1, 1, args, n_args, nullptr, GGML_N_TASKS_MAX, const_cast<char *>("ggml_internal_qsa_rows"));
+    ggml_tensor * mask = ggml_custom_4d(ctx, type_mask,     n_res, n_groups*n_group, 1, 1, args, n_args, nullptr, GGML_N_TASKS_MAX, const_cast<char *>("ggml_internal_qsa_rows"));
     memcpy(&rows->op_params[GGML_INTERNAL_OP_PARAMS], &params, sizeof(params));
     memcpy(&mask->op_params[GGML_INTERNAL_OP_PARAMS], &params, sizeof(params));
 
@@ -1273,9 +1280,13 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
         const int64_t n_group = inp_kpool->n_group;
         const int64_t n_res   = llm_graph_input_kpool::n_sel_rows(inp_kpool->n_sel, n_group);
 
-        const auto [rows, sel] = qsa_one_rows(ctx0, q, pooled, inp_kpool->cells, inp_kpool->n_sel/kpool, n_group, kpool, inp_kpool->n_first,
+        ggml_tensor * copy = inp_kpool->n_scan > 0 ? inp_kpool->mctx->kpool_pack_get().scan_copy.at(il) : nullptr;
+
+        const auto [rows, sel] = qsa_one_rows(ctx0, q, pooled, inp_kpool->cells, copy, inp_kpool->n_scan, inp_kpool->n_sel/kpool, n_group, kpool, inp_kpool->n_first,
                 1.0f/sqrtf((float) idx_dim), n_res, GGML_TYPE_F16);
-        if (trace) {
+        // with -ub 4096 the work memory of the lists is too large to keep it for all layers
+        static const bool trace_few = getenv("TIGWELD_QSA_TRACE_FEW") != nullptr;
+        if (trace && (n_group == 1 || !trace_few)) {
             ggml_set_output(rows);
         }
         res->add_fused_node({LLM_FUSED_OP_FLASH_ATTN_KV_ROWS, rows, il});
