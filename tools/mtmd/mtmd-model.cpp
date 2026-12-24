@@ -1,5 +1,6 @@
 #include "mtmd-impl.h"
 #include "mtmd-model.h"
+#include "mtmd-subcontext.h"
 #include "models/models.h"
 
 #include "ggml.h"
@@ -24,6 +25,35 @@
 #include <array>
 #include <functional>
 #include <float.h>
+
+#if defined(__linux__) || defined(__APPLE__)
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
+// the whole file in memory, its pages are read when they are used. nullptr: not possible
+static std::shared_ptr<void> map_file(const std::string & fname, size_t & size) {
+#if defined(__linux__) || defined(__APPLE__)
+    const int fd = open(fname.c_str(), O_RDONLY);
+    if (fd < 0) {
+        return nullptr;
+    }
+    struct stat st = {};
+    void * addr = fstat(fd, &st) == 0 && st.st_size > 0 ? mmap(nullptr, st.st_size, PROT_READ, MAP_SHARED, fd, 0) : MAP_FAILED;
+    close(fd);
+    if (addr == MAP_FAILED) {
+        return nullptr;
+    }
+    size = st.st_size;
+    return std::shared_ptr<void>(addr, [size](void * p) { munmap(p, size); });
+#else
+    GGML_UNUSED(fname);
+    GGML_UNUSED(size);
+    return nullptr;
+#endif
+}
 
 //
 // mtmd_model_loader
@@ -4738,11 +4768,25 @@ struct mtmd_model_loader {
                 total_data_size += ggml_nbytes(t);
             }
 
-            // alloc memory and offload data
-            model.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(model.ctx_data.get(), buft));
+            size_t size = 0;
+            if (!no_alloc && mtmd_weights_in_file()) {
+                model.mapping = map_file(fname, size);
+            }
+            if (model.mapping) {
+                model.buf.reset(ggml_backend_cpu_buffer_from_ptr(model.mapping.get(), size));
+                for (auto & t : tensors_to_load) {
+                    ggml_tensor * cur = ggml_get_tensor(model.ctx_data.get(), t->name);
+                    GGML_ASSERT(cur && tensor_offset.at(t->name) + ggml_nbytes(cur) <= size);
+                    ggml_backend_tensor_alloc(model.buf.get(), cur, (char *) model.mapping.get() + tensor_offset.at(t->name));
+                }
+                LOG_INF("%s: the weights are read from the mapped file\n", __func__);
+            } else {
+                // alloc memory and offload data
+                model.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(model.ctx_data.get(), buft));
+            }
             ggml_backend_buffer_set_usage(model.buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
             // read the weight from file
-            if (!no_alloc) {
+            if (!no_alloc && !model.mapping) {
                 size_t data_loaded = 0;
                 for (auto & t : tensors_to_load) {
                     ggml_tensor * cur = ggml_get_tensor(model.ctx_data.get(), t->name);

@@ -1400,7 +1400,7 @@ void llama_kv_cache::slots_init(uint32_t kpool, uint32_t n_cache, uint32_t n_rin
     slots = std::make_unique<llama_kv_slots>(dev, kpool, n_cache, n_ring, get_size(), buft_host, no_alloc);
 }
 
-llama_kv_slots::mode llama_kv_cache::slots_prepare(const slot_info & sinfo, uint32_t n_kv) {
+bool llama_kv_cache::slots_prepare(const slot_info & sinfo, uint32_t n_kv) {
     GGML_ASSERT(sinfo.n_stream() == 1 && sinfo.is_contiguous());
     const auto & idxs = sinfo.idxs[0];
     return slots->prepare(idxs.front(), idxs.back() + 1, n_kv, [&](uint32_t n) { use_cells(n, true); });
@@ -2992,7 +2992,10 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
         }
         const uint32_t n_end = *std::max_element(idxs.begin(), idxs.end()) + 1;
         GGML_ASSERT(!slots || (runs.size() == 1 && runs[0].from == 0));
-        if (!slots || !slots->restore(n_end)) {
+        if (slots && !slots->restore(n_end)) {
+            return false;
+        }
+        if (!slots || slots->get_on_device()) {
             use_cells(n_end, false);
         }
     }
@@ -3331,7 +3334,10 @@ bool llama_kv_cache_context::apply() {
     n_kv      = kv->get_n_kv(sinfos[i_cur]);
     n_kv_rows = kv->get_n_kv_rows(ubatches[i_cur]);
     if (kv->get_slots()) {
-        slots_mode = kv->slots_prepare(sinfos[i_cur], n_kv);
+        if (!kv->slots_prepare(sinfos[i_cur], n_kv)) {
+            return false;
+        }
+        slots_mode = kv->get_slots()->get_mode();
     } else {
         kv->use_cells(n_kv, true);
     }

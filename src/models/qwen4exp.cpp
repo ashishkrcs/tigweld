@@ -208,7 +208,7 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
     const int trunk_flags = nf.trunk;
     const int mtp_flags   = nf.mtp;
 
-    tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), { n_embd, n_vocab }, 0);
+    tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), { n_embd, n_vocab }, TENSOR_READ_LAZY);
 
     // there is no output_norm: the final hyper-connection mixer carries it
     // the gammas load as [n_embd, hc] so the grouped norm multiplies them without a graph reshape
@@ -1879,6 +1879,22 @@ void llama_model_qwen4exp::prefetch_tokens(const llama_token * tokens, int32_t n
     }
     llama_prefetch_rows(per_layer_tok_embd, idx.data(), idx.size());
 
+    if (can_prefetch.count(tok_embd)) {
+        std::vector<int32_t> embd;
+        for (int32_t i = 0; i < n_tokens; ++i) {
+            const llama_token id = tokens[n_prev + i];
+            if (id >= 0 && id < tok_embd->ne[1]) {
+                embd.push_back(id);
+            }
+        }
+        llama_prefetch_rows(tok_embd, embd.data(), embd.size());
+        if (n_tokens == 1) {
+            for (const int32_t row : embd) {
+                qwen4exp_ple_touch(tok_embd, row);
+            }
+        }
+    }
+
     // a drafted token: with the rows in memory the next batch neither asks for them nor faults
     if (n_tokens == 1) {
         for (const int32_t row : idx) {
@@ -1998,6 +2014,9 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
         }
         if (prefetch) {
             llama_prefetch_rows(ple, todo.data(), todo.size());
+            if (model.can_prefetch.count(model.tok_embd) && ubatch->token && !ubatch->is_mixed() && !todo.empty()) {
+                llama_prefetch_rows(model.tok_embd, ubatch->token, n_tokens);
+            }
         }
     }
 

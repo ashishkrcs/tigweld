@@ -32,6 +32,7 @@
 #include "ggml-cuda/fusion.cuh"
 #include "ggml-cuda/fwht.cuh"
 #include "ggml-cuda/getrows.cuh"
+#include "ggml-cuda/host-range.cuh"
 #include "ggml-cuda/im2col.cuh"
 #include "ggml-cuda/internal-ops.cuh"
 #include "ggml-cuda/logits-top.cuh"
@@ -4665,6 +4666,12 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_split_head") == 0) {
         return (void *)ggml_backend_cuda_split_head;
+    }
+    if (strcmp(name, "ggml_backend_host_range_alloc") == 0) {
+        return (void *)ggml_backend_cuda_host_range_alloc;
+    }
+    if (strcmp(name, "ggml_backend_host_range_use") == 0) {
+        return (void *)ggml_backend_cuda_host_range_use;
     }
     if (strcmp(name, "ggml_backend_cuda_host_call_waiting") == 0) {
         return (void *)ggml_backend_cuda_host_call_waiting;

@@ -74,6 +74,11 @@ bool mtmd_weights_on_host() {
     return env && atoi(env) != 0;
 }
 
+bool mtmd_weights_in_file() {
+    static const char * env = std::getenv("TIGWELD_MMPROJ_HOST");
+    return env && atoi(env) == 2;
+}
+
 mtmd_backends::mtmd_backends(ggml_backend_dev_t device, int n_threads, int max_nodes,
                              ggml_backend_sched_eval_callback cb_eval, void * cb_eval_user_data) :
         max_nodes(max_nodes), cb_eval(cb_eval), cb_eval_user_data(cb_eval_user_data) {

@@ -236,7 +236,7 @@ public:
     llama_kv_slots * get_slots() const { return slots.get(); }
 
     // before the graph of the ubatch in the cells of sinfo, takes the place of use_cells(n_kv, true)
-    llama_kv_slots::mode slots_prepare(const slot_info & sinfo, uint32_t n_kv);
+    bool slots_prepare(const slot_info & sinfo, uint32_t n_kv);
 
     ggml_tensor * build_slot_rows(ggml_context * ctx, ggml_tensor * rows, ggml_tensor * cells, uint32_t n_top, int32_t il) const;
 

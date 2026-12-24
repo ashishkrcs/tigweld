@@ -23,6 +23,7 @@
 //               the op ggml_internal_kv_stage reads the listed blocks of a layer from host memory
 // The two ops also write the rows of the new tokens to host memory and to the ring, so all cells are in host memory and the store stays valid.
 // Rows of the device memory that a mode does not need are free for another user, see llama_kv_cache::lend_cells and set_stage_use.
+// The host memory grows and shrinks with the sequence if the backend can do it.
 class llama_kv_slots {
 public:
     enum mode {
@@ -71,7 +72,8 @@ public:
     void set_sync(std::function<void()> fn) { sync = std::move(fn); }
 
     // before the graph of an ubatch that writes the cells [c0, c1). n_pad: the rows to use in MODE_ROWS if there are as many
-    mode prepare(uint32_t c0, uint32_t c1, uint32_t n_pad, const use_rows_cb & use);
+    // false: no host memory
+    bool prepare(uint32_t c0, uint32_t c1, uint32_t n_pad, const use_rows_cb & use);
 
     // the mode of the last ubatch
     mode get_mode() const { return cur; }
@@ -82,8 +84,11 @@ public:
     // the cells from n on are gone
     void cut(uint32_t n);
 
-    // before n cells are written into the tensors of all_cells(): returns true if they go to host memory
+    // before n cells are written into the tensors of all_cells(), false: no host memory
     bool restore(uint32_t n);
+
+    // all_cells() has the tensors on the device
+    bool get_on_device() const { return on_device; }
 
     // the tensors that have all the cells
     ggml_tensor * all_cells(size_t il, int kv) const { return on_device ? layers[il].dev[kv] : layers[il].host[kv]; }
@@ -124,6 +129,15 @@ private:
     bool     store_ok   = false;      // the store has the blocks of its tables and the last cells
     uint32_t n_store    = 0;          // the blocks of the tables with cells below it are right
     uint32_t ring_begin = 0;          // the first cell that a graph finds in the ring
+
+    // the host memory of the first n_mem cells is there, see set_mem. without range_use it is there from the start
+    using range_use_t = bool (*)(ggml_backend_buffer_t buffer, size_t offset, size_t size, bool use);
+
+    range_use_t range_use = nullptr;
+    uint32_t    n_mem     = 0;
+
+    // the first n cells need host memory, false: there is not enough
+    bool set_mem(uint32_t n);
 
     uint32_t row_ring(uint32_t cell) const { return kpool*n_cache + cell % n_ring; }
 

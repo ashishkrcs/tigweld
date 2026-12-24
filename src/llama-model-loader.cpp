@@ -1234,7 +1234,11 @@ bool llama_model_loader::lazy_read::add(const std::string & name, const ggml_ten
     }
 
     // do not lazy-read small tensors, it has significant overhead and is not worth it
-    constexpr size_t auto_min_size = 4ull * 1024 * 1024 * 1024;
+    // TIGWELD_LAZY_MIN_MIB=n: another limit
+    static const size_t auto_min_size = [] {
+        const char * env = getenv("TIGWELD_LAZY_MIN_MIB");
+        return (env != nullptr && atoi(env) > 0 ? (size_t) atoi(env) : 4096) * 1024 * 1024;
+    }();
     if (mode != LLAMA_LAZY_MODE_ON && ggml_nbytes(t) <= auto_min_size) {
         return false;
     }

@@ -45,12 +45,59 @@ llama_kv_slots::llama_kv_slots(const std::vector<std::pair<ggml_tensor *, ggml_t
         GGML_ASSERT(no_alloc || (ggml_backend_buffer_get_type(l.dev[0]->buffer) == buft_dev && ggml_backend_buffer_get_type(l.dev[1]->buffer) == buft_dev));
     }
 
-    bufs.emplace(std::move(ctx_host), buft_host, "kv slots host");
-    bufs.emplace(std::move(ctx_tab),  buft_dev,  "kv slots");
+    // TIGWELD_KV_GROW=0: host memory for all cells from the start
+    static const bool grow = getenv("TIGWELD_KV_GROW") == nullptr || atoi(getenv("TIGWELD_KV_GROW")) != 0;
+    ggml_backend_dev_t dev_kv = no_alloc || !grow ? nullptr : ggml_backend_buft_get_device(buft_dev);
+    if (dev_kv != nullptr) {
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev_kv);
+        auto * range_alloc = (ggml_backend_buffer_t (*)(size_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_host_range_alloc");
+        ggml_backend_buffer_ptr buf(range_alloc != nullptr ? range_alloc(ggml_backend_alloc_ctx_tensors_from_buft_size(ctx_host.get(), ggml_backend_cpu_buffer_type())) : nullptr);
+        if (buf) {
+            range_use = (range_use_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_host_range_use");
+            ggml_tallocr talloc = ggml_tallocr_new(buf.get());
+            for (ggml_tensor * t = ggml_get_first_tensor(ctx_host.get()); t != nullptr; t = ggml_get_next_tensor(ctx_host.get(), t)) {
+                GGML_ASSERT(ggml_tallocr_alloc(&talloc, t) == GGML_STATUS_SUCCESS);
+            }
+            bufs.bufs.emplace_back(std::move(ctx_host), std::move(buf));
+        }
+    }
+    if (range_use == nullptr) {
+        bufs.emplace(std::move(ctx_host), buft_host, "kv slots host");
+        n_mem = n_size;
+    }
+    bufs.emplace(std::move(ctx_tab), buft_dev, "kv slots");
 
     const double mib = layers.size()*(dev[0].first->nb[1] + dev[0].second->nb[1])/1024.0/1024.0;
     LLAMA_LOG_WARN("%s: %zu layers, %u blocks of %u cells and the last %u cells on the device, %.1f MiB in place of %.1f\n", __func__,
             layers.size(), n_cache, kpool, n_ring, mib*n_rows(), mib*n_size);
+}
+
+bool llama_kv_slots::set_mem(uint32_t n) {
+    // some room stays, so a sequence that gets shorter and longer again does not work on its memory each time
+    const uint32_t n_max = n == 0 ? 0 : std::min(n + std::max(n/4, 16384u), n_size);
+    if (range_use == nullptr || (n <= n_mem && n_mem <= n_max)) {
+        return true;
+    }
+    const bool     more  = n > n_mem;
+    const uint32_t n_new = more ? std::min(GGML_PAD(n, 4096), n_size) : n_max;
+    if (!more && sync) {
+        sync();
+    }
+    for (const auto & l : layers) {
+        for (const ggml_tensor * t : l.host) {
+            const size_t offs = (const char *) t->data - (const char *) ggml_backend_buffer_get_base(t->buffer);
+            if (more) {
+                if (!range_use(t->buffer, offs + n_mem*t->nb[1], (n_new - n_mem)*t->nb[1], true)) {
+                    LLAMA_LOG_ERROR("%s: no host memory for %u cells\n", __func__, n_new);
+                    return false;
+                }
+            } else {
+                range_use(t->buffer, offs + n_new*t->nb[1], (n_size - n_new)*t->nb[1], false);
+            }
+        }
+    }
+    n_mem = n_new;
+    return true;
 }
 
 void llama_kv_slots::stage_init(const std::shared_ptr<stage> & other) {
@@ -196,7 +243,7 @@ void llama_kv_slots::log(const char * what, uint32_t n, int64_t t_start_us) cons
             (long long) sum[1], (long long) sum[2], (long long) sum[3]);
 }
 
-llama_kv_slots::mode llama_kv_slots::prepare(uint32_t c0, uint32_t c1, uint32_t n_pad, const use_rows_cb & use) {
+bool llama_kv_slots::prepare(uint32_t c0, uint32_t c1, uint32_t n_pad, const use_rows_cb & use) {
     GGML_ASSERT(c0 < c1 && c1 <= n_size && st);
 
     // a sequence that gets a bit shorter stays in host memory. the store always needs more cells than the ring has
@@ -213,8 +260,13 @@ llama_kv_slots::mode llama_kv_slots::prepare(uint32_t c0, uint32_t c1, uint32_t 
             log("device", c0, t0);
         }
         // the new rows are only on the device
-        n_host = std::min(n_host, c0);
-        return cur = MODE_ROWS;
+        n_host = 0;
+        cur    = MODE_ROWS;
+        return set_mem(0);
+    }
+
+    if (!set_mem(c1)) {
+        return false;
     }
 
     const uint32_t first = GGML_PAD(c1 - n_ring, kpool);
@@ -245,7 +297,7 @@ llama_kv_slots::mode llama_kv_slots::prepare(uint32_t c0, uint32_t c1, uint32_t 
 
     cur = c1 - c0 <= n_tokens_max ? MODE_STORE : MODE_STAGE;
     use_stage(cur == MODE_STAGE ? c1 : 0);
-    return cur;
+    return true;
 }
 
 void llama_kv_slots::cut(uint32_t n) {
@@ -268,7 +320,7 @@ bool llama_kv_slots::restore(uint32_t n) {
     n_host    = on_device ? 0 : n;
     store_ok  = false;
     n_store   = 0;
-    return !on_device;
+    return set_mem(n_host);
 }
 
 ggml_tensor * llama_kv_slots::build_rows(ggml_context * ctx, ggml_tensor * rows, ggml_tensor * cells, uint32_t n_top, size_t il) const {

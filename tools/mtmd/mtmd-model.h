@@ -1284,6 +1284,7 @@ struct mtmd_model {
 
     // weights
     ggml_context_ptr        ctx_data;
+    std::shared_ptr<void>   mapping; // of the file, if the weights are read from it
     ggml_backend_buffer_ptr buf;
     std::map<ggml_backend_dev_t, size_t> mem_weights;
 

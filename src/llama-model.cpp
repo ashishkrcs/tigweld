@@ -2032,6 +2032,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
         can_prefetch.insert(per_layer_tok_embd);
     }
+    if (tok_embd && ml.lazy.has(tok_embd)) {
+        can_prefetch.insert(tok_embd);
+    }
 
     // populate tensors_by_name
     for (auto & [_, ctx_ptr] : ml.ctx_map) {

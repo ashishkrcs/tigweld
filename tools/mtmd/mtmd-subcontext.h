@@ -35,7 +35,9 @@ ggml_backend_dev_t mtmd_select_device(bool use_gpu, ggml_backend_dev_t device);
 
 // TIGWELD_MMPROJ_HOST=1: the weights stay in host memory and the scheduler copies them to the device split by split.
 // Device memory is only used during an encode. If too little is free, the encode runs on the CPU.
+// TIGWELD_MMPROJ_HOST=2: the same, and the weights are read from the mapped file, so they need no memory of their own
 bool mtmd_weights_on_host();
+bool mtmd_weights_in_file();
 
 // shared by the subcontexts, not thread-safe
 struct mtmd_backends {
