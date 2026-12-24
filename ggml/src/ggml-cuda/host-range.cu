@@ -17,7 +17,12 @@ struct ggml_cuda_host_range {
     CUdeviceptr base = 0;
     size_t      size = 0; // multiple of part
 
-    std::vector<CUmemGenericAllocationHandle> parts; // 0: no memory
+    struct part_mem {
+        CUmemGenericAllocationHandle handle = 0; // 0: no memory
+        bool                         mapped = false;
+    };
+
+    std::vector<part_mem> parts;
 
     ~ggml_cuda_host_range() {
         for (size_t i = 0; i < parts.size(); ++i) {
@@ -28,6 +33,7 @@ struct ggml_cuda_host_range {
         }
     }
 
+    // the memory of part i has an address after it
     bool make(size_t i) {
         CUmemAllocationProp prop = {};
         prop.type          = CU_MEM_ALLOCATION_TYPE_PINNED;
@@ -42,27 +48,38 @@ struct ggml_cuda_host_range {
         access[1].location      = prop.location;
         access[1].flags         = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
 
-        CUmemGenericAllocationHandle handle = 0;
-        if (cuMemCreate(&handle, part, &prop, 0) != CUDA_SUCCESS) {
+        part_mem & p = parts[i];
+        if (p.mapped) {
+            return true;
+        }
+        const bool fresh = p.handle == 0;
+        if (fresh && cuMemCreate(&p.handle, part, &prop, 0) != CUDA_SUCCESS) {
+            p.handle = 0;
             return false;
         }
-        if (cuMemMap(base + i*part, part, 0, handle, 0) != CUDA_SUCCESS) {
-            cuMemRelease(handle);
-            return false;
+        p.mapped = cuMemMap(base + i*part, part, 0, p.handle, 0) == CUDA_SUCCESS;
+        if (p.mapped && cuMemSetAccess(base + i*part, part, access, 2) == CUDA_SUCCESS) {
+            return true;
         }
-        parts[i] = handle;
-        if (cuMemSetAccess(base + i*part, part, access, 2) != CUDA_SUCCESS) {
+        unmap(i);
+        if (fresh) {
             drop(i);
-            return false;
         }
-        return true;
+        return false;
+    }
+
+    void unmap(size_t i) {
+        if (parts[i].mapped) {
+            cuMemUnmap(base + i*part, part);
+            parts[i].mapped = false;
+        }
     }
 
     void drop(size_t i) {
-        if (parts[i] != 0) {
-            cuMemUnmap(base + i*part, part);
-            cuMemRelease(parts[i]);
-            parts[i] = 0;
+        unmap(i);
+        if (parts[i].handle != 0) {
+            cuMemRelease(parts[i].handle);
+            parts[i].handle = 0;
         }
     }
 };
@@ -93,7 +110,7 @@ static void host_range_get_tensor(ggml_backend_buffer_t, const ggml_tensor * ten
 static void host_range_clear(ggml_backend_buffer_t buffer, uint8_t value) {
     auto * range = get_range(buffer);
     for (size_t i = 0; i < range->parts.size(); ++i) {
-        if (range->parts[i] != 0) {
+        if (range->parts[i].mapped) {
             memset((char *) range->base + i*range->part, value, range->part);
         }
     }
@@ -156,7 +173,7 @@ bool ggml_backend_cuda_host_range_use(ggml_backend_buffer_t buffer, size_t offse
     const size_t part = range->part;
     if (use) {
         for (size_t i = offset/part; i <= (offset + size - 1)/part; ++i) {
-            if (range->parts[i] == 0 && !range->make(i)) {
+            if (!range->make(i)) {
                 return false;
             }
         }
@@ -167,6 +184,17 @@ bool ggml_backend_cuda_host_range_use(ggml_backend_buffer_t buffer, size_t offse
     }
     return true;
 }
+
+void ggml_backend_cuda_host_range_move(ggml_backend_buffer_t dst, ggml_backend_buffer_t src) {
+    auto * to   = get_range(dst);
+    auto * from = get_range(src);
+    GGML_ASSERT(to != from && to->size == from->size);
+    for (size_t i = 0; i < from->parts.size(); ++i) {
+        GGML_ASSERT(to->parts[i].handle == 0);
+        from->unmap(i);
+        std::swap(to->parts[i], from->parts[i]);
+    }
+}
 #else
 ggml_backend_buffer_t ggml_backend_cuda_host_range_alloc(size_t) {
     return nullptr;
@@ -174,5 +202,8 @@ ggml_backend_buffer_t ggml_backend_cuda_host_range_alloc(size_t) {
 
 bool ggml_backend_cuda_host_range_use(ggml_backend_buffer_t, size_t, size_t, bool) {
     return false;
+}
+
+void ggml_backend_cuda_host_range_move(ggml_backend_buffer_t, ggml_backend_buffer_t) {
 }
 #endif

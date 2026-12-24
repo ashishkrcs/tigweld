@@ -2521,7 +2521,7 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
     if (io.layout_only()) {
         io.write(&n_swa, sizeof(n_swa));
         io.write(&swa_type, sizeof(swa_type));
-        state_write_data(io, { 0, {} });
+        state_write_data(io, { 0, {} }, true);
         return;
     }
 
@@ -2581,7 +2581,7 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
         }
 
         state_write_meta(io, cr, seq_id);
-        state_write_data(io, cr);
+        state_write_data(io, cr, (flags & LLAMA_STATE_SEQ_FLAGS_NO_ROWS) == 0);
     }
 }
 
@@ -2647,7 +2647,7 @@ const slot_info_vec_t *   sinfos_in) {
         res = res && state_read_meta(io, strm, cell_count, sinfo, seq_id, sinfos_in ? &(*sinfos_in)[s] : nullptr);
 
         try {
-            res = res && state_read_data(io, strm, cell_count, sinfo);
+            res = res && state_read_data(io, strm, cell_count, sinfo, (flags & LLAMA_STATE_SEQ_FLAGS_NO_ROWS) == 0);
         } catch (...) {
             res = false;
         }
@@ -2696,8 +2696,12 @@ void llama_kv_cache::state_write_meta(llama_io_write_i & io, const cell_ranges_t
     }
 }
 
-void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t & cr) const {
+void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t & cr, bool rows) const {
     const auto & cells = v_cells[cr.strm];
+
+    if (!rows && !(slots && slots->can_park()) && k_row == 0) {
+        throw std::runtime_error("the rows of this sequence cannot be parked");
+    }
 
     const uint32_t v_trans = this->v_trans ? 1 : 0;
     const uint32_t n_layer = layers.size();
@@ -2724,7 +2728,7 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
         const uint64_t k_size_row = k_row > 0 ? k_row : ggml_row_size(k->type, n_embd_k_gqa);
         io.write(&k_size_row, sizeof(k_size_row));
 
-        if (k_row > 0) {
+        if (k_row > 0 || !rows) {
             continue;
         }
 
@@ -2754,6 +2758,10 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
             // Write row size of value
             const uint64_t v_size_row = ggml_row_size(v->type, n_embd_v_gqa);
             io.write(&v_size_row, sizeof(v_size_row));
+
+            if (!rows) {
+                continue;
+            }
 
             // Read each range of cells of v_size length and write out
             for (const auto & range : cr.data) {
@@ -2979,8 +2987,13 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
     return true;
 }
 
-bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32_t cell_count, const slot_info & sinfo) {
+bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32_t cell_count, const slot_info & sinfo, bool rows) {
     auto & cells = v_cells[strm];
+
+    if (!rows && !slots && k_row == 0) {
+        LLAMA_LOG_ERROR("%s: a state without rows needs K and V in host memory\n", __func__);
+        return false;
+    }
 
     // batch the scatter reads per contiguous run of destination indices
     // from inclusive, to exclusive - same convention as cell_ranges_t
@@ -3000,7 +3013,7 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
         }
         const uint32_t n_end = *std::max_element(idxs.begin(), idxs.end()) + 1;
         GGML_ASSERT(!slots || (runs.size() == 1 && runs[0].from == 0));
-        if (slots && !slots->restore(n_end)) {
+        if (slots && !slots->restore(n_end, rows)) {
             return false;
         }
         if (!slots || slots->get_on_device()) {
@@ -3069,7 +3082,7 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
             return false;
         }
 
-        if (k_row > 0) {
+        if (k_row > 0 || !rows) {
             continue;
         }
 
@@ -3105,6 +3118,10 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
             if (v_size_row != v_size_row_ref) {
                 LLAMA_LOG_ERROR("%s: mismatched value row size (%zu != %zu, layer %d)\n", __func__, v_size_row, (size_t) v_size_row_ref, il);
                 return false;
+            }
+
+            if (!rows) {
+                continue;
             }
 
             for (const auto & r : runs) {

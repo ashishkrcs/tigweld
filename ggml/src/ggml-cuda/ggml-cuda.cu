@@ -4953,6 +4953,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     if (strcmp(name, "ggml_backend_host_range_use") == 0) {
         return (void *)ggml_backend_cuda_host_range_use;
     }
+    if (strcmp(name, "ggml_backend_host_range_move") == 0) {
+        return (void *)ggml_backend_cuda_host_range_move;
+    }
     if (strcmp(name, "ggml_backend_cuda_host_call_waiting") == 0) {
         return (void *)ggml_backend_cuda_host_call_waiting;
     }

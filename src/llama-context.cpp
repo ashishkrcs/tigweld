@@ -1166,6 +1166,15 @@ std::vector<llama_kv_cache *> llama_context::kv_caches_lent() const {
     return res;
 }
 
+llama_kv_slots * llama_context::get_kv_slots() const {
+    for (llama_kv_cache * kv : kv_caches_lent()) {
+        if (kv->get_slots()) {
+            return kv->get_slots();
+        }
+    }
+    return nullptr;
+}
+
 void llama_context::moe_cache_release_spare() {
     if (moe_cache && moe_cache->spare_active()) {
         ggml_backend_sched_synchronize(sched.get());
@@ -6379,6 +6388,49 @@ size_t llama_state_seq_set_data_ext(llama_context * ctx, const uint8_t * src, si
     ctx->synchronize();
 
     return ctx->state_seq_set_data(seq_id, src, size, flags);
+}
+
+struct llama_parked_rows {
+    std::unique_ptr<llama_kv_slots::parked> kv;
+};
+
+size_t llama_state_seq_park_size(llama_context * ctx, llama_seq_id seq_id, int32_t n_tokens) {
+    // the store has one sequence, token i is in cell i
+    const llama_kv_slots * slots = seq_id == 0 && ctx->get_cparams().n_seq_max == 1 ? ctx->get_kv_slots() : nullptr;
+    if (slots == nullptr || !slots->can_park()) {
+        return 0;
+    }
+    const uint32_t n = slots->get_n_host();
+    return slots->size_cells(n_tokens < 0 ? n : std::min(n, (uint32_t) n_tokens));
+}
+
+size_t llama_state_seq_grow_size(llama_context * ctx, llama_seq_id seq_id, int32_t n_tokens) {
+    const llama_kv_slots * slots = seq_id == 0 && ctx->get_cparams().n_seq_max == 1 ? ctx->get_kv_slots() : nullptr;
+    return slots == nullptr ? 0 : slots->size_grow(n_tokens);
+}
+
+size_t llama_state_grow_room() {
+    return llama_kv_slots::ram_room();
+}
+
+llama_parked_rows * llama_state_seq_park(llama_context * ctx, llama_seq_id seq_id, int32_t n_keep) {
+    if (llama_state_seq_park_size(ctx, seq_id, -1) == 0) {
+        return nullptr;
+    }
+    ctx->synchronize();
+    auto kv = ctx->get_kv_slots()->park(n_keep);
+    return kv ? new llama_parked_rows { std::move(kv) } : nullptr;
+}
+
+bool llama_state_seq_unpark(llama_context * ctx, llama_seq_id seq_id, llama_parked_rows * rows) {
+    GGML_ASSERT(seq_id == 0 && rows != nullptr && rows->kv);
+    ctx->synchronize();
+    const auto kv = std::move(rows->kv);
+    return ctx->get_kv_slots()->unpark(*kv);
+}
+
+void llama_parked_rows_free(llama_parked_rows * rows) {
+    delete rows;
 }
 
 size_t llama_state_seq_save_file(llama_context * ctx, const char * filepath, llama_seq_id seq_id, const llama_token * tokens, size_t n_token_count) {

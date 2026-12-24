@@ -30,6 +30,7 @@
 #include <cinttypes>
 #include <deque>
 #include <exception>
+#include <limits>
 #include <memory>
 #include <filesystem>
 #include <random>
@@ -2432,6 +2433,114 @@ private:
         }
     }
 
+    // RAM that K and V of the slot need on top of what they have if it gets n_tokens tokens
+    size_t get_grow_size(const server_slot & slot, int32_t n_tokens) const {
+        return llama_state_seq_grow_size(ctx_tgt, slot.id, n_tokens) + (ctx_dft ? llama_state_seq_grow_size(ctx_dft, slot.id, n_tokens) : 0);
+    }
+
+    // the slot gets n_tokens tokens: saved prompts and then its old checkpoints leave the RAM if there is not enough, see server_ram_room
+    // returns the number of tokens that fit then, at most n_tokens
+    int32_t make_ram_room(server_slot & slot, int32_t n_tokens) {
+        auto & checkpoints = slot.prompt.checkpoints;
+
+        // with the next checkpoint
+        const size_t size = get_grow_size(slot, n_tokens) + (checkpoints.empty() ? 0 : checkpoints.back()->size());
+
+        if (server_ram_room() < size && !(prompt_cache && prompt_cache->make_ram_room(size, nullptr, true))) {
+            // the first one is at the end of the system prompt, the last one is the most useful
+            while (checkpoints.size() > 2 && server_ram_room() < size) {
+                const auto it = std::next(checkpoints.begin());
+                SLT_WRN(slot, "not enough RAM, erasing the context checkpoint at %" PRId64 " tokens (%.0f MiB)\n", (*it)->n_tokens, (*it)->size() / (1024.0 * 1024.0));
+                checkpoints.erase(it);
+            }
+        }
+
+        const size_t room = llama_state_grow_room();
+        while (n_tokens > 0 && get_grow_size(slot, n_tokens) > room) {
+            n_tokens -= std::min(n_tokens, 1024);
+        }
+        return n_tokens;
+    }
+
+    // the slot goes back to a checkpoint, or it is empty if that fails
+    void rewind_prompt(server_slot & slot, const server_prompt_reuse & reuse) {
+        const auto & ckpt = *reuse.ckpt;
+        if (!ckpt.load_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) || !ckpt.load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)) {
+            SLT_WRN(slot, "%s", "failed to load the context checkpoint of the tokens that stay\n");
+            slot.prompt_clear();
+            return;
+        }
+        common_speculative_set_state(spec.get(), slot.id, ckpt.data_spec);
+
+        slot.prompt.tokens.keep_first(reuse.n_past);
+        slot.prompt.checkpoints.remove_if([&](const auto & c) { return c->n_tokens > reuse.n_past; });
+        slot.mem.seq_rm(slot.id, reuse.pos_next, -1);
+    }
+
+    // K and V of a long prompt go to the prompt cache without a copy, see llama_state_seq_park
+    // the first n_keep tokens stay in the slot if there is a checkpoint for them. false: nothing has changed
+    bool park_prompt(server_slot & slot, const server_prompt_cache_state * keep, int32_t n_keep) {
+        static const bool on = getenv("TIGWELD_PARK") == nullptr || atoi(getenv("TIGWELD_PARK")) != 0;
+
+        const size_t size_rows_tgt = on ? llama_state_seq_park_size(ctx_tgt, slot.id, -1) : 0;
+        const size_t size_rows_dft = on && ctx_dft ? llama_state_seq_park_size(ctx_dft, slot.id, -1) : 0;
+        if (size_rows_tgt == 0 || (ctx_dft && size_rows_dft == 0) || n_keep >= slot.prompt.n_tokens()) {
+            return false;
+        }
+
+        const int64_t t_start = ggml_time_us();
+
+        server_prompt_reuse reuse;
+        if (n_keep > 0) {
+            reuse = slot.prompt.get_reuse(n_keep, true, n_swa_reuse, llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id));
+        }
+        const int32_t n_stay = reuse.ckpt ? reuse.n_past : 0;
+
+        const llama_state_seq_flags flags = LLAMA_STATE_SEQ_FLAGS_NO_ROWS;
+
+        const size_t size_tgt =           llama_state_seq_get_size_ext(ctx_tgt, slot.id, flags);
+        const size_t size_dft = ctx_dft ? llama_state_seq_get_size_ext(ctx_dft, slot.id, flags) : 0;
+        const size_t size_copy = n_stay == 0 ? 0 : llama_state_seq_park_size(ctx_tgt, slot.id, n_stay) + (ctx_dft ? llama_state_seq_park_size(ctx_dft, slot.id, n_stay) : 0);
+
+        auto * cur = prompt_cache->alloc(slot.prompt, size_tgt, size_dft, keep, size_copy);
+        if (cur == nullptr) {
+            return n_stay > 0 && park_prompt(slot, keep, 0);
+        }
+        auto & data = cur->data;
+
+        bool ok = llama_state_seq_get_data_ext(ctx_tgt, data.main.data(), size_tgt, slot.id, flags) == size_tgt;
+        ok = ok && (!ctx_dft || llama_state_seq_get_data_ext(ctx_dft, data.drft.data(), size_dft, slot.id, flags) == size_dft);
+        if (ok) {
+            data.main_rows.reset(llama_state_seq_park(ctx_tgt, slot.id, n_stay));
+            ok = data.main_rows != nullptr;
+        }
+        if (ok && ctx_dft) {
+            data.drft_rows.reset(llama_state_seq_park(ctx_dft, slot.id, n_stay));
+            ok = data.drft_rows != nullptr;
+            if (!ok) {
+                GGML_ASSERT(llama_state_seq_unpark(ctx_tgt, slot.id, data.main_rows.get()));
+            }
+        }
+        if (!ok) {
+            SLT_WRN(slot, "%s", "K and V of this prompt cannot leave the context\n");
+            prompt_cache->states.pop_back();
+            return n_stay > 0 && park_prompt(slot, keep, 0);
+        }
+        data.size_rows = size_rows_tgt + size_rows_dft;
+
+        SLT_INF(slot, "parked a prompt with %d tokens: state %.1f MiB, K and V %.1f MiB, %d tokens stay, %.1f ms\n",
+                slot.prompt.n_tokens(), data.size() / (1024.0 * 1024.0), data.size_rows / (1024.0 * 1024.0), n_stay, (ggml_time_us() - t_start) / 1000.0);
+
+        if (n_stay == 0) {
+            slot.prompt_clear();
+            return true;
+        }
+
+        rewind_prompt(slot, reuse);
+
+        return true;
+    }
+
     // call only when the task is sure to launch on the slot
     void update_prompt_cache(server_slot & slot, const server_task & task) {
         SRV_TRC("%s", "updating prompt cache\n");
@@ -2441,9 +2550,19 @@ private:
         const auto lora = get_task_lora(task);
 
         // the state that the task needs must not be dropped to make room for the old one
-        slot.prompt_save(*prompt_cache, prompt_cache->find_keep(slot.prompt, task.tokens, lora));
+        const auto * keep = prompt_cache->find_keep(slot.prompt, task.tokens, lora);
 
-        if (!slot.prompt_load(*prompt_cache, task.tokens, lora)) {
+        // K and V move to the cache, so the start of the prompt stays if the task has no better one
+        const bool better = prompt_cache->has_better(slot.prompt, task.tokens, lora, slot.n_ctx);
+        const int32_t n_keep = better || lora_should_clear_cache(slot.prompt.lora, lora) ? 0 : slot.prompt.tokens.get_common_prefix(task.tokens);
+
+        const bool parked = slot.prompt.n_tokens() > 0 && park_prompt(slot, keep, n_keep);
+        if (!parked) {
+            slot.prompt_save(*prompt_cache, keep);
+        }
+
+        // without a better one in the cache, the best start is what a parked prompt left in the slot
+        if ((better || !parked) && !slot.prompt_load(*prompt_cache, task.tokens, lora)) {
             slot.prompt_clear();
 
             // with a unified KV cache, the restore can fail because idle slots still hold the cells it needs
@@ -2779,6 +2898,15 @@ private:
 
             SLT_DBG(slot, "stopped due to running out of context capacity, prompt.n_tokens() = %d, task.n_tokens = %d, n_gen = %d, n_ctx = %d\n",
                     slot.prompt.n_tokens(), slot.task->n_tokens(), (int) slot.stats.n_gen, slot.n_ctx);
+        }
+
+        // the same for the RAM that K and V of the next tokens need
+        if (const int32_t n_next = std::min(slot.prompt.n_tokens() + 64, slot.n_ctx); slot.has_next_token && get_grow_size(slot, n_next) > 0 && make_ram_room(slot, n_next) < n_next) {
+            slot.truncated      = true;
+            slot.stop           = STOP_TYPE_LIMIT_CONTEXT;
+            slot.has_next_token = false;
+
+            SLT_WRN(slot, "stopped, there is not enough RAM for a context of %d tokens\n", n_next);
         }
 
         // check the limits
@@ -4783,6 +4911,16 @@ private:
                                 return;
                             }
 
+                            if (const int32_t n_fit = make_ram_room(slot, slot.task->n_tokens()); n_fit < slot.task->n_tokens()) {
+                                send_error(slot.task->id,
+                                           string_format("request (%d tokens) exceeds the available context size (%d "
+                                                         "tokens with the free RAM), try increasing it",
+                                                         slot.task->n_tokens(), n_fit),
+                                           ERROR_TYPE_EXCEED_CONTEXT_SIZE, slot.task->n_tokens(), std::max(1, n_fit));
+                                slot.release();
+                                return;
+                            }
+
                             // the outputs of a decision are read from one batch
                             const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
                             if (n_decision_first >= 0 && slot.task->n_tokens() - n_decision_first > n_batch) {
@@ -5228,6 +5366,8 @@ private:
                         llama_prefetch_tokens(ctx_tgt, next.data(), n_prev, (int32_t) next.size() - n_prev);
                     }
 
+                    make_ram_room(slot, slot.prompt.n_tokens());
+
                     // the number of tokens added to the batch for the current slot
                     const auto n_tokens_cur = batch.size() - n_tokens_prev;
 
@@ -5519,8 +5659,17 @@ private:
                             slot.release();
 
                             // note: it's complicated to keep track of how much of the current batch has been
-                            //       processed before the error occurred, so we simply clear the entire context
-                            slot.prompt_clear();
+                            //       processed before the error occurred, so we go back to the last checkpoint or clear the entire context
+                            server_prompt_reuse reuse;
+                            if (ret < -1) {
+                                reuse = slot.prompt.get_reuse(slot.prompt.n_tokens(), false, n_swa_reuse, std::numeric_limits<llama_pos>::max());
+                            }
+                            if (reuse.ckpt) {
+                                rewind_prompt(slot, reuse);
+                                SLT_WRN(slot, "back to the context checkpoint at %d tokens\n", slot.prompt.n_tokens());
+                            } else {
+                                slot.prompt_clear();
+                            }
                         }
                     }
 

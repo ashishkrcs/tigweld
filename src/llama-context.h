@@ -22,6 +22,7 @@ struct llama_model;
 class llama_batch_allocr;
 class llama_moe_cache;
 class llama_kv_cache;
+class llama_kv_slots;
 class llama_draft_vocab;
 
 class llama_io_read_i;
@@ -81,6 +82,9 @@ struct llama_context {
     uint32_t n_threads_batch() const;
 
     llama_memory_t get_memory() const;
+
+    // K and V of long sequences in host memory, nullptr if there is no such store
+    llama_kv_slots * get_kv_slots() const;
 
     // return true if the memory was updated
     bool memory_update(bool optimize);

@@ -3,6 +3,8 @@
 #include "server-common.h"
 #include "server-task.h"
 
+#include "../../src/llama-ext.h" // staging API: llama_parked_rows
+
 #include <filesystem>
 #include <list>
 #include <memory>
@@ -67,14 +69,28 @@ struct server_prompt {
     int32_t get_shareable_prefix(const server_tokens & input, bool exact) const;
 };
 
+struct server_parked_rows_deleter {
+    void operator()(llama_parked_rows * rows) const { llama_parked_rows_free(rows); }
+};
+
 struct server_prompt_data {
     common_state_data main;
     common_state_data drft;
 
+    // K and V of a long prompt that left the contexts without a copy, main and drft do not have them then
+    std::unique_ptr<llama_parked_rows, server_parked_rows_deleter> main_rows;
+    std::unique_ptr<llama_parked_rows, server_parked_rows_deleter> drft_rows;
+
+    size_t size_rows = 0;
+
+    // without the rows: they do not count for --cache-ram, only for server_ram_room()
     size_t size() const {
         return main.size() + drft.size();
     }
 };
+
+// RAM that the saved prompts can still take, TIGWELD_RAM_KEEP_MIB=n leaves n MiB to the system. SIZE_MAX without it
+size_t server_ram_room();
 
 struct server_prompt_cache_state {
     server_prompt prompt;
@@ -190,7 +206,12 @@ struct server_prompt_cache {
     size_t n_tokens() const;
 
     // keep: this state is not dropped to make room, if there is not enough room without it then `prompt` is not saved
-    server_prompt_cache_state * alloc(const server_prompt & prompt, size_t state_size_main, size_t state_size_drft, const server_prompt_cache_state * keep = nullptr);
+    // size_other: RAM that the caller needs for something else before the state is written
+    server_prompt_cache_state * alloc(const server_prompt & prompt, size_t state_size_main, size_t state_size_drft, const server_prompt_cache_state * keep = nullptr, size_t size_other = 0);
+
+    // drops the oldest states until server_ram_room() has `size` bytes, false if it cannot
+    // all: drop them even if it is not enough
+    bool make_ram_room(size_t size, const server_prompt_cache_state * keep, bool all);
 
     // the cached state that is a better starting point than `prompt` for `tokens_new`, states.end() if none
     // lcp: the common prefix of that state with `tokens_new`

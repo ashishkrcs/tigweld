@@ -641,6 +641,20 @@ std::string server_prompt_cache_disk_compat(const common_params & params, uint64
 // server_prompt_cache
 //
 
+size_t server_ram_room() {
+    static const size_t ram_keep = [] {
+        const char * env = getenv("TIGWELD_RAM_KEEP_MIB");
+        const size_t res = env ? (size_t) std::max(0, atoi(env)) << 20 : 0;
+        if (res > 0) {
+            SRV_WRN("TIGWELD_RAM_KEEP_MIB = %s\n", env);
+        }
+        return res;
+    }();
+    const size_t room  = llama_state_grow_room();
+    const size_t avail = ram_keep > 0 ? llama_get_memory_available() : 0;
+    return avail == 0 ? room : std::min(room, avail - std::min(avail, ram_keep));
+}
+
 size_t server_prompt_cache::size() const {
     size_t res = 0;
 
@@ -661,7 +675,38 @@ size_t server_prompt_cache::n_tokens() const {
     return res;
 }
 
-server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & prompt, size_t state_size_tgt, size_t state_size_dft, const server_prompt_cache_state * keep) {
+bool server_prompt_cache::make_ram_room(size_t size, const server_prompt_cache_state * keep, bool all) {
+    size_t room = server_ram_room();
+    if (room >= size) {
+        return true;
+    }
+
+    if (!all) {
+        size_t size_drop = 0;
+        for (const auto & state : states) {
+            size_drop += &state == keep ? 0 : state.size() + state.data.size_rows;
+        }
+        if (room + size_drop < size) {
+            return false;
+        }
+    }
+
+    for (auto it = states.begin(); it != states.end() && room < size; room = server_ram_room()) {
+        if (&*it == keep) {
+            ++it;
+            continue;
+        }
+        SRV_WRN(" - %.0f MiB of RAM needed, %.0f MiB free: removing the saved prompt with %d tokens (%.0f MiB)\n", size / (1024.0 * 1024.0), room / (1024.0 * 1024.0),
+                it->prompt.n_tokens(), (it->size() + it->data.size_rows) / (1024.0 * 1024.0));
+
+        save_to_disk(*it);
+        it = states.erase(it);
+    }
+
+    return room >= size;
+}
+
+server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & prompt, size_t state_size_tgt, size_t state_size_dft, const server_prompt_cache_state * keep, size_t size_other) {
     // first check if the current state is contained fully in the cache
     for (auto it = states.begin(); it != states.end(); ++it) {
         const int cur_lcp_len = it->prompt.tokens.get_common_prefix(prompt.tokens);
@@ -718,6 +763,12 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
         }
     }
 
+    // the checkpoints are in the RAM already
+    if (!make_ram_room(state_size_tgt + state_size_dft + size_other, keep, false)) {
+        SRV_WRN(" - not enough RAM for a prompt with %d tokens (%.0f MiB), it is not saved\n", prompt.n_tokens(), (state_size_tgt + state_size_dft + size_other) / (1024.0 * 1024.0));
+        return nullptr;
+    }
+
     common_state_data state_data_tgt;
     common_state_data state_data_dft;
 
@@ -749,6 +800,11 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
 }
 
 void server_prompt_cache::save_to_disk(const server_prompt_cache_state & state) {
+    if (disk && state.data.main_rows) {
+        // TODO: write the rows too
+        SRV_WRN(" - a prompt with %d tokens is not saved to disk, its K and V are not in the state\n", state.prompt.n_tokens());
+        return;
+    }
     if (disk) {
         disk->save(state);
     }
@@ -855,13 +911,27 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
             return true;
         }
 
+        // K and V move back, so a failure after this point costs the entry
+        const bool parked = it_best->data.main_rows != nullptr;
+        const llama_state_seq_flags flags = parked ? LLAMA_STATE_SEQ_FLAGS_NO_ROWS : LLAMA_STATE_SEQ_FLAGS_NONE;
+        if (parked && (!llama_state_seq_unpark(ctx_tgt, id_slot, it_best->data.main_rows.get()) ||
+                       (ctx_dft && !llama_state_seq_unpark(ctx_dft, id_slot, it_best->data.drft_rows.get())))) {
+            SRV_ERR("%s", "failed to bring back K and V of a cached prompt\n");
+            states.erase(it_best);
+
+            return false;
+        }
+
         {
             const auto & data = it_best->data.main;
 
             const size_t size = data.size();
-            const size_t n = llama_state_seq_set_data_ext(ctx_tgt, data.data(), size, id_slot, 0);
+            const size_t n = llama_state_seq_set_data_ext(ctx_tgt, data.data(), size, id_slot, flags);
             if (n != size) {
                 SRV_ERR("failed to restore state with size %zu\n", size);
+                if (parked) {
+                    states.erase(it_best);
+                }
 
                 return false;
             }
@@ -872,9 +942,12 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
 
             if (ctx_dft) {
                 const size_t size = data.size();
-                const size_t n = llama_state_seq_set_data_ext(ctx_dft, data.data(), size, id_slot, 0);
+                const size_t n = llama_state_seq_set_data_ext(ctx_dft, data.data(), size, id_slot, flags);
                 if (n != size) {
                     SRV_WRN("failed to restore state with size %zu\n", size);
+                    if (parked) {
+                        states.erase(it_best);
+                    }
 
                     return false;
                 }

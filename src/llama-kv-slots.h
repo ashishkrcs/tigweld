@@ -2,6 +2,7 @@
 
 #include "llama-memory.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -85,7 +86,33 @@ public:
     void cut(uint32_t n);
 
     // before n cells are written into the tensors of all_cells(), false: no host memory
-    bool restore(uint32_t n);
+    // rows = false: nothing is written, unpark has brought the rows
+    bool restore(uint32_t n, bool rows = true);
+
+    // K and V of a sequence that has left the store
+    struct parked {
+        ggml_backend_buffer_ptr buf;         // host memory with the layout of the store
+        uint32_t                n_cells = 0;
+        uint32_t                n_mem   = 0; // the cells that have memory
+    };
+
+    // bytes of n cells in host memory
+    size_t size_cells(uint32_t n) const;
+
+    // bytes of host memory that n cells need on top of what the store has now
+    size_t size_grow(uint32_t n) const;
+
+    // RAM that growing stores can take now, TIGWELD_KV_RAM_MIN_MIB (default 512) stay for the system: this memory cannot be swapped out
+    static size_t ram_room();
+
+    // the rows can leave the store without a copy: they are in host memory that can move
+    bool can_park() const { return range_move != nullptr && !on_device && n_host > 0; }
+
+    // the rows of all cells leave, the first n_keep cells are copied and stay. nullptr: no memory, nothing has changed
+    std::unique_ptr<parked> park(uint32_t n_keep);
+
+    // the rows come back, those in the store are lost. false: no address, the store is empty then
+    bool unpark(parked & p);
 
     // all_cells() has the tensors on the device
     bool get_on_device() const { return on_device; }
@@ -108,6 +135,9 @@ public:
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
 
 private:
+    // MODE_ROWS for a sequence of n cells. one that gets a bit shorter stays in host memory. the store always needs more cells than the ring has
+    bool fits_rows(uint32_t n) const { return n + (on_device ? 0 : std::min(n_ring/2, kpool*n_cache)) <= n_rows(); }
+
     const uint32_t kpool;
     const uint32_t n_cache;
     const uint32_t n_ring;
@@ -131,10 +161,20 @@ private:
     uint32_t ring_begin = 0;          // the first cell that a graph finds in the ring
 
     // the host memory of the first n_mem cells is there, see set_mem. without range_use it is there from the start
-    using range_use_t = bool (*)(ggml_backend_buffer_t buffer, size_t offset, size_t size, bool use);
+    using range_alloc_t = ggml_backend_buffer_t (*)(size_t size);
+    using range_use_t   = bool (*)(ggml_backend_buffer_t buffer, size_t offset, size_t size, bool use);
+    using range_move_t  = void (*)(ggml_backend_buffer_t dst, ggml_backend_buffer_t src);
 
-    range_use_t range_use = nullptr;
-    uint32_t    n_mem     = 0;
+    range_alloc_t range_alloc = nullptr;
+    range_use_t   range_use   = nullptr;
+    range_move_t  range_move  = nullptr;
+    uint32_t      n_mem       = 0;
+    uint32_t      n_back      = 0; // the cells that unpark has brought, for restore
+
+    ggml_backend_buffer_t buf_host() const { return layers[0].host[0]->buffer; }
+
+    // the offset of a tensor in the host memory
+    static size_t host_offset(const ggml_tensor * t) { return (const char *) t->data - (const char *) ggml_backend_buffer_get_base(t->buffer); }
 
     // the first n cells need host memory, false: there is not enough
     bool set_mem(uint32_t n);

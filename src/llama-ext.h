@@ -167,6 +167,31 @@ LLAMA_API std::vector<ggml_backend_buffer_t> llama_memory_get_buffers(const llam
 // callers must also check the model weights and adapters
 LLAMA_API uint64_t llama_state_seq_compat_id(const llama_context * ctx);
 
+// a state without the rows of K and V, for a sequence whose rows leave or come back with the functions below
+#define LLAMA_STATE_SEQ_FLAGS_NO_ROWS 4
+
+// TIGWELD_KV_SLOTS: K and V of a long sequence are in host memory, they can leave the context and come back without a copy
+struct llama_parked_rows;
+
+// bytes of the K and V of the first n_tokens tokens in host memory (-1: all of them), 0 if this sequence cannot be parked
+LLAMA_API size_t llama_state_seq_park_size(struct llama_context * ctx, llama_seq_id seq_id, int32_t n_tokens);
+
+// K and V of the sequence leave the context, get the state without rows before. the first n_keep tokens are copied and stay
+// the caller has to remove the tokens after them from the memory. nullptr: not possible, nothing has changed
+LLAMA_API llama_parked_rows * llama_state_seq_park(struct llama_context * ctx, llama_seq_id seq_id, int32_t n_keep);
+
+// K and V come back in place of those of the context, set the state without rows after it. rows is empty then, free it
+// false: K and V of both sequences are lost
+LLAMA_API bool llama_state_seq_unpark(struct llama_context * ctx, llama_seq_id seq_id, llama_parked_rows * rows);
+
+LLAMA_API void llama_parked_rows_free(llama_parked_rows * rows);
+
+// bytes of host memory that K and V of a sequence with n_tokens tokens need on top of what they have now, 0 if they do not grow in host memory
+LLAMA_API size_t llama_state_seq_grow_size(struct llama_context * ctx, llama_seq_id seq_id, int32_t n_tokens);
+
+// RAM that K and V of all contexts can take now
+LLAMA_API size_t llama_state_grow_room();
+
 // Turn the KV cache attention rotation on or off for the contexts created from this model.
 // Useful for testing purposes.
 LLAMA_API void llama_model_set_attn_rot(struct llama_model * model, bool value);
