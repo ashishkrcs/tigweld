@@ -1246,12 +1246,15 @@ static void chat_mark_media(const jinja::value & val, const std::vector<std::str
     }
 }
 
-common_chat_prompt common_chat_template_direct_apply_impl(
+// i_stmt: index of a statement of the template whose text goes to stmt_text too, -1 for none
+static common_chat_prompt chat_template_render(
     const common_chat_template & tmpl,
     const autoparser::generation_params & inputs,
     const std::optional<json> & messages_override,
     const std::optional<json> & tools_override,
-    const std::optional<json> & additional_context) {
+    const std::optional<json> & additional_context,
+    int i_stmt,
+    std::string * stmt_text) {
     jinja::context ctx(tmpl.source());
 
     // messages_override is already built for this template, do not touch its content parts
@@ -1303,6 +1306,9 @@ common_chat_prompt common_chat_template_direct_apply_impl(
     jinja::runtime runtime(ctx);
     const jinja::value results = runtime.execute(tmpl.prog);
     auto parts = jinja::runtime::gather_string_parts(results);
+    if (i_stmt >= 0) {
+        *stmt_text = jinja::render_string_parts(jinja::runtime::gather_string_parts(results->as_array().at(i_stmt)));
+    }
 
     common_chat_prompt result;
     for (auto & part : parts->val_str.parts) {
@@ -1325,10 +1331,56 @@ common_chat_prompt common_chat_template_direct_apply_impl(
     return result;
 }
 
+common_chat_prompt common_chat_template_direct_apply_impl(
+    const common_chat_template & tmpl,
+    const autoparser::generation_params & inputs,
+    const std::optional<json> & messages_override,
+    const std::optional<json> & tools_override,
+    const std::optional<json> & additional_context) {
+    return chat_template_render(tmpl, inputs, messages_override, tools_override, additional_context, -1, nullptr);
+}
+
 common_chat_prompt common_chat_template_direct_apply(
     const common_chat_template & tmpl,
     const autoparser::generation_params & inputs) {
     return common_chat_template_direct_apply_impl(tmpl, inputs, std::nullopt, std::nullopt, std::nullopt);
+}
+
+// index of the last statement of the template if it is "if add_generation_prompt" without an else and nothing else reads that name, else -1
+static int chat_generation_prompt_stmt(const common_chat_template & tmpl) {
+    static const std::string name = "add_generation_prompt";
+    const auto & src  = tmpl.source();
+    const auto & body = tmpl.prog.body;
+    const size_t pos  = src.find(name);
+    if (pos == std::string::npos || src.find(name, pos + 1) != std::string::npos || body.empty()) {
+        return -1;
+    }
+    const auto * stmt = dynamic_cast<const jinja::if_statement *>(body.back().get());
+    const auto * test = stmt && stmt->alternate.empty() ? dynamic_cast<const jinja::identifier *>(stmt->test.get()) : nullptr;
+    return test && test->val == name ? (int) body.size() - 1 : -1;
+}
+
+void common_chat_template_apply_both_impl(
+    const common_chat_template & tmpl,
+    const autoparser::generation_params & inputs,
+    common_chat_prompt & prompt,
+    std::string & generation_prompt) {
+    static const int mode = getenv("TIGWELD_ONE_RENDER") != nullptr ? atoi(getenv("TIGWELD_ONE_RENDER")) : 0;
+
+    int i_stmt = -1;
+    if (mode != 0 && inputs.add_generation_prompt && !inputs.add_eos && !inputs.has_continuation() &&
+            !(inputs.extra_context.is_object() && inputs.extra_context.contains("add_generation_prompt"))) {
+        i_stmt = chat_generation_prompt_stmt(tmpl);
+    }
+    if (i_stmt < 0) {
+        prompt            = common_chat_template_direct_apply_impl(tmpl, inputs);
+        generation_prompt = common_chat_template_generation_prompt_impl(tmpl, inputs);
+        return;
+    }
+
+    // the prompt without the generation prompt is all the text before the last statement
+    prompt = chat_template_render(tmpl, inputs, std::nullopt, std::nullopt, std::nullopt, i_stmt, &generation_prompt);
+    GGML_ASSERT(mode != 2 || generation_prompt == common_chat_template_generation_prompt_impl(tmpl, inputs));
 }
 
 std::string common_chat_template_generation_prompt_impl(

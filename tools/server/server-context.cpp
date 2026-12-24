@@ -746,14 +746,23 @@ struct server_slot {
 
         const int64_t t_start = ggml_time_us();
 
-        int n_text = 0;
+        // the samplers only remember the last tokens
+        const auto & sampling = task->params.sampling;
+        const int n_last = std::max({ 32, sampling.n_prev, sampling.penalty_last_n, sampling.dry_penalty_last_n });
 
-        for (int i = 0; i < (int) prompt.tokens.size(); i++) {
+        int n_text = 0;
+        int i_first = (int) prompt.tokens.size();
+
+        while (i_first > 0 && n_text < n_last) {
+            i_first--;
+            n_text += prompt.tokens[i_first] != LLAMA_TOKEN_NULL;
+        }
+
+        for (int i = i_first; i < (int) prompt.tokens.size(); i++) {
             const llama_token id = prompt.tokens[i];
 
             if (id != LLAMA_TOKEN_NULL) {
                 common_sampler_accept(smpl.get(), id, false);
-                n_text++;
             }
         }
 
@@ -3146,7 +3155,10 @@ private:
             res->tokens      = std::move(slot.generated_tokens);
         }
         res->stats           = slot.stats;
-        res->prompt          = slot.task->tokens.detokenize(ctx_tgt, true);
+        // only the native format and the verbose output have the text of the prompt
+        if (slot.task->params.verbose || slot.task->params.res_type == TASK_RESPONSE_TYPE_NONE) {
+            res->prompt = slot.task->tokens.detokenize(ctx_tgt, true);
+        }
         res->response_fields = std::move(slot.task->params.response_fields);
 
         res->truncated             = slot.truncated;
