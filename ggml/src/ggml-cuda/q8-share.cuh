@@ -23,6 +23,9 @@ void ggml_cuda_hc_mix_add_alloc_deps(ggml_cgraph * cgraph, ggml_backend_graph_op
 // in a record: the router kernel that was just queued tells the host itself that its results are there, false if something else was queued behind it
 bool ggml_cuda_router_set_flag(ggml_backend_cuda_context & ctx, uint32_t * flag);
 
+// TIGWELD_ASK_NEXT=<KiB>: a kernel asks for the start of what the next kernel reads (next-read.cuh). Called for each node, a matmul at node i can use it
+void ggml_cuda_next_read_set(const ggml_cgraph * cgraph, int i);
+
 // device memory for the counter of the barrier of a kernel, it stays 0 between the kernels. Null: too many contexts
 // 0: hc_mix_q8, 1: moe_router, 8 to 23: gdn_block, 24: attn_front
 uint32_t * ggml_cuda_barrier_counter(const ggml_backend_cuda_context & ctx, int index);

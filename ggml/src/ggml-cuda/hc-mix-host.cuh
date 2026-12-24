@@ -362,6 +362,9 @@ static __global__ void hc_mix_host_q8(const hc_mix_args a, const hc_mix_host_arg
         hc_mix_arrive(a.arrived, blockIdx.x, nblk);
     }
     if (!has_up) {
+        if (a.next_at == 1) {
+            ggml_cuda_ask_next(a.next, HC_MIX_THREADS*blockIdx.x + tid, HC_MIX_THREADS*nblk);
+        }
         return;
     }
     if (hold && warp == 0) {
@@ -404,6 +407,10 @@ static __global__ void hc_mix_host_q8(const hc_mix_args a, const hc_mix_host_arg
     }
     __syncthreads();
     HC_MIX_STAMP(7);
+
+    if (a.next_at == 1) {
+        ggml_cuda_ask_next(a.next, HC_MIX_THREADS*blockIdx.x + tid, HC_MIX_THREADS*nblk);
+    }
 
     // stage 3: gate = up*silu(lo), sum j*streams + ih is for token j and stream ih
     int   qu[HC_MIX_STREAMS][8];

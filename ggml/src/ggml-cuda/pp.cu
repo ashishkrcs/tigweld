@@ -203,11 +203,20 @@ constexpr int PP_MOE_TILE = PP_MOE_NCG*8;
 constexpr int64_t PP_MOE_MAX_EXPERTS = 5000;
 constexpr int64_t PP_MOE_MAX_SLOTS   = 256*1024;
 
+// TIGWELD_PP_POOL=1: also with the experts of a cache, which has more positions than that
+static bool pp_moe_pool() {
+    static const bool res = [] {
+        const char * env = getenv("TIGWELD_PP_POOL");
+        return env != nullptr && atoi(env) != 0;
+    }();
+    return res;
+}
+
 static bool pp_moe_supported(const ggml_tensor * w, const ggml_tensor * x, const ggml_tensor * ids, const ggml_tensor * dst) {
     const int64_t n_used = ids->ne[0];
     return (w->type == GGML_TYPE_Q2_0 || w->type == GGML_TYPE_Q2_K || w->type == GGML_TYPE_Q3_K) && w->ne[0] % 512 == 0 && w->ne[1] % 128 == 0 && w->ne[3] == 1 &&
         w->nb[1] == ggml_row_size(w->type, w->ne[0]) && w->nb[1] % 4 == 0 && w->nb[2] % 4 == 0 && (uintptr_t) w->data % 4 == 0 &&
-        w->ne[2] <= PP_MOE_MAX_EXPERTS && ggml_nelements(ids) <= PP_MOE_MAX_SLOTS &&
+        (w->ne[2] <= PP_MOE_MAX_EXPERTS || (pp_moe_pool() && w->ne[2] < INT32_MAX/2)) && ggml_nelements(ids) <= PP_MOE_MAX_SLOTS &&
         ids->type == GGML_TYPE_I32 && ids->nb[0] == sizeof(int32_t) && ids->ne[1] == x->ne[2] && (n_used == 1 || n_used == 2 || n_used == 4 || n_used == 8) &&
         pp_is_f32(x) && x->ne[3] == 1 && (x->ne[1] == 1 || (x->ne[1] == n_used && x->nb[2] == x->ne[1]*x->nb[1])) && ggml_cuda_is_aligned(x, 16) &&
         pp_is_f32(dst) && ggml_is_contiguous(dst) && dst->ne[1] == n_used && ggml_get_src_scale(dst, 0) == nullptr;
@@ -218,6 +227,7 @@ struct pp_moe_order {
     ggml_cuda_pool_alloc<int32_t>     cols;
     ggml_cuda_pool_alloc<int32_t>     places;
     ggml_cuda_pool_alloc<pp_moe_tile> tiles;
+    ggml_cuda_pool_alloc<int>         counts;
     int64_t n_slots    = 0;
     int64_t n_distinct = 0;
     int     n_tiles    = 0;
@@ -232,7 +242,10 @@ struct pp_moe_order {
         cols  .alloc(ctx.pool(), pp_moe_n_places(n_slots, n_distinct));
         places.alloc(ctx.pool(), n_slots);
         tiles .alloc(ctx.pool(), n_tiles);
-        pp_moe_sort_launch((const int32_t *) ids->data, ids->nb[1]/sizeof(int32_t), cols.get(), places.get(), tiles.get(), ids->ne[0], n_slots, n_experts, PP_MOE_TILE, n_tiles, ctx.stream());
+        if (n_experts > PP_MOE_MAX_EXPERTS) {
+            counts.alloc(ctx.pool(), 2*(n_experts + 1));
+        }
+        pp_moe_sort_launch((const int32_t *) ids->data, ids->nb[1]/sizeof(int32_t), cols.get(), places.get(), tiles.get(), ids->ne[0], n_slots, n_experts, PP_MOE_TILE, n_tiles, ctx.stream(), counts.ptr);
     }
 };
 
