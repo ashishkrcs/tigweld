@@ -1,5 +1,6 @@
 #include "ggml-cuda.h"
 #include "ggml-impl.h"
+#include "ggml-backend-first.h"
 #include "ggml-backend-impl.h"
 
 #include "ggml-cuda/allreduce.cuh"
@@ -1068,6 +1069,14 @@ struct ggml_cuda_one_range {
     CUdeviceptr base = 0;
     std::map<size_t, size_t> used; // offset, size
 
+    // TIGWELD_LOAN_MIB=<n>: managed memory next to the range. The driver takes its pages away when another program needs device memory
+    char * loan        = nullptr;
+    size_t loan_size   = 0;
+    size_t loan_used   = 0;     // the first bytes are in use
+    bool   loan_warm   = false; // the others can have pages on the device, the driver gives them to the next buffer
+    bool   down        = false; // the range ends at the loan, the buffers start at the end of the range
+    cudaStream_t loan_stream = nullptr;
+
     static ggml_cuda_one_range * get(const int device) {
         static const bool enabled = ggml_cuda_env_flag("TIGWELD_ONE_RANGE");
         if (!enabled || ggml_cuda_unified_memory_enabled() || ggml_cuda_p2p_enabled()) {
@@ -1079,26 +1088,139 @@ struct ggml_cuda_one_range {
     }
 
 #if defined(GGML_USE_VMM) && !defined(GGML_USE_HIP)
+    void loan_alloc(size_t size, const int device) {
+        // the device and the host must be able to use managed memory at the same time
+        int moves = 0;
+        if (cudaDeviceGetAttribute(&moves, cudaDevAttrConcurrentManagedAccess, ggml_cuda_get_physical_device(device)) != cudaSuccess || !moves) {
+            return;
+        }
+#if CUDART_VERSION >= 13010
+        const cudaMemLocation loc = { cudaMemLocationTypeDevice, ggml_cuda_get_physical_device(device) };
+        CUDA_CHECK(cudaMallocManaged((void **) &loan, size, cudaMemAttachGlobal));
+        CUDA_CHECK(cudaMemAdvise(loan, size, cudaMemAdviseSetPreferredLocation, loc));
+        CUDA_CHECK(cudaStreamCreateWithFlags(&loan_stream, cudaStreamNonBlocking));
+        loan_size = size;
+#else
+        GGML_UNUSED(size);
+#endif
+    }
+
+    // brings pages of the loan to the device, returns the bytes that are there
+    size_t loan_fetch(size_t offs, size_t size, const int device) {
+#if CUDART_VERSION >= 13010
+        const size_t page = 2ull << 20;
+        std::vector<CUmemLocation> pages(size/page);
+        const cudaMemLocation loc = { cudaMemLocationTypeDevice, ggml_cuda_get_physical_device(device) };
+        CUDA_CHECK(cudaMemPrefetchAsync(loan + offs, size, loc, 0, loan_stream));
+        CUDA_CHECK(cudaStreamSynchronize(loan_stream));
+        CU_CHECK(cuMemGetLocationInfo((CUdeviceptr) loan + offs, size, page, page, pages.data()));
+        return page*std::count_if(pages.begin(), pages.end(), [](const CUmemLocation & l) { return l.type == CU_MEM_LOCATION_TYPE_DEVICE; });
+#else
+        GGML_UNUSED(offs); GGML_UNUSED(size); GGML_UNUSED(device);
+        return 0;
+#endif
+    }
+
+    // the pages have no use: the driver can give them to others without a copy
+    void loan_drop(size_t offs, size_t size) {
+#if CUDART_VERSION >= 13010
+        void * ptr = loan + offs;
+        CUDA_CHECK(cudaMemDiscardBatchAsync(&ptr, &size, 1, 0, loan_stream));
+        CUDA_CHECK(cudaStreamSynchronize(loan_stream));
+        loan_warm = true;
+#else
+        GGML_UNUSED(offs); GGML_UNUSED(size);
+#endif
+    }
+
+    // the parts of the loan are taken in order. Size 0: only the address. nullptr if there is no loan or not enough memory
+    void * loan_take(size_t offs, size_t size, const int device) {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (loan == nullptr || offs + size > loan_size) {
+            return nullptr;
+        }
+        if (size > 0) {
+            if (loan_fetch(offs, size, device) < size) {
+                loan_drop(offs, size);
+                return nullptr;
+            }
+            loan_used = std::max(loan_used, offs + size);
+        }
+        return loan + offs;
+    }
+
+    void loan_give() {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (loan_used > 0) {
+            loan_drop(0, loan_used);
+            loan_used = 0;
+        }
+    }
+
+    // bytes of the loan that are on the device without a use. The driver does not tell if dropped pages are still there, so this fetches them and drops them again
+    size_t loan_idle(const int device) {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (!loan_warm || loan_used == loan_size) {
+            return 0;
+        }
+        const size_t res = loan_fetch(loan_used, loan_size - loan_used, device);
+        loan_drop(loan_used, loan_size - loan_used);
+        return res;
+    }
+
+    bool reserve(const int device) {
+        if (const char * env = getenv("TIGWELD_LOAN_MIB"); env != nullptr && atoi(env) > 0) {
+            loan_alloc((size_t) atoi(env) << 20, device);
+        }
+        // managed memory gets addresses of the host, and the slots of a cache do not reach far: the range starts or ends next to it
+        const CUdeviceptr gib = 1ull << 30;
+        for (int i = 0; i < 2 && loan != nullptr && base == 0; ++i) {
+            const CUdeviceptr place = i == 0 ? GGML_PAD((CUdeviceptr) loan + loan_size, gib) : (CUdeviceptr) loan/gib*gib - max_size;
+            if (cuMemAddressReserve(&base, max_size, 0, place, 0) != CUDA_SUCCESS) {
+                base = 0;
+            } else if (base != place) {
+                CU_CHECK(cuMemAddressFree(base, max_size));
+                base = 0;
+            }
+            down = base != 0 && i == 1;
+        }
+        if (base == 0 && cuMemAddressReserve(&base, max_size, 0, 0, 0) != CUDA_SUCCESS) {
+            base = 0;
+        }
+        return base != 0;
+    }
+
     // nullptr if there is not enough memory
     void * alloc(size_t size, const int device) {
         std::lock_guard<std::mutex> lock(mutex);
 
         const size_t granularity = ggml_cuda_info().devices[device].vmm_granularity;
-        if (granularity == 0 || (base == 0 && cuMemAddressReserve(&base, max_size, 0, 0, 0) != CUDA_SUCCESS)) {
-            base = 0;
+        if (granularity == 0 || (base == 0 && !reserve(device))) {
             return nullptr;
         }
         size = GGML_PAD(size, granularity);
 
+        // the first gap that is large enough, from the side of the loan
         size_t offs = 0;
-        for (const auto & [o, s] : used) {
-            if (offs + size <= o) {
-                break;
+        if (down) {
+            size_t end = max_size;
+            for (auto it = used.rbegin(); it != used.rend() && it->first + it->second + size > end; ++it) {
+                end = it->first;
             }
-            offs = o + s;
-        }
-        if (offs + size > max_size) {
-            return nullptr;
+            if (end < size) {
+                return nullptr;
+            }
+            offs = end - size;
+        } else {
+            for (const auto & [o, s] : used) {
+                if (offs + size <= o) {
+                    break;
+                }
+                offs = o + s;
+            }
+            if (offs + size > max_size) {
+                return nullptr;
+            }
         }
 
         CUmemAllocationProp prop = {};
@@ -1141,6 +1263,9 @@ struct ggml_cuda_one_range {
         return true;
     }
 #else
+    void * loan_take(size_t, size_t, int) { return nullptr; }
+    void   loan_give() {}
+    size_t loan_idle(int) { return 0; }
     void * alloc(size_t, int) { return nullptr; }
     bool   free (void *, int) { return false; }
 #endif
@@ -2494,15 +2619,42 @@ static __global__ void ggml_cuda_kernel_copy_n(const ggml_backend_cuda_context::
     }
 }
 
+// see ggml_backend_record_i. One thread looks at the flag: more of them make the launch after it later, not earlier
+static __global__ void ggml_cuda_kernel_wait(const uint32_t * flag, uint32_t * late) {
+    const long long t0 = clock64();
+    while (*(const volatile uint32_t *) flag == 0) {
+        // the display driver stops kernels that run for some seconds. After a late part the step is lost, so the next ones do not wait long
+        const long long t = clock64() - t0;
+        if (t > 2000000000ll || (t > 2000000ll && *(const volatile uint32_t *) late != 0)) {
+            *(volatile uint32_t *) late = 1;
+            break;
+        }
+    }
+    __threadfence_system();
+}
+
 void ggml_backend_cuda_context::copies_flush() {
-    const small_copies c = copies;
+    small_copies c = copies;
     copies.n = 0;
+    ggml_cuda_set_device(device);
+
+    // a first copy without words is a flag of the host that the others wait for, see ggml_backend_cuda_record_wait
+    if (c.size[0] == 0) {
+        ggml_cuda_kernel_wait<<<1, 1, 0, stream(device, curr_stream_no)>>>(c.src[0], c.dst[0]);
+        CUDA_CHECK(cudaGetLastError());
+        c.n--;
+        std::copy(c.dst  + 1, c.dst  + 1 + c.n, c.dst);
+        std::copy(c.src  + 1, c.src  + 1 + c.n, c.src);
+        std::copy(c.size + 1, c.size + 1 + c.n, c.size);
+        if (c.n == 0) {
+            return;
+        }
+    }
 
     int n = 0;
     for (int k = 0; k < c.n; ++k) {
         n += GGML_PAD(c.size[k], WARP_SIZE);
     }
-    ggml_cuda_set_device(device);
     ggml_cuda_kernel_copy_n<<<std::min(64, (n + 255)/256), 256, 0, stream(device, curr_stream_no)>>>(c, n);
     CUDA_CHECK(cudaGetLastError());
 }
@@ -3149,6 +3301,118 @@ static void ggml_backend_cuda_graph_continues(ggml_backend_t backend) {
     GGML_UNUSED(backend);
 }
 
+// see ggml_backend_loan_take
+static void * ggml_backend_cuda_loan_take(ggml_backend_t backend, size_t offs, size_t size) {
+    ggml_backend_cuda_context * ctx = (ggml_backend_cuda_context *) backend->context;
+    ggml_cuda_one_range * range = ggml_cuda_one_range::get(ctx->device);
+    ggml_cuda_set_device(ctx->device);
+    return range ? range->loan_take(offs, size, ctx->device) : nullptr;
+}
+
+static void ggml_backend_cuda_loan_give(ggml_backend_t backend) {
+    ggml_backend_cuda_context * ctx = (ggml_backend_cuda_context *) backend->context;
+    if (ggml_cuda_one_range * range = ggml_cuda_one_range::get(ctx->device)) {
+        ggml_cuda_set_device(ctx->device);
+        range->loan_give();
+    }
+}
+
+static __global__ void ggml_cuda_kernel_signal(uint32_t * flag) {
+    __threadfence_system();
+    *(volatile uint32_t *) flag = 1;
+}
+
+#ifdef USE_CUDA_GRAPH
+static bool ggml_backend_cuda_record_supports(ggml_backend_t backend, ggml_cgraph * cgraph) {
+    ggml_backend_cuda_context * ctx = (ggml_backend_cuda_context *) backend->context;
+    return ggml_cuda_info().devices[ctx->device].cc >= GGML_CUDA_CC_VOLTA && ggml_cuda_graph().is_enabled() && ctx->internal_async->requests.empty() &&
+        ctx->stream_context().concurrent_events.empty() && ggml_cuda_graph_check_compability(cgraph);
+}
+
+static void ggml_backend_cuda_record_begin(ggml_backend_t backend) {
+    ggml_backend_cuda_context * ctx = (ggml_backend_cuda_context *) backend->context;
+    ggml_cuda_set_device(ctx->device);
+    {
+        std::lock_guard<std::mutex> lock(ggml_cuda_lock);
+        ggml_cuda_lock_counter.fetch_add(1, std::memory_order_relaxed);
+    }
+    CUDA_CHECK(cudaStreamBeginCapture(ctx->stream(), cudaStreamCaptureModeRelaxed));
+    ggml_cuda_router_set_flag(*ctx, nullptr); // forget the router of an older record
+    ctx->stream_context().recording = true;
+}
+
+// the wait joins the copies behind it: the kernel that uses the rows of the host can do both itself, see hc_mix_host_try. Else copies_flush starts it
+static void ggml_backend_cuda_record_wait(ggml_backend_t backend, uint32_t * flag, uint32_t * late) {
+    ggml_backend_cuda_context * ctx = (ggml_backend_cuda_context *) backend->context;
+    if (ctx->copies.n > 0) {
+        ctx->copies_flush();
+    }
+    ctx->copies.dst [0] = late;
+    ctx->copies.src [0] = flag;
+    ctx->copies.size[0] = 0;
+    ctx->copies.n       = 1;
+}
+
+static void ggml_backend_cuda_record_signal(ggml_backend_t backend, uint32_t * flag) {
+    ggml_backend_cuda_context * ctx = (ggml_backend_cuda_context *) backend->context;
+    // TIGWELD_ROUTER_FLAG=1: without a kernel of its own where the router is the last one
+    static const bool router_flag = [] {
+        const char * env = getenv("TIGWELD_ROUTER_FLAG");
+        return env != nullptr && atoi(env) != 0;
+    }();
+    if (router_flag && ggml_cuda_router_set_flag(*ctx, flag)) {
+        return;
+    }
+    ggml_cuda_kernel_signal<<<1, 1, 0, ctx->stream()>>>(flag);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+struct ggml_cuda_record {
+    int             device;
+    cudaGraphExec_t handle;
+};
+
+static void * ggml_backend_cuda_record_end(ggml_backend_t backend) {
+    ggml_backend_cuda_context * ctx = (ggml_backend_cuda_context *) backend->context;
+    ctx->stream_context().recording = false;
+
+    cudaGraph_t graph = nullptr;
+    CUDA_CHECK(cudaStreamEndCapture(ctx->stream(), &graph));
+    ggml_cuda_record * res = new ggml_cuda_record { ctx->device, nullptr };
+    CUDA_CHECK(cudaGraphInstantiate(&res->handle, graph, nullptr, nullptr, 0));
+    CUDA_CHECK(cudaGraphDestroy(graph));
+
+    std::lock_guard<std::mutex> lock(ggml_cuda_lock);
+    if (ggml_cuda_lock_counter.fetch_sub(1, std::memory_order_relaxed) == 1) {
+        ggml_cuda_lock_cv.notify_all();
+    }
+    return res;
+}
+
+static void ggml_backend_cuda_record_launch(ggml_backend_t backend, void * record) {
+    ggml_backend_cuda_context * ctx = (ggml_backend_cuda_context *) backend->context;
+    ggml_cuda_set_device(ctx->device);
+    CUDA_CHECK(cudaGraphLaunch(((ggml_cuda_record *) record)->handle, ctx->stream()));
+}
+
+static void ggml_backend_cuda_record_free(void * record) {
+    ggml_cuda_record * r = (ggml_cuda_record *) record;
+    ggml_cuda_set_device(r->device);
+    CUDA_CHECK(cudaGraphExecDestroy(r->handle));
+    delete r;
+}
+
+static ggml_backend_record_i ggml_backend_cuda_record_i = {
+    /* .supports = */ ggml_backend_cuda_record_supports,
+    /* .begin    = */ ggml_backend_cuda_record_begin,
+    /* .wait     = */ ggml_backend_cuda_record_wait,
+    /* .signal   = */ ggml_backend_cuda_record_signal,
+    /* .end      = */ ggml_backend_cuda_record_end,
+    /* .launch   = */ ggml_backend_cuda_record_launch,
+    /* .free     = */ ggml_backend_cuda_record_free,
+};
+#endif // USE_CUDA_GRAPH
+
 // see ggml_backend_graph_want
 static void ggml_backend_cuda_graph_want(ggml_backend_t backend, const ggml_tensor * tensor, void * data, size_t size) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
@@ -3176,10 +3440,12 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
 #ifdef USE_CUDA_GRAPH
     graph_key = ggml_cuda_graph_get_key(cgraph);
 
-    ggml_cuda_graph_set_enabled(cuda_ctx, graph_key);
-
-    ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
-    if (graph->is_enabled()) {
+    // a record captures the graph itself
+    ggml_cuda_graph * graph = nullptr;
+    if (!host_results.recording && ggml_cuda_graph_set_enabled(cuda_ctx, graph_key)) {
+        graph = cuda_ctx->cuda_graph(graph_key);
+    }
+    if (graph != nullptr) {
         // graph->uid is set only for a compatible graph (see ggml_cuda_graph_update_required), so a reused graph needs no new check
         const bool graph_reused     = cgraph->uid != 0 && cgraph->uid == graph->uid;
         const bool graph_compatible = graph_reused || ggml_cuda_graph_check_compability(cgraph);
@@ -3807,6 +4073,8 @@ static bool ggml_backend_cuda_get_available_uma_memory(long * available_memory_k
 static void ggml_backend_cuda_device_get_memory(ggml_backend_dev_t dev, size_t * free, size_t * total) {
     ggml_backend_cuda_device_context * ctx = (ggml_backend_cuda_device_context *)dev->context;
     ggml_cuda_set_device(ctx->device);
+    ggml_cuda_one_range * range = ggml_cuda_one_range::get(ctx->device);
+    const size_t idle = range ? range->loan_idle(ctx->device) : 0;
     cudaError_t err = cudaMemGetInfo(free, total);
     if (err != cudaSuccess) {
         (void)cudaGetLastError();
@@ -3815,6 +4083,7 @@ static void ggml_backend_cuda_device_get_memory(ggml_backend_dev_t dev, size_t *
         *total = 0;
         return;
     }
+    *free += idle;
 
 // ref: https://github.com/ggml-org/llama.cpp/pull/17368
 #if defined(__linux__) && !defined(GGML_USE_HIP)
@@ -4658,6 +4927,17 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     if (strcmp(name, "ggml_backend_cuda_logits_top") == 0) {
         return (void *)ggml_backend_cuda_logits_top;
     }
+    if (strcmp(name, "ggml_backend_loan_take") == 0) {
+        return (void *) ggml_backend_cuda_loan_take;
+    }
+    if (strcmp(name, "ggml_backend_loan_give") == 0) {
+        return (void *) ggml_backend_cuda_loan_give;
+    }
+#ifdef USE_CUDA_GRAPH
+    if (strcmp(name, "ggml_backend_record_i") == 0) {
+        return (void *) &ggml_backend_cuda_record_i;
+    }
+#endif // USE_CUDA_GRAPH
     if (strcmp(name, "ggml_backend_graph_want") == 0) {
         return (void *)ggml_backend_cuda_graph_want;
     }

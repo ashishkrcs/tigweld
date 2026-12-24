@@ -1373,6 +1373,7 @@ static void mul_mat_vec_q_moe_few_launch(const mmvq_moe_args & args, const ggml_
 }
 
 // TIGWELD_MOE_FEW=1: the tokens with the same expert share its rows, returns false if the matmul needs the general kernel
+// TIGWELD_MOE_64=1: with the kernel of mmvq-moe64.cuh, which is faster and rounds in another way
 template <ggml_type type>
 static bool mul_mat_vec_q_moe_few_try(
         const void * vx, const void * vy, const int32_t * ids, const ggml_cuda_mm_fusion_args_device & fusion, void * dst,
@@ -1419,6 +1420,15 @@ static bool mul_mat_vec_q_moe_few_try(
     args.stride_token_y   = stride_col_y;
     args.stride_slot_dst  = stride_channel_dst;
     args.stride_token_dst = stride_col_dst;
+
+    static const bool mode_64 = [] {
+        const char * env = getenv("TIGWELD_MOE_64");
+        return env != nullptr && atoi(env) != 0;
+    }();
+    if (mode_64 && type_dst == GGML_TYPE_F32) {
+        ggml_cuda_mul_mat_vec_q_moe64(type, wide, args, dev.nsm, stream);
+        return true;
+    }
 
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(dim3(dev.nsm), dim3(MMVQ_MOE_THREADS), 0, stream);
     const auto launch = [&](auto t) {
@@ -1857,13 +1867,13 @@ static void mul_mat_vec_q_few_launch(
     if constexpr (ncols == 1) {
         if (list != nullptr) {
             ggml_cuda_kernel_launch(mul_mat_vec_q_few<type, ncols, lanes, nwarps, nsets, nr, true>, launch_params,
-                (const char *) vx, (const block_q8_1 *) vy, (float *) dst, list, nrows, rows_per_set, (uint32_t) row_size, (uint32_t) stride_col_y, (uint32_t) stride_col_dst);
+                (const char *) vx, (const block_q8_1 *) vy, (float *) dst, list, nrows, rows_per_set, (uint32_t) row_size, (uint32_t) stride_col_y, (uint32_t) stride_col_dst, ggml_cuda_next_read(), 0);
             return;
         }
     }
     GGML_ASSERT(list == nullptr);
     ggml_cuda_kernel_launch(mul_mat_vec_q_few<type, ncols, lanes, nwarps, nsets, nr, false>, launch_params,
-        (const char *) vx, (const block_q8_1 *) vy, (float *) dst, nullptr, nrows, rows_per_set, (uint32_t) row_size, (uint32_t) stride_col_y, (uint32_t) stride_col_dst);
+        (const char *) vx, (const block_q8_1 *) vy, (float *) dst, nullptr, nrows, rows_per_set, (uint32_t) row_size, (uint32_t) stride_col_y, (uint32_t) stride_col_dst, ggml_cuda_next_read(), 0);
 }
 
 template <ggml_type type, int ncols>

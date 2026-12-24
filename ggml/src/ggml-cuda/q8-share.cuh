@@ -18,6 +18,10 @@ int ggml_cuda_try_fuse_gdn_block(ggml_backend_cuda_context * cuda_ctx, ggml_cgra
 
 // called from graph_optimize: what this kernel reads stays allocated until its result
 void ggml_cuda_gdn_block_add_alloc_deps(ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params);
+void ggml_cuda_hc_mix_add_alloc_deps(ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params);
+
+// in a record: the router kernel that was just queued tells the host itself that its results are there, false if something else was queued behind it
+bool ggml_cuda_router_set_flag(ggml_backend_cuda_context & ctx, uint32_t * flag);
 
 // device memory for the counter of the barrier of a kernel, it stays 0 between the kernels. Null: too many contexts
 // 0: hc_mix_q8, 1: moe_router, 8 to 23: gdn_block, 24: attn_front

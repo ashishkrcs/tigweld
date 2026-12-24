@@ -11,6 +11,7 @@
 #include "common-math.cuh"
 #include "common-reduce.cuh"
 #include "mmvf-few.cuh"
+#include "next-read.cuh"
 #include "q8-store.cuh"
 #include "unary.cuh"
 
@@ -59,6 +60,7 @@ struct gdn_block_args {
     float           qk_scale;
     float           attn_scale;
     float           out_eps;
+    ggml_cuda_next_read next;
 };
 
 // volatile keeps the place of the loads, the compiler would move them to the first use
@@ -364,6 +366,7 @@ static __global__ void gdn_block(const gdn_block_args a) {
     if (!first && tid == 0) {
         gdn_block_arrive(a.arrived + hk);
     }
+    ggml_cuda_ask_next(a.next, n_threads*h + tid, n_threads*GDN_BLOCK_V);
 
     // the norms of q and k, each step rounds as the op it stands for
 #pragma unroll 1

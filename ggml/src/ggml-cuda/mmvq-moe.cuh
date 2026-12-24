@@ -37,6 +37,9 @@ struct mmvq_moe_args {
     int stride_token_dst;
 };
 
+// the same matmul with other sums, see mmvq-moe64.cuh. Q2_K or Q3_K, fused: 2048 values per row and up*silu(gate), or 512 values per row
+void ggml_cuda_mul_mat_vec_q_moe64(ggml_type type, bool fused, const mmvq_moe_args & args, int nsm, cudaStream_t stream);
+
 // i + 2^23 + 2^22 as a float, for |i| < 2^22
 static constexpr int   MMVQ_MOE_BIAS_I = 0x4B400000;
 static constexpr float MMVQ_MOE_BIAS_F = 12582912.0f;

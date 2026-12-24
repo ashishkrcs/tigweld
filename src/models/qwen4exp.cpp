@@ -554,16 +554,16 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
                 "the indexer cache must track the attention cache cell for cell");
     }
 
-    ggml_tensor * ple_emb = nullptr;
-    if (hparams.ple_n_heads > 0) {
-        ple_emb = build_inp_ple(mctx_hyb);
-        // make sure ple_emb and build_inp_embd are in the same graph split
-        ggml_build_forward_expand(gf, ple_emb);
-    }
-
     ggml_tensor * inpL = build_inp_embd(model.tok_embd);
     cb(inpL, "model.input_embed", -1);
     ggml_build_forward_expand(gf, inpL);
+
+    ggml_tensor * ple_emb = nullptr;
+    if (hparams.ple_n_heads > 0) {
+        ple_emb = build_inp_ple(mctx_hyb);
+        // in the same graph split as inpL, but behind it: a device can start with the first layer while the host reads these rows
+        ggml_build_forward_expand(gf, ple_emb);
+    }
 
     // the QSA layers share one set of k-pool inputs
     // the CUDA lightning indexer takes 32 or 64 heads, QSA has a few, so it scores with plain ops
@@ -1835,8 +1835,8 @@ static void qwen4exp_map_rows(const ggml_tensor * t, const std::vector<int32_t> 
 #endif
 }
 
-// the last n-gram windows that another thread has read the rows of, only a hint: set_input does not ask for these rows again
-struct qwen4exp_ple_ready {
+// the last n-gram windows that another thread has asked the disk for, only a hint: set_input does not ask for these rows again
+struct qwen4exp_ple_asked {
     using window = std::array<llama_token, LLAMA_MAX_PLE_NGRAM>;
 
     std::mutex mutex;
@@ -1855,7 +1855,7 @@ struct qwen4exp_ple_ready {
     }
 };
 
-static qwen4exp_ple_ready qwen4exp_ready;
+static qwen4exp_ple_asked qwen4exp_asked;
 
 // waits until the row is in memory
 static void qwen4exp_ple_touch(const ggml_tensor * table, int32_t row) {
@@ -1869,7 +1869,7 @@ void llama_model_qwen4exp::prefetch_tokens(const llama_token * tokens, int32_t n
         return;
     }
     std::vector<int32_t> idx((size_t) hparams.ple_n_heads * n_tokens);
-    qwen4exp_ple_ready::window t;
+    qwen4exp_ple_asked::window t;
     t.fill(LLAMA_TOKEN_NULL);
     for (int32_t i = 0; i < n_tokens; ++i) {
         for (int32_t s = 0; s < (int32_t) hparams.ple_ngram_size; ++s) {
@@ -1879,8 +1879,8 @@ void llama_model_qwen4exp::prefetch_tokens(const llama_token * tokens, int32_t n
     }
     llama_prefetch_rows(per_layer_tok_embd, idx.data(), idx.size());
 
+    std::vector<int32_t> embd;
     if (can_prefetch.count(tok_embd)) {
-        std::vector<int32_t> embd;
         for (int32_t i = 0; i < n_tokens; ++i) {
             const llama_token id = tokens[n_prev + i];
             if (id >= 0 && id < tok_embd->ne[1]) {
@@ -1888,19 +1888,17 @@ void llama_model_qwen4exp::prefetch_tokens(const llama_token * tokens, int32_t n
             }
         }
         llama_prefetch_rows(tok_embd, embd.data(), embd.size());
-        if (n_tokens == 1) {
-            for (const int32_t row : embd) {
-                qwen4exp_ple_touch(tok_embd, row);
-            }
-        }
     }
 
-    // a drafted token: with the rows in memory the next batch neither asks for them nor faults
+    // a drafted token: the next batch does not ask for these rows again, and with the rows in memory it has no page faults
     if (n_tokens == 1) {
+        qwen4exp_asked.add(t);
+        for (const int32_t row : embd) {
+            qwen4exp_ple_touch(tok_embd, row);
+        }
         for (const int32_t row : idx) {
             qwen4exp_ple_touch(per_layer_tok_embd, row);
         }
-        qwen4exp_ready.add(t);
         return;
     }
 
@@ -1992,14 +1990,14 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
 
     for (int64_t i = 0; i < n_tokens; ++i) {
         // prev[] is oldest-first, missing entries are LLAMA_TOKEN_NULL
-        qwen4exp_ple_ready::window t;
+        qwen4exp_ple_asked::window t;
         t.fill(LLAMA_TOKEN_NULL);
         t[0] = tok_of(i);
         for (int64_t s = 1; s < n_gram; ++s) {
             t[s] = prev[i*n_prev + (n_prev - s)];
         }
         qwen4exp_ple_rows(hparams, t.data(), idx.data() + i*n_heads);
-        if (n_tokens > 32 || !qwen4exp_ready.has(t)) {
+        if (n_tokens > 32 || !qwen4exp_asked.has(t)) {
             todo.insert(todo.end(), idx.begin() + i*n_heads, idx.begin() + (i + 1)*n_heads);
         }
     }

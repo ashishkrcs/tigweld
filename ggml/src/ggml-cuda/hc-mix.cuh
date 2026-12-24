@@ -11,6 +11,7 @@
 #include "common-math.cuh"
 #include "common-reduce.cuh"
 #include "mmvq-few.cuh"
+#include "next-read.cuh"
 #include "unary.cuh"
 
 #include <cstdint>
@@ -46,6 +47,8 @@ struct hc_mix_args {
     float         lo_scale;
     float         lo_bias;
     float         mix_scale;
+    ggml_cuda_next_read next;
+    int           next_at;
 };
 
 // The barriers use a counter as grid_group::sync() of cooperative groups: arrivals with release, polls with acquire.
@@ -356,7 +359,16 @@ static __global__ void hc_mix_q8(const hc_mix_args a) {
             load_up(k);
         }
     }
+    if (a.next_at == 2) {
+        ggml_cuda_ask_next(a.next, HC_MIX_THREADS*blockIdx.x + tid, HC_MIX_THREADS*nblk);
+    }
     if (!has_up) {
+        if (a.next_at == 1) {
+            ggml_cuda_ask_next(a.next, HC_MIX_THREADS*blockIdx.x + tid, HC_MIX_THREADS*nblk);
+        }
+        if (a.next_at == 3) {
+            ggml_cuda_ask_next(a.next, HC_MIX_THREADS*(blockIdx.x - HC_MIX_EMBD/64) + tid, HC_MIX_THREADS*(nblk - HC_MIX_EMBD/64));
+        }
         return;
     }
     if (tid == 0) {
@@ -385,6 +397,10 @@ static __global__ void hc_mix_q8(const hc_mix_args a) {
         }
     }
     __syncthreads();
+
+    if (a.next_at == 1) {
+        ggml_cuda_ask_next(a.next, HC_MIX_THREADS*blockIdx.x + tid, HC_MIX_THREADS*nblk);
+    }
 
     // stage 3: gate = up*silu(lo), sum j*streams + ih is for token j and stream ih
     int   qu[HC_MIX_STREAMS][8];

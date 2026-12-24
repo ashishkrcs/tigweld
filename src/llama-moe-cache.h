@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ggml-backend.h"
+#include "ggml-backend-first.h"
 
 #include <map>
 #include <memory>
@@ -106,6 +107,9 @@ public:
 
     // ggml_backend_sched want callback, no effect if src is not a slot map
     void want(ggml_backend_t backend, const ggml_tensor * src, const ggml_tensor * dst, ggml_cgraph * graph);
+
+    // ggml_backend_sched record callback, returns false if src is not a slot map
+    bool record(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, ggml_backend_sched_record_stage stage);
 
     // for large batches: copy the experts of w that are in the cache, starting at expert e and up to expert last, to the copy dst of w
     // returns the number of experts copied, 0 if expert e is not in the cache

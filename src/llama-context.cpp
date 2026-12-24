@@ -720,10 +720,12 @@ struct llama_context::rows_reader {
 
     struct job {
         std::vector<llama_token> tokens;
-        int32_t n_prev;
+        int32_t n_prev; // -1: see keep()
     };
 
     const llama_model & model;
+
+    int64_t t_keep_us = 0; // the last call of keep()
 
     std::mutex mutex;
     std::condition_variable cv;
@@ -764,6 +766,26 @@ struct llama_context::rows_reader {
         cv.notify_one();
     }
 
+    // the rows of the token table that are read again and again stay in memory, else the pages of other tables push them out
+    void keep(const std::vector<llama_token> & tokens) {
+        t_keep_us = ggml_time_us();
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            jobs.push_back({ tokens, -1 });
+        }
+        cv.notify_one();
+    }
+
+    void read_all(const std::vector<llama_token> & tokens) const {
+        const ggml_tensor * table = model.tok_embd;
+        llama_prefetch_rows(table, tokens.data(), tokens.size());
+        for (const llama_token id : tokens) {
+            const volatile uint8_t * row = (const uint8_t *) table->data + (size_t) id*table->nb[1];
+            (void) row[0];
+            (void) row[table->nb[1] - 1];
+        }
+    }
+
     void run() {
         while (true) {
             job j;
@@ -775,6 +797,10 @@ struct llama_context::rows_reader {
                 }
                 j = std::move(jobs.front());
                 jobs.pop_front();
+            }
+            if (j.n_prev < 0) {
+                read_all(j.tokens);
+                continue;
             }
             model.prefetch_tokens(j.tokens.data(), j.n_prev, (int32_t) j.tokens.size() - j.n_prev);
         }
@@ -991,6 +1017,7 @@ void llama_context::sched_new(const sched_params & params) {
 
     ggml_backend_sched_set_copy_callback(sched.get(), sched_copy_experts, this);
     ggml_backend_sched_set_want_callback(sched.get(), sched_want_experts);
+    ggml_backend_sched_set_record_callback(sched.get(), sched_record_experts);
     ggml_backend_sched_set_realloc_callback(sched.get(), sched_graph_realloc, this);
 
     if (parent != nullptr) {
@@ -1762,6 +1789,12 @@ void llama_context::prefetch_tokens(const llama_token * tokens, int32_t n_prev, 
             reader = std::make_unique<rows_reader>(model);
         }
         reader->push(tokens, n_prev, n_tokens);
+
+        // TIGWELD_KEEP_ROWS=<s>: the words of the drafts are read again after this time
+        static const int64_t keep_us = getenv("TIGWELD_KEEP_ROWS") != nullptr ? 1000000ll*atoi(getenv("TIGWELD_KEEP_ROWS")) : 0;
+        if (keep_us > 0 && draft_vocab && model.can_prefetch.count(model.tok_embd) && (reader->t_keep_us == 0 || ggml_time_us() - reader->t_keep_us > keep_us)) {
+            reader->keep(draft_vocab->get_list());
+        }
         return;
     }
     if (!enabled || n_tokens <= 0) {
@@ -2786,6 +2819,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
                 backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), graph_max_nodes(), false, cparams.op_offload));
         ggml_backend_sched_set_copy_callback(arena.sched.get(), sched_copy_experts, this);
         ggml_backend_sched_set_want_callback(arena.sched.get(), sched_want_experts);
+        ggml_backend_sched_set_record_callback(arena.sched.get(), sched_record_experts);
         ggml_backend_sched_set_realloc_callback(arena.sched.get(), sched_graph_realloc, this);
     }
 
@@ -4327,6 +4361,11 @@ void llama_context::sched_want_experts(ggml_backend_t backend, const ggml_tensor
     if (llama_moe_cache * moe_cache = static_cast<llama_context *>(user_data)->moe_cache_graph()) {
         moe_cache->want(backend, src, dst, graph);
     }
+}
+
+bool llama_context::sched_record_experts(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, ggml_backend_sched_record_stage stage, void * user_data) {
+    llama_moe_cache * moe_cache = static_cast<llama_context *>(user_data)->moe_cache_graph();
+    return moe_cache != nullptr && moe_cache->record(backend, src, dst, graph, stage);
 }
 
 bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, void * user_data) {

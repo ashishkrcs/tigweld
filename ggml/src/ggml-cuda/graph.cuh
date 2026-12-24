@@ -234,6 +234,9 @@ struct ggml_cuda_stream_context {
 
     std::unordered_map<const ggml_tensor *, ggml_cuda_concurrent_event> concurrent_events;
 
+    // between begin and end of a ggml_backend_record_i the graphs go into its capture
+    bool recording = false;
+
     void reset() {
         concurrent_events.clear();
     }

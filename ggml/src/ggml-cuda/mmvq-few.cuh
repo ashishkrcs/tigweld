@@ -6,6 +6,7 @@
 
 #include "common.cuh"
 #include "common-math.cuh"
+#include "next-read.cuh"
 
 #include <cstdint>
 
@@ -123,7 +124,8 @@ template <ggml_type type, int ncols, int lanes, int nwarps, int nsets, int nr, b
 __launch_bounds__(32*nwarps*nsets, 1)
 static __global__ void mul_mat_vec_q_few(
         const char * __restrict__ x, const block_q8_1 * __restrict__ y, float * __restrict__ dst, const int32_t * __restrict__ list,
-        const int nrows, const int rows_per_set, const uint32_t stride_row, const uint32_t stride_col_y, const uint32_t stride_col_dst) {
+        const int nrows, const int rows_per_set, const uint32_t stride_row, const uint32_t stride_col_y, const uint32_t stride_col_dst,
+        const ggml_cuda_next_read next, const int next_blocks) {
     typedef mmvq_few_type<type> T;
     constexpr int groups = 32/lanes;  // rows side by side in a warp
     constexpr int rpi    = nr*groups; // rows per iteration
@@ -209,6 +211,13 @@ static __global__ void mul_mat_vec_q_few(
                 }
             }
         }
+    }
+
+    // the last blocks have no other blocks behind them
+    const int ib_next = (int) blockIdx.x - (int) (gridDim.x - next_blocks);
+    if (ib_next >= 0) {
+        constexpr int n_threads = 32*nwarps*nsets;
+        ggml_cuda_ask_next(next, ib_next*n_threads + 32*threadIdx.y + lane, next_blocks*n_threads);
     }
 
     if constexpr (nwarps > 1) {

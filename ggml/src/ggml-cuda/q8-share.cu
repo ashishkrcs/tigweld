@@ -5,11 +5,13 @@
 #include "gdn-block.cuh"
 #include "graph.cuh"
 #include "hc-mix.cuh"
+#include "hc-mix-host.cuh"
 #include "match-utils.cuh"
 #include "mmvq.cuh"
 #include "moe-router.cuh"
 #include "q8-share.cuh"
 #include "q8-store.cuh"
+#include "shexp-block.cuh"
 #include "unary.cuh"
 
 #include <algorithm>
@@ -396,8 +398,9 @@ static bool hc_mix_enabled() {
 static constexpr int HC_MIX_MAX_CTX = 16;
 
 // device memory of the kernels with barriers for each backend context: counters in a cache line of their own and a scratch
-static __device__ uint32_t hc_mix_arrived[HC_MIX_MAX_CTX][32];
+static __device__ uint32_t hc_mix_arrived[HC_MIX_MAX_CTX][32]; // 0 hc-mix, 1 and 2 router, 3 shared expert, 8 to 23 gdn_block, 24 attn_front
 static __device__ float    moe_router_logits[HC_MIX_MAX_CTX][MOE_ROUTER_TOKENS*MOE_ROUTER_EXPERTS];
+static __device__ float    shexp_tmp[HC_MIX_MAX_CTX][SHEXP_TMP];
 
 // -1: too many contexts
 static int hc_mix_slot(const ggml_backend_cuda_context & ctx) {
@@ -524,47 +527,42 @@ static bool hc_mix_match(const ggml_cgraph * cgraph, const int i, hc_mix_nodes &
     return true;
 }
 
-static int hc_mix_try(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i) {
-    hc_mix_nodes m;
-    if (!hc_mix_enabled() || !hc_mix_match(cgraph, i, m)) {
-        return 0;
-    }
+// the arguments of the kernels
+static bool hc_mix_prepare(ggml_backend_cuda_context & ctx, const hc_mix_nodes & m, hc_mix_args & a, ggml_tensor *& scratch_norm, ggml_tensor *& scratch_mixed) {
     const int64_t nt  = m.post->ne[2];
     const int     nsm = ggml_cuda_info().devices[ctx.device].nsm;
     if (nt > HC_MIX_TOKENS || nsm < HC_MIX_BLOCKS || m.inject->ne[1] != nt || ggml_nelements(m.inject) != HC_MIX_STREAMS*nt || m.x->ne[1] != nt) {
-        return 0;
+        return false;
     }
     for (const ggml_tensor * t : { m.down, m.up }) {
         if ((uintptr_t) t->data % sizeof(int) != 0) {
-            return 0;
+            return false;
         }
     }
 
-    ggml_tensor * scratch_norm;
-    ggml_tensor * scratch_mixed;
     block_q8_1  * q8_norm  = q8_scratch(ctx, m.norm,  scratch_norm);
     block_q8_1  * q8_mixed = q8_scratch(ctx, m.mixed, scratch_mixed);
     const int     slot     = hc_mix_slot(ctx);
     if (q8_norm == nullptr || (uintptr_t) q8_norm % 16 != 0 || slot < 0) {
-        return 0;
+        return false;
     }
 
     // a stage must not write what other blocks still read in it
     for (const ggml_tensor * t : { m.x, m.residual, m.inject }) {
         if (ggml_cuda_tensors_overlap(m.post, t) || ggml_cuda_tensors_overlap(m.norm, t) || ggml_cuda_tensors_overlap(scratch_norm, t)) {
-            return 0;
+            return false;
         }
     }
     for (const ggml_tensor * t : { m.norm, scratch_norm }) {
         if (ggml_cuda_tensors_overlap(m.post, t) || ggml_cuda_tensors_overlap(m.lo, t)) {
-            return 0;
+            return false;
         }
     }
     if (ggml_cuda_tensors_overlap(m.norm, scratch_norm) || ggml_cuda_tensors_overlap(m.mixed, m.lo) || (q8_mixed != nullptr && ggml_cuda_tensors_overlap(scratch_mixed, m.lo))) {
-        return 0;
+        return false;
     }
 
-    hc_mix_args a = {};
+    a = {};
     a.x             = (const float *) m.x->data;
     a.residual      = (const float *) m.residual->data;
     a.inject        = (const float *) m.inject->data;
@@ -585,9 +583,21 @@ static int hc_mix_try(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgrap
     a.lo_scale      = ggml_get_op_params_f32(m.lo, 0);
     a.lo_bias       = ggml_get_op_params_f32(m.lo, 1);
     a.mix_scale     = ggml_get_op_params_f32(m.mixed, 0);
+    return true;
+}
 
+static int hc_mix_try(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i) {
+    hc_mix_nodes  m;
+    hc_mix_args   a;
+    ggml_tensor * scratch_norm;
+    ggml_tensor * scratch_mixed;
+    if (!hc_mix_enabled() || !hc_mix_match(cgraph, i, m) || !hc_mix_prepare(ctx, m, a, scratch_norm, scratch_mixed)) {
+        return 0;
+    }
+
+    const int nsm = ggml_cuda_info().devices[ctx.device].nsm;
     const ggml_cuda_kernel_launch_params params = ggml_cuda_kernel_launch_params(dim3(nsm), dim3(HC_MIX_THREADS), 0, ctx.stream());
-    switch (nt) {
+    switch (m.post->ne[2]) {
         case 1: ggml_cuda_kernel_launch(hc_mix_q8<1, 0, true, true>, params, a); break;
         case 2: ggml_cuda_kernel_launch(hc_mix_q8<2, 0, true, true>, params, a); break;
         case 3: ggml_cuda_kernel_launch(hc_mix_q8<3, 0, true, true>, params, a); break;
@@ -597,7 +607,136 @@ static int hc_mix_try(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgrap
         case 7: ggml_cuda_kernel_launch(hc_mix_q8<7, 0, true, true>, params, a); break;
         case 8: ggml_cuda_kernel_launch(hc_mix_q8<8, 0, true, true>, params, a); break;
     }
-    if (q8_mixed != nullptr) {
+    if (a.mixed_q8 != nullptr) {
+        q8_written(ctx, m.mixed, scratch_mixed);
+    }
+    return m.end - i;
+}
+
+// TIGWELD_HC_HOST=1
+static bool hc_mix_host_enabled() {
+    static const bool enabled = [] {
+        const char * env = getenv("TIGWELD_HC_HOST");
+        return env != nullptr && atoi(env) != 0;
+    }();
+    return enabled && hc_mix_enabled();
+}
+
+struct hc_mix_host_nodes {
+    const ggml_tensor * part;
+    const ggml_tensor * rows;
+    const ggml_tensor * side;
+    hc_mix_nodes        step;
+};
+
+// x = (part + rows) + side, then the step
+static bool hc_mix_host_match(const ggml_cgraph * cgraph, const int i, hc_mix_host_nodes & m) {
+    if (i + 2 >= cgraph->n_nodes) {
+        return false;
+    }
+    const ggml_tensor * sum = cgraph->nodes[i];
+    const ggml_tensor * x   = cgraph->nodes[i + 1];
+    if (sum->op != GGML_OP_ADD || x->op != GGML_OP_ADD || x->src[0] != sum || !ggml_node_has_n_uses(cgraph, i, 1) || !ggml_node_has_n_uses(cgraph, i + 1, 1)) {
+        return false;
+    }
+    m.part = sum->src[0];
+    m.rows = sum->src[1];
+    m.side = x->src[1];
+    for (const ggml_tensor * t : { m.part, m.rows, m.side, sum, x }) {
+        if (!is_f32(t) || !ggml_is_contiguous(t) || !ggml_are_same_shape(t, x)) {
+            return false;
+        }
+    }
+    int j = i + 2;
+    while (j < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[j])) {
+        ++j;
+    }
+    return j < cgraph->n_nodes && hc_mix_match(cgraph, j, m.step) && m.step.x == x;
+}
+
+void ggml_cuda_hc_mix_add_alloc_deps(ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
+    if (!hc_mix_host_enabled()) {
+        return;
+    }
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        hc_mix_host_nodes m;
+        if (!hc_mix_host_match(cgraph, i, m) || m.part->ne[1] >= 32) {
+            continue; // only the small graphs of a generation step, the plan of the large ones stays as it is
+        }
+        for (const ggml_tensor * t : { m.part, m.side, m.step.residual, m.step.inject }) {
+            params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(t), m.step.mixed);
+        }
+        i = m.step.end;
+    }
+}
+
+// The copy of the rows still waits in the list, so the kernel can read them in host memory.
+// If nothing else is in the list, the kernel waits for the CPU too, see ggml_backend_cuda_record_wait
+static int hc_mix_host_try(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i) {
+    auto & copies = ctx.copies;
+    hc_mix_host_nodes mh;
+    if (!hc_mix_host_enabled() || copies.n == 0 || !ctx.stream_context().recording || !hc_mix_host_match(cgraph, i, mh)) {
+        return 0;
+    }
+    const hc_mix_nodes & m = mh.step;
+    const ggml_tensor * part = mh.part;
+    const ggml_tensor * side = mh.side;
+    int k_rows = -1;
+    for (int k = 0; k < copies.n; ++k) {
+        if (copies.dst[k] == mh.rows->data && copies.size[k] == ggml_nelements(mh.rows)) {
+            k_rows = k;
+        }
+    }
+    if (k_rows < 0) {
+        return 0;
+    }
+
+    hc_mix_args   a;
+    ggml_tensor * scratch_norm;
+    ggml_tensor * scratch_mixed;
+    if (!hc_mix_prepare(ctx, m, a, scratch_norm, scratch_mixed) || (uintptr_t) copies.src[k_rows] % sizeof(float4) != 0) {
+        return 0;
+    }
+    // the first stage writes while blocks still read the parts of x, the second one while blocks still read the residual, the last one reads the memory of norm
+    for (const ggml_tensor * t : { part, side }) {
+        if (ggml_cuda_tensors_overlap(m.norm, t) || ggml_cuda_tensors_overlap(scratch_norm, t) || (uintptr_t) t->data % sizeof(float4) != 0) {
+            return 0;
+        }
+    }
+    if (ggml_cuda_tensors_overlap(m.lo, m.residual) || ggml_cuda_tensors_overlap(m.lo, m.inject) || ggml_cuda_tensors_overlap(m.mixed, m.norm) ||
+            (a.mixed_q8 != nullptr && ggml_cuda_tensors_overlap(scratch_mixed, m.norm))) {
+        return 0;
+    }
+
+    hc_mix_host_args h = {};
+    h.part = (const float *) part->data;
+    h.host = (const float *) copies.src[k_rows];
+    h.side = (const float *) side->data;
+    copies.n--;
+    for (int k = k_rows; k < copies.n; ++k) {
+        copies.dst [k] = copies.dst [k + 1];
+        copies.src [k] = copies.src [k + 1];
+        copies.size[k] = copies.size[k + 1];
+    }
+    if (copies.n == 1 && copies.size[0] == 0) {
+        h.flag   = copies.src[0];
+        h.late   = copies.dst[0];
+        copies.n = 0;
+    }
+
+    const int nsm = ggml_cuda_info().devices[ctx.device].nsm;
+    const ggml_cuda_kernel_launch_params params = ggml_cuda_kernel_launch_params(dim3(nsm), dim3(HC_MIX_THREADS), 0, ctx.stream());
+    switch (m.post->ne[2]) {
+        case 1: ggml_cuda_kernel_launch(hc_mix_host_q8<1, true, 1, true>, params, a, h); break;
+        case 2: ggml_cuda_kernel_launch(hc_mix_host_q8<2, true, 1, true>, params, a, h); break;
+        case 3: ggml_cuda_kernel_launch(hc_mix_host_q8<3, true, 1, true>, params, a, h); break;
+        case 4: ggml_cuda_kernel_launch(hc_mix_host_q8<4, true, 1, true>, params, a, h); break;
+        case 5: ggml_cuda_kernel_launch(hc_mix_host_q8<5, true, 1, true>, params, a, h); break;
+        case 6: ggml_cuda_kernel_launch(hc_mix_host_q8<6, true, 1, true>, params, a, h); break;
+        case 7: ggml_cuda_kernel_launch(hc_mix_host_q8<7, true, 1, true>, params, a, h); break;
+        case 8: ggml_cuda_kernel_launch(hc_mix_host_q8<8, true, 1, true>, params, a, h); break;
+    }
+    if (a.mixed_q8 != nullptr) {
         q8_written(ctx, m.mixed, scratch_mixed);
     }
     return m.end - i;
@@ -729,6 +868,45 @@ static bool moe_router_match(const ggml_cgraph * cgraph, const int i, moe_router
     return ggml_can_fuse_subgraph_ext(cgraph, idxs, n, idx_ops, outs, n_outs);
 }
 
+// the last router of a stream that is recorded, it can also set the flag that tells the host about its results
+static struct moe_router_last {
+    cudaGraphNode_t node = nullptr;
+    moe_router_args args;
+} moe_router_recorded[HC_MIX_MAX_CTX];
+
+// the only node that the next one of the stream has to wait for
+static cudaGraphNode_t recorded_node(cudaStream_t stream) {
+    cudaStreamCaptureStatus status;
+    const cudaGraphNode_t * nodes = nullptr;
+    size_t n = 0;
+#if CUDART_VERSION >= 13000
+    CUDA_CHECK(cudaStreamGetCaptureInfo(stream, &status, nullptr, nullptr, &nodes, nullptr, &n));
+#else
+    CUDA_CHECK(cudaStreamGetCaptureInfo_v2(stream, &status, nullptr, nullptr, &nodes, &n));
+#endif
+    return status == cudaStreamCaptureStatusActive && n == 1 ? nodes[0] : nullptr;
+}
+
+bool ggml_cuda_router_set_flag(ggml_backend_cuda_context & ctx, uint32_t * flag) {
+    const int slot = hc_mix_slot(ctx);
+    if (slot < 0 || moe_router_recorded[slot].node == nullptr) {
+        return false;
+    }
+    moe_router_last last = moe_router_recorded[slot];
+    moe_router_recorded[slot].node = nullptr;
+    // something behind it, like a copy of a result that the router has not written to the host
+    if (flag == nullptr || recorded_node(ctx.stream()) != last.node) {
+        return false;
+    }
+    cudaKernelNodeParams params;
+    CUDA_CHECK(cudaGraphKernelNodeGetParams(last.node, &params));
+    last.args.host_done = flag;
+    void * args[] = { &last.args };
+    params.kernelParams = args;
+    CUDA_CHECK(cudaGraphKernelNodeSetParams(last.node, &params));
+    return true;
+}
+
 static int moe_router_try(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i) {
     moe_router_nodes m;
     if (!moe_router_enabled() || !moe_router_match(cgraph, i, m)) {
@@ -820,7 +998,185 @@ static int moe_router_try(ggml_backend_cuda_context & ctx, const ggml_cgraph * c
     } else {
         launch(nv_bfloat16{});
     }
+    if (host.recording && a.host_ids[0] != nullptr) {
+        moe_router_recorded[slot] = { recorded_node(ctx.stream()), a };
+    }
     return m.end - i;
+}
+
+//
+// the shared expert as one kernel, see shexp-block.cuh
+//
+
+// TIGWELD_SHEXP_FUSE=1
+static int shexp_mode() {
+    static const int mode = [] {
+        const char * env = getenv("TIGWELD_SHEXP_FUSE");
+        return env != nullptr ? atoi(env) : 0;
+    }();
+    return mode;
+}
+
+struct shexp_nodes {
+    int end = 0;
+    const ggml_tensor * x;
+    const ggml_tensor * gate;
+    const ggml_tensor * up;
+    const ggml_tensor * down;
+    const ggml_tensor * gate_inp;
+    const ggml_tensor * out;
+};
+
+static bool shexp_match(const ggml_cgraph * cgraph, const int i, shexp_nodes & m) {
+    static constexpr ggml_op ops[] = { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_GLU, GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_UNARY, GGML_OP_MUL };
+    constexpr int n_ops = sizeof(ops)/sizeof(ops[0]);
+    constexpr int n_max = 12;
+
+    const ggml_tensor * first = cgraph->nodes[i];
+    if (first->op != GGML_OP_MUL_MAT || first->ne[0] != SHEXP_FF || first->src[0]->ne[0] != SHEXP_EMBD || first->src[0]->type != GGML_TYPE_Q8_0) {
+        return false;
+    }
+    const ggml_tensor * nd[n_ops];
+    int     idxs   [n_max];
+    ggml_op idx_ops[n_max];
+    int     n = 0;
+    int     k = 0;
+    for (int j = i; j < cgraph->n_nodes && n < n_max && k < n_ops; ++j) {
+        const ggml_tensor * node = cgraph->nodes[j];
+        if (!ggml_cuda_is_view_or_noop(node)) {
+            if (node->op != ops[k] || !is_f32(node) || !ggml_is_contiguous(node) || !ggml_is_matrix(node)) {
+                return false;
+            }
+            nd[k++] = node;
+        }
+        idxs   [n] = j;
+        idx_ops[n] = node->op;
+        ++n;
+        m.end = j;
+    }
+    if (k < n_ops) {
+        return false;
+    }
+
+    const ggml_tensor * glu     = nd[2];
+    const ggml_tensor * down    = nd[3];
+    const ggml_tensor * logit   = nd[4];
+    const ggml_tensor * sigmoid = nd[5];
+    const ggml_tensor * out     = nd[6];
+    const ggml_tensor * gate    = glu->src[0];
+    const ggml_tensor * up      = glu->src[1];
+    if (ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU || ggml_get_op_params_i32(glu, 1) != 0 || !((gate == nd[0] && up == nd[1]) || (gate == nd[1] && up == nd[0])) ||
+            down->src[1] != glu || ggml_get_unary_op(sigmoid) != GGML_UNARY_OP_SIGMOID || sigmoid->src[0] != logit || out->src[0] != down || out->src[1] != sigmoid) {
+        return false;
+    }
+    m.x        = gate->src[1];
+    m.gate     = gate->src[0];
+    m.up       = up->src[0];
+    m.down     = down->src[0];
+    m.gate_inp = logit->src[0];
+    m.out      = out;
+    if (up->src[1] != m.x || logit->src[1] != m.x || !is_f32(m.x) || !ggml_is_matrix(m.x) || !ggml_is_contiguous(m.x) || m.x->ne[0] != SHEXP_EMBD) {
+        return false;
+    }
+    const auto is_weight = [](const ggml_tensor * t, ggml_type type, int64_t ne0, int64_t ne1) {
+        return t->type == type && t->ne[0] == ne0 && t->ne[1] == ne1 && ggml_is_matrix(t) && ggml_is_contiguous(t) && (uintptr_t) t->data % 16 == 0;
+    };
+    if (!is_weight(m.gate, GGML_TYPE_Q8_0, SHEXP_EMBD, SHEXP_FF) || !is_weight(m.up, GGML_TYPE_Q8_0, SHEXP_EMBD, SHEXP_FF) || !is_weight(m.down, GGML_TYPE_Q8_0, SHEXP_FF, SHEXP_EMBD) ||
+            !is_weight(m.gate_inp, GGML_TYPE_F32, SHEXP_EMBD, 1)) {
+        return false;
+    }
+    for (const ggml_tensor * t : { gate, up, down, logit }) {
+        if (ggml_get_src_scale(t, 0) != nullptr) {
+            return false;
+        }
+    }
+    const int out_idx = m.end;
+    return ggml_can_fuse_subgraph_ext(cgraph, idxs, n, idx_ops, &out_idx, 1);
+}
+
+static int shexp_try(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i) {
+    shexp_nodes m;
+    if (shexp_mode() == 0 || !shexp_match(cgraph, i, m)) {
+        return 0;
+    }
+    const int64_t nt   = m.x->ne[1];
+    const int     nsm  = ggml_cuda_info().devices[ctx.device].nsm;
+    const int     slot = hc_mix_slot(ctx);
+    // the matmuls of a single row use a kernel with another rounding
+    if (nt < 2 || nt > SHEXP_TOKENS || nsm < SHEXP_MAIN + SHEXP_HELP || slot < 0 || (uintptr_t) m.x->data % sizeof(float4) != 0 || ggml_cuda_tensors_overlap(m.out, m.x)) {
+        return 0;
+    }
+    ggml_tensor * scratch;
+    block_q8_1  * q8 = q8_scratch(ctx, m.x, scratch);
+    if (q8 != nullptr && (ggml_cuda_tensors_overlap(scratch, m.x) || ggml_cuda_tensors_overlap(scratch, m.out))) {
+        return 0;
+    }
+
+    shexp_args a = {};
+    a.x        = (const float *) m.x->data;
+    a.gate     = (const char *) m.gate->data;
+    a.up       = (const char *) m.up->data;
+    a.down     = (const char *) m.down->data;
+    a.gate_inp = (const float *) m.gate_inp->data;
+    a.tmp      = hc_mix_memory(shexp_tmp, slot);
+    a.dst      = (float *) m.out->data;
+    a.x_q8     = q8;
+    a.arrived  = hc_mix_memory(hc_mix_arrived, slot) + 3;
+
+    // if the table with the slots of the experts still waits in the list of the copies, the kernel does the copy and the lookup behind it
+    int end = m.end;
+    int j   = m.end + 1;
+    while (j < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[j])) {
+        ++j;
+    }
+    const ggml_tensor * rows = j < cgraph->n_nodes ? cgraph->nodes[j] : nullptr;
+    if (rows != nullptr && rows->op == GGML_OP_GET_ROWS && rows->type == GGML_TYPE_I32 && rows->src[0]->type == GGML_TYPE_I32 && rows->src[1]->type == GGML_TYPE_I32 && rows->src[0]->ne[0] == 1) {
+        auto & copies = ctx.copies;
+        const ggml_tensor * map = rows->src[0];
+        const ggml_tensor * ids = rows->src[1];
+        bool ok = ggml_is_vector(ids) && ggml_is_contiguous(ids) && ggml_is_contiguous(map) && ggml_is_contiguous(rows) && ggml_is_matrix(map) &&
+            ggml_nelements(map) <= SHEXP_THREADS && ggml_nelements(ids) <= SHEXP_THREADS && ggml_nelements(rows) == ggml_nelements(ids);
+        for (const ggml_tensor * t : { m.x, m.out, ids, rows, (const ggml_tensor *) (q8 != nullptr ? scratch : nullptr) }) {
+            ok = ok && (t == nullptr || !ggml_cuda_tensors_overlap(map, t));
+        }
+        for (const ggml_tensor * t : { m.x, m.out, ids, (const ggml_tensor *) (q8 != nullptr ? scratch : nullptr) }) {
+            ok = ok && (t == nullptr || !ggml_cuda_tensors_overlap(rows, t));
+        }
+        ok = ok && !ggml_cuda_tensors_overlap(m.out, ids) && (q8 == nullptr || !ggml_cuda_tensors_overlap(scratch, ids));
+        for (int k = 0; ok && k < copies.n; ++k) {
+            if (copies.dst[k] == map->data && copies.size[k] == ggml_nelements(map)) {
+                a.map_host = (const int32_t *) copies.src[k];
+                a.map      = (int32_t *) map->data;
+                a.ids      = (const int32_t *) ids->data;
+                a.slots    = (int32_t *) rows->data;
+                a.n_map    = (int) ggml_nelements(map);
+                a.n_ids    = (int) ggml_nelements(ids);
+                copies.n--;
+                for (int c = k; c < copies.n; ++c) {
+                    copies.dst [c] = copies.dst [c + 1];
+                    copies.src [c] = copies.src [c + 1];
+                    copies.size[c] = copies.size[c + 1];
+                }
+                end = j;
+                break;
+            }
+        }
+    }
+
+    const ggml_cuda_kernel_launch_params params = ggml_cuda_kernel_launch_params(dim3(SHEXP_MAIN + SHEXP_HELP), dim3(SHEXP_THREADS), 0, ctx.stream());
+    switch (nt) {
+        case 2: ggml_cuda_kernel_launch(shexp_block<2>, params, a); break;
+        case 3: ggml_cuda_kernel_launch(shexp_block<3>, params, a); break;
+        case 4: ggml_cuda_kernel_launch(shexp_block<4>, params, a); break;
+        case 5: ggml_cuda_kernel_launch(shexp_block<5>, params, a); break;
+        case 6: ggml_cuda_kernel_launch(shexp_block<6>, params, a); break;
+        case 7: ggml_cuda_kernel_launch(shexp_block<7>, params, a); break;
+        case 8: ggml_cuda_kernel_launch(shexp_block<8>, params, a); break;
+    }
+    if (q8 != nullptr) {
+        q8_written(ctx, m.x, scratch);
+    }
+    return end - i;
 }
 
 //
@@ -1213,10 +1569,16 @@ int ggml_cuda_try_fuse_q8_share(ggml_backend_cuda_context * cuda_ctx, ggml_cgrap
     if (cuda_ctx->convert_links.empty()) {
         return 0;
     }
+    if (const int n = hc_mix_host_try(*cuda_ctx, cgraph, i)) {
+        return n;
+    }
     if (const int n = hc_mix_try(*cuda_ctx, cgraph, i)) {
         return n;
     }
     if (const int n = moe_router_try(*cuda_ctx, cgraph, i)) {
+        return n;
+    }
+    if (const int n = shexp_try(*cuda_ctx, cgraph, i)) {
         return n;
     }
     q8_chain c;

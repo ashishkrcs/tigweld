@@ -34,6 +34,7 @@ struct moe_router_args {
     float            * host_weights; // [used, nt]
     int32_t          * host_ids[2];  // [used, nt]
     float            * host_next;    // [experts, nt]
+    uint32_t         * host_done;    // set to 1 when they are all there
 };
 
 // Only the first block waits, for the others and two times. The others do not wait after their first arrival, so each wait has a counter of its own:
@@ -334,6 +335,10 @@ static __global__ void moe_router(const moe_router_args a) {
         moe_router_wait(a.arrived + 1, nblk - 1);
     }
     __syncthreads();
+    if (a.host_done != nullptr && tid == 0) {
+        __threadfence_system();
+        *(volatile uint32_t *) a.host_done = 1;
+    }
     if (a.ids_cont != nullptr && warp < nt && lane < a.n_used) {
         a.ids_cont[warp*a.n_used + lane] = id;
     }

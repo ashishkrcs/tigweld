@@ -35,6 +35,8 @@ public:
 
     const ggml_split_head & get_split() const { return split; }
 
+    const std::vector<llama_token> & get_list() const { return list; }
+
 private:
     bool create_split(const char * path_dirs, ggml_backend_buffer_type_t buft);
 

@@ -2749,6 +2749,7 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
         ggml_cuda_gather_gdn_prologue(cgraph, i, params);
     }
     ggml_cuda_gdn_block_add_alloc_deps(cgraph, params);
+    ggml_cuda_hc_mix_add_alloc_deps(cgraph, params);
     ggml_cuda_attn_front_optimize(cgraph, params);
     for (int i = 0; i + 5 < cgraph->n_nodes; ++i) {
         if (cgraph->nodes[i]->op != GGML_OP_MUL_MAT_ID) {
