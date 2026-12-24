@@ -932,7 +932,7 @@ public:
         res &= n_kv              == idx->get_n_kv();
         res &= n_new             == mctx->get_n_kpool_new();
         res &= n_group           == sel_group(params.cparams, params.ubatch);
-        res &= in_slots          == mctx->get_attn()->get_in_slots();
+        res &= slots_mode        == mctx->get_attn()->get_slots_mode();
 
         return res;
     }
@@ -975,7 +975,7 @@ public:
     uint32_t n_kv  = 0;
     uint32_t n_group = 0; // see sel_group
     uint32_t n_first = 0; // with cells: the row of the first pooled key
-    bool in_slots = false; // the attention reads the K/V store, see llama_kv_slots
+    llama_kv_slots::mode slots_mode = llama_kv_slots::MODE_ROWS; // where the attention finds K and V
 };
 
 llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb) {
@@ -1009,7 +1009,7 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
         inp->cells   = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
         ggml_set_input(inp->cells);
         ggml_build_forward_expand(gf, inp->cells);
-        inp->in_slots = mctx_hyb->get_attn()->get_in_slots();
+        inp->slots_mode = mctx_hyb->get_attn()->get_slots_mode();
 
         return (llm_graph_input_kpool *) res->add_input(std::move(inp));
     }
@@ -1283,10 +1283,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
 
         *sel_rows = ggml_view_2d(ctx0, rows, n_res, (n_tokens + n_group - 1)/n_group, rows->nb[1], 0);
         cb(*sel_rows, "indexer_sel_rows", il);
-        if (inp_kpool->in_slots) {
-            GGML_ASSERT(n_group == 1);
+        if (inp_kpool->slots_mode != llama_kv_slots::MODE_ROWS) {
+            GGML_ASSERT((n_group == 1) == (inp_kpool->slots_mode == llama_kv_slots::MODE_STORE));
             *sel_rows = inp_kpool->mctx->get_attn()->build_slot_rows(ctx0, *sel_rows, inp_kpool->cells, inp_kpool->n_sel/kpool, il);
-            cb(*sel_rows, "indexer_slot_rows", il);
+            cb(*sel_rows, n_group == 1 ? "indexer_slot_rows" : "indexer_stage_rows", il);
             static const bool check = getenv("TIGWELD_KV_SLOTS_CHECK") != nullptr;
             if (check) {
                 ggml_set_output(rows);

@@ -119,8 +119,9 @@ public:
                  const char *   name_tag = "",
         // lightning indexer keys are rotated with the indexer RoPE parameters
                        bool   is_indexer = false,
-        // rows of the K tensors if they have a layout of their own, see set_k_layout. 0: one row per cell
-                   uint32_t   n_rows_k = 0);
+        // rows of the K and V tensors if they have a layout of their own, see set_k_layout and slots_init. 0: one row per cell
+                   uint32_t   n_rows_k = 0,
+                   uint32_t   n_rows_v = 0);
 
     ~llama_kv_cache() = default;
 
@@ -229,13 +230,13 @@ public:
     void set_full_views() { full_views = true; }
     bool get_full_views() const { return full_views; }
 
-    // with few tokens per ubatch only the last cells and the n_cache blocks of kpool cells that were read last are on the device, see llama_kv_slots
+    // K and V of long sequences are in host memory, see llama_kv_slots. K and V were made with kpool*n_cache + n_ring rows
     // only for one sequence with token i in cell i, and for graphs that read listed blocks
     void slots_init(uint32_t kpool, uint32_t n_cache, uint32_t n_ring, bool no_alloc);
     llama_kv_slots * get_slots() const { return slots.get(); }
 
-    // before the graph of the ubatch in the cells of sinfo, takes the place of use_cells(n_kv, true). returns true if the graph works on the slots
-    bool slots_prepare(const slot_info & sinfo, uint32_t n_kv);
+    // before the graph of the ubatch in the cells of sinfo, takes the place of use_cells(n_kv, true)
+    llama_kv_slots::mode slots_prepare(const slot_info & sinfo, uint32_t n_kv);
 
     ggml_tensor * build_slot_rows(ggml_context * ctx, ggml_tensor * rows, ggml_tensor * cells, uint32_t n_top, int32_t il) const;
 
@@ -393,6 +394,10 @@ private:
 
     std::unique_ptr<llama_kv_slots> slots;
 
+    // the tensors of layer ikv that the graph writes the new rows to and reads from
+    ggml_tensor * graph_k(int32_t ikv) const { return slots ? slots->graph_rows(ikv, 0) : layers[ikv].k; }
+    ggml_tensor * graph_v(int32_t ikv) const { return slots ? slots->graph_rows(ikv, 1) : layers[ikv].v; }
+
     std::shared_ptr<llama_kv_cells_vec> v_cells_impl;
 
     llama_kv_cells_vec & v_cells;
@@ -486,8 +491,8 @@ public:
     uint32_t get_n_kv() const;
     uint32_t get_n_kv_rows() const;
 
-    // the graph of the current ubatch reads and writes the slots of the cache, see llama_kv_slots
-    bool get_in_slots() const { return in_slots; }
+    // where the graph of the current ubatch finds the rows of K and V
+    llama_kv_slots::mode get_slots_mode() const { return slots_mode; }
     ggml_tensor * build_slot_rows(ggml_context * ctx, ggml_tensor * rows, ggml_tensor * cells, uint32_t n_top, int32_t il) const {
         return kv->build_slot_rows(ctx, rows, cells, n_top, il);
     }
@@ -569,5 +574,5 @@ private:
     // see llama_kv_cache::get_n_kv_rows
     uint32_t n_kv_rows = 0;
 
-    bool in_slots = false;
+    llama_kv_slots::mode slots_mode = llama_kv_slots::MODE_ROWS;
 };

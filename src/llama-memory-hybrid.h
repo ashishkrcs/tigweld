@@ -40,7 +40,9 @@ public:
                      bool   unified,
                             /* layer filters */
     const layer_filter_cb & filter_attn = nullptr,
-    const layer_filter_cb & filter_recr = nullptr);
+    const layer_filter_cb & filter_recr = nullptr,
+                            /* rows of the K and V tensors, 0: one row per cell */
+                 uint32_t   n_rows_kv = 0);
 
     ~llama_memory_hybrid() = default;
 

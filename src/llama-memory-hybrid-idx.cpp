@@ -57,6 +57,35 @@ struct kpool_pack_layout {
     }
 };
 
+static int env_int(const char * name, int def) {
+    const char * env = getenv(name);
+    return env != nullptr ? atoi(env) : def;
+}
+
+// TIGWELD_KV_RING: the number of the last cells that the K/V store has besides its blocks
+static uint32_t kv_slots_ring() {
+    return GGML_PAD(env_int("TIGWELD_KV_RING", 1024), 256);
+}
+
+// TIGWELD_KV_SLOTS=<blocks per layer>: K and V of long sequences are in host memory, see llama_kv_slots
+// returns the rows of K and V per layer on the device, 0: one per cell
+static uint32_t kv_slots_rows(const llama_hparams & hparams, ggml_type type_k, ggml_type type_v, bool v_trans, uint32_t kv_size, uint32_t n_seq_max, uint32_t n_ubatch) {
+    const int n_env = env_int("TIGWELD_KV_SLOTS", 0);
+    // the graphs have lists of blocks only with TIGWELD_QSA_ONE=1, which needs the packed index keys
+    if (n_env <= 0 || env_int("TIGWELD_QSA_ONE", 0) == 0 || v_trans || kpool_pack_layout(hparams, type_k, kv_size, n_seq_max, n_ubatch).n_ring == 0) {
+        return 0;
+    }
+    // the CUDA kernels copy words of 16 bytes and know blocks of 4 cells
+    const uint32_t kpool = hparams.indexer_kpool;
+    if (kpool != 4 || ggml_row_size(type_k, hparams.n_embd_k_gqa_max()) % 16 != 0 || ggml_row_size(type_v, hparams.n_embd_v_gqa_max()) % 16 != 0) {
+        LLAMA_LOG_WARN("%s: the rows of K and V do not fit the kernels, no store\n", __func__);
+        return 0;
+    }
+    const uint32_t n_blocks = std::max<uint32_t>(n_env, llama_kv_slots::n_tokens_max*hparams.indexer_top_k/kpool); // each token can read other blocks
+    const uint32_t n_rows   = kpool*n_blocks + kv_slots_ring();
+    return n_rows < kv_size ? n_rows : 0;
+}
+
 llama_memory_hybrid_idx::llama_memory_hybrid_idx(
         const llama_model & model,
                      bool   no_alloc,
@@ -88,7 +117,8 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
         type_k, type_v, v_trans, kv_size, n_swa, swa_type,
         type_r, type_s, rs_size,
         n_seq_max, n_rs_seq, rs_replay, offload, unified,
-        filter_attn, filter_recr),
+        filter_attn, filter_recr,
+        filter_idx == nullptr ? 0 : kv_slots_rows(model.hparams, type_k, type_v, v_trans, kv_size, n_seq_max, n_ubatch)),
     hparams_idx(model.hparams),
     mem_idx(filter_idx == nullptr ? nullptr : [&] {
         // MQA with a single key head of indexer_head_size, as llama_kv_cache_dsa shapes its own
@@ -397,7 +427,13 @@ void llama_memory_hybrid_idx::state_drop(llama_seq_id seq_id) {
 //
 
 void llama_memory_hybrid_idx::kpool_pack_init(uint32_t n_ubatch, bool no_alloc) {
+    // the constructor has made the tensors for the layouts, see kpool_pack_layout and kv_slots_rows
+    auto * attn = get_mem_attn();
+    const uint32_t n_rows_kv = attn->get_layer_ids().empty() ? attn->get_size() : attn->get_k_storage(attn->get_layer_ids()[0])->ne[1];
+    const bool     store     = n_rows_kv < attn->get_size();
+
     if (!mem_idx || mem_idx->get_layer_ids().empty()) {
+        GGML_ASSERT(!store);
         return;
     }
     const ggml_tensor * k  = mem_idx->get_k_storage(mem_idx->get_layer_ids()[0]);
@@ -405,9 +441,9 @@ void llama_memory_hybrid_idx::kpool_pack_init(uint32_t n_ubatch, bool no_alloc) 
     const uint32_t size    = mem_idx->get_size();
     const kpool_pack_layout lay(hparams_idx, k->type, size, mem_idx->get_n_seq_max(), n_ubatch);
     if (lay.n_ring == 0) {
+        GGML_ASSERT(!store);
         return;
     }
-    // the constructor has made the tensors for it
     GGML_ASSERT(mem_idx->get_n_stream() == 1 && k->ne[1] == (int64_t) lay.n_rows && k->nb[1] == 2*lay.row_key);
 
     pack.n_ring = lay.n_ring;
@@ -417,27 +453,16 @@ void llama_memory_hybrid_idx::kpool_pack_init(uint32_t n_ubatch, bool no_alloc) 
     LLAMA_LOG_WARN("%s: TIGWELD_KPOOL_PACK = 1: %u raw index keys, %u + %u pooled keys, %.2f MiB per layer\n", __func__,
             pack.n_ring, pack.n_pad, size/kpool, ggml_nbytes(k)/1024.0/1024.0);
 
-    static const bool one = [] {
-        const char * env = getenv("TIGWELD_QSA_ONE");
-        return env != nullptr && atoi(env) != 0;
-    }();
-    if (one) {
+    if (env_int("TIGWELD_QSA_ONE", 0) != 0) {
         pack.one = true;
         mem_idx->set_full_views();
-        get_mem_attn()->set_full_views();
+        attn->set_full_views();
         LLAMA_LOG_WARN("%s: TIGWELD_QSA_ONE = 1\n", __func__);
-
-        // TIGWELD_KV_SLOTS=n: the number of blocks per layer, TIGWELD_KV_RING: the number of cells behind them
-        const auto env_int = [](const char * name, int def) {
-            const char * env = getenv(name);
-            return env != nullptr ? atoi(env) : def;
-        };
-        const int n_cache   = env_int("TIGWELD_KV_SLOTS", 0);
-        const int n_last    = GGML_PAD(env_int("TIGWELD_KV_RING", 1024), 256);
-        const int n_cache_0 = llama_kv_slots::n_tokens_max*hparams_idx.indexer_top_k/kpool; // each token can read other blocks
-        if (n_cache > 0) {
-            get_mem_attn()->slots_init(kpool, std::max(n_cache, n_cache_0), n_last, no_alloc);
-        }
+    }
+    if (store) {
+        GGML_ASSERT(pack.one);
+        const uint32_t n_last = kv_slots_ring();
+        attn->slots_init(kpool, (n_rows_kv - n_last)/kpool, n_last, no_alloc);
     }
 }
 

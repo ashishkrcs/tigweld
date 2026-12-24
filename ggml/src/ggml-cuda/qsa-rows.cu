@@ -1,5 +1,6 @@
 #include "fusion.cuh"
 #include "kv-slots.cuh"
+#include "kv-stage.cuh"
 #include "pp.cuh"
 #include "qsa-rows.cuh"
 #include "qsa-select.cuh"
@@ -226,5 +227,61 @@ void ggml_cuda_op_kv_slots(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     GGML_ASSERT((uintptr_t) a.dst % 16 == 0);
 
     ks_launch(a, ctx.stream());
+    CUDA_CHECK(cudaGetLastError());
+}
+
+// ggml_internal_kv_stage, see ggml_compute_forward_internal_kv_stage
+
+bool ggml_cuda_kv_stage_supported(const ggml_tensor * op) {
+    for (int i = 0; i < 8; ++i) {
+        if (op->src[i] == nullptr) {
+            return false;
+        }
+    }
+    const ggml_tensor * rows  = op->src[0];
+    const ggml_tensor * cells = op->src[1];
+    const ggml_tensor * tab   = op->src[2];
+    const ggml_tensor * work  = op->src[7];
+
+    const kv_slots_params p = kv_slots_get_params(op);
+
+    bool res = op->type == GGML_TYPE_I32 && ggml_is_matrix(op) && ggml_is_contiguous(op) && op->ne[0] % QR_MEMBERS == 0 && ggml_are_same_shape(rows, op) &&
+        cells->type == GGML_TYPE_I32 && ggml_is_vector(cells) && ggml_is_contiguous(cells) &&
+        tab->type  == GGML_TYPE_I32 && ggml_is_vector(tab)  && ggml_is_contiguous(tab) &&
+        work->type == GGML_TYPE_I32 && ggml_is_vector(work) && ggml_is_contiguous(work) && work->ne[0] > KT_HEAD &&
+        p.kpool == QR_MEMBERS && p.n_ring % QR_MEMBERS == 0;
+    for (int i = 0; i < 2; ++i) {
+        const ggml_tensor * store = op->src[3 + i];
+        const ggml_tensor * stage = op->src[5 + i];
+        res = res && ggml_is_matrix(store) && ggml_is_matrix(stage) && store->type == stage->type && store->ne[0] == stage->ne[0] && store->nb[1] == stage->nb[1] &&
+            stage->nb[1] % KS_WORD == 0 && stage->ne[1] <= (work->ne[0] - KT_HEAD)*QR_MEMBERS;
+    }
+    return res;
+}
+
+void ggml_cuda_op_kv_stage(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const kv_slots_params p = kv_slots_get_params(dst);
+
+    kt_args a = {};
+    a.k.rows  = (const int32_t *) dst->data;
+    a.k.cells = (const int32_t *) dst->src[1]->data;
+    a.k.tab   = (int32_t *) dst->src[2]->data;
+    for (int i = 0; i < 2; ++i) {
+        a.store[i]   = (char *) dst->src[3 + i]->data;
+        a.k.dev[i]   = (char *) dst->src[5 + i]->data;
+        a.k.host[i]  = p.host[i];
+        a.k.words[i] = dst->src[5 + i]->nb[1]/KS_WORD;
+        GGML_ASSERT((uintptr_t) a.store[i] % KS_WORD == 0 && (uintptr_t) a.k.dev[i] % KS_WORD == 0 && (uintptr_t) a.k.host[i] % KS_WORD == 0);
+    }
+    a.k.n_tokens = dst->src[1]->ne[0];
+    a.k.n_res    = dst->ne[0];
+    a.k.n_blocks = dst->src[7]->ne[0] - KT_HEAD;
+    a.k.n_cache  = p.n_cache;
+    a.k.n_ring   = p.n_ring;
+    a.work       = (int *) dst->src[7]->data;
+    a.n_lists    = dst->ne[1];
+    GGML_ASSERT(dst->src[0]->data == dst->data);
+
+    kt_launch(a, ggml_cuda_info().devices[ctx.device].nsm, ctx.stream());
     CUDA_CHECK(cudaGetLastError());
 }

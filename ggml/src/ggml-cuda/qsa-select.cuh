@@ -31,5 +31,10 @@ bool ggml_cuda_kv_slots_supported(const ggml_tensor * op);
 
 void ggml_cuda_op_kv_slots(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
+// ggml_internal_kv_stage: the listed rows of K and V from host memory to a tensor with one row per cell
+bool ggml_cuda_kv_stage_supported(const ggml_tensor * op);
+
+void ggml_cuda_op_kv_stage(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+
 // the row lists and their mask with one run of the kernels, returns the number of nodes to skip
 int ggml_cuda_try_fuse_qsa_rows(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i);

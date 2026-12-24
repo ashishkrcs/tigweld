@@ -797,6 +797,9 @@ llama_context::~llama_context() {
         sched_sync_family();
         for (llama_kv_cache * kv : kv_caches_lent()) {
             cache->elastic_remove(kv);
+            if (kv->get_slots() && kv->get_slots()->get_stage_own()) {
+                cache->elastic_remove(kv->get_slots()->get_stage().get());
+            }
         }
     }
 
@@ -1246,27 +1249,46 @@ void llama_context::sched_reserve() {
 
     if (sched_created) {
         for (llama_kv_cache * kv : kv_caches_lent()) {
-            if (kv->get_slots()) {
-                kv->get_slots()->set_sync([this] {
+            if (llama_kv_slots * slots = kv->get_slots()) {
+                slots->set_sync([this] {
                     sched_sync_family();
                     ggml_backend_sched_synchronize(sched.get());
                 });
+                // the contexts that share the compute buffers compute one after the other, so they can share the stage too
+                std::shared_ptr<llama_kv_slots::stage> stage;
+                if (sched_child && moe_cache_lent() == ctx_parent->moe_cache_lent()) {
+                    for (llama_kv_cache * kv_parent : ctx_parent->kv_caches_lent()) {
+                        if (kv_parent->get_slots()) {
+                            stage = kv_parent->get_slots()->get_stage();
+                        }
+                    }
+                }
+                slots->stage_init(stage);
             }
         }
     }
 
     // the MoE cache keeps experts in the free cells
     if (llama_moe_cache * cache = moe_cache_lent(); sched_created && cache && cache->elastic() >= 3 && !model.no_alloc() && !cparams.training) {
+        const auto use = [this, cache](const void * owner, uint32_t n, bool shrink) {
+            sched_sync_family();
+            if (sched_child) {
+                ggml_backend_sched_synchronize(sched.get());
+            }
+            cache->elastic_use(owner, n, shrink);
+        };
         for (llama_kv_cache * kv : kv_caches_lent()) {
-            const auto use = [this, cache, kv](uint32_t n, bool shrink) {
-                sched_sync_family();
-                if (sched_child) {
-                    ggml_backend_sched_synchronize(sched.get());
-                }
-                cache->elastic_use(kv, n, shrink);
-            };
-            for (const auto & t : kv->lend_cells(use)) {
+            for (const auto & t : kv->lend_cells([use, kv](uint32_t n, bool shrink) { use(kv, n, shrink); })) {
                 cache->elastic_add(kv, t.tensor, t.fixed, t.row);
+            }
+            if (llama_kv_slots * slots = kv->get_slots()) {
+                const llama_kv_slots::stage * stage = slots->get_stage().get();
+                if (slots->get_stage_own()) {
+                    for (ggml_tensor * t : stage->kv) {
+                        cache->elastic_add(stage, t, 0, t->nb[1]);
+                    }
+                }
+                slots->set_stage_use([use, stage](uint32_t n) { use(stage, n, true); });
             }
         }
     }
@@ -2655,45 +2677,86 @@ static void qsa_trace(ggml_backend_sched_t sched, ggml_cgraph * gf, const llama_
     fflush(text);
 }
 
-// debug: compares the rows that the QSA layers read from the K/V store with the cells in host memory, see TIGWELD_KV_SLOTS_CHECK and llama_kv_slots
+// debug: compares the rows that the QSA layers read from the K/V store or the stage with the cells in host memory, see TIGWELD_KV_SLOTS_CHECK and llama_kv_slots
 static void kv_slots_check(ggml_backend_sched_t sched, ggml_cgraph * gf) {
-    static int64_t n_rows = 0, n_bad = 0, n_graphs = 0;
-    const int64_t  n_rows_0 = n_rows;
+    static int64_t n_rows = 0, n_store = 0, n_bad = 0, n_graphs[2] = {};
 
-    ggml_backend_sched_synchronize(sched);
-
-    static const std::string prefix = "indexer_slot_rows-";
-
+    std::vector<const ggml_tensor *> nodes;
     for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
         const ggml_tensor * t = ggml_graph_node(gf, i);
-        if (strncmp(t->name, prefix.c_str(), prefix.size()) != 0) {
-            continue;
+        if (strncmp(t->name, "indexer_slot_rows-", 18) == 0 || strncmp(t->name, "indexer_stage_rows-", 19) == 0) {
+            nodes.push_back(t);
         }
+    }
+    if (nodes.empty()) {
+        return;
+    }
+    ggml_backend_sched_synchronize(sched);
+
+    const auto get = [](const ggml_tensor * t) {
+        std::vector<int32_t> res(ggml_nelements(t));
+        ggml_backend_tensor_get(t, res.data(), 0, ggml_nbytes(t));
+        return res;
+    };
+
+    for (const ggml_tensor * t : nodes) {
+        const bool is_stage = strncmp(t->name, "indexer_stage_rows-", 19) == 0;
+
+        int32_t p[4]; // n_top, n_cache, n_ring, kpool
         const char * host[2];
+        memcpy(p,    (const char *) t->op_params + GGML_MAX_OP_PARAMS - sizeof(host) - sizeof(p), sizeof(p));
         memcpy(host, (const char *) t->op_params + GGML_MAX_OP_PARAMS - sizeof(host), sizeof(host));
 
-        std::vector<int32_t> cells(ggml_nelements(t));
-        std::vector<int32_t> rows (ggml_nelements(t));
-        ggml_backend_tensor_get(t->src[0], cells.data(), 0, ggml_nbytes(t));
-        ggml_backend_tensor_get(t,         rows .data(), 0, ggml_nbytes(t));
+        const auto lists = get(t->src[0]);
+        const auto cells = get(t->src[1]);
+        const auto tab   = get(t->src[2]);
+        const auto rows  = is_stage ? lists : get(t);
 
-        const int32_t row_max = *std::max_element(rows.begin(), rows.end());
+        const int64_t   n_blocks = (int64_t) tab.size() - llama_kv_slots::n_tab_head - 2*p[1];
+        const int32_t * slot_of  = tab.data() + llama_kv_slots::n_tab_head;
+        const int32_t * block_of = slot_of + n_blocks;
+
         for (int kv = 0; kv < 2; ++kv) {
-            const size_t nb = t->src[3 + kv]->nb[1];
-            std::vector<char> dev((row_max + 1)*nb);
-            ggml_backend_tensor_get(t->src[3 + kv], dev.data(), 0, dev.size());
-            for (size_t e = 0; e < cells.size(); ++e) {
-                if (cells[e] < 0 || rows[e] < 0) {
-                    n_bad += cells[e] != rows[e];
+            const ggml_tensor * store = t->src[3 + kv];
+            const size_t nb = store->nb[1];
+
+            std::vector<char> dev(ggml_nbytes(store));
+            ggml_backend_tensor_get(store, dev.data(), 0, dev.size());
+
+            // the blocks of the table and the ring
+            for (int64_t s = 0; s < p[1]; ++s) {
+                if (block_of[s] >= 0) {
+                    ++n_store;
+                    n_bad += slot_of[block_of[s]] != s || memcmp(dev.data() + s*p[3]*nb, host[kv] + (size_t) block_of[s]*p[3]*nb, p[3]*nb) != 0;
+                }
+            }
+            for (int32_t c = tab[4]; c <= cells.back(); ++c) {
+                ++n_store;
+                n_bad += memcmp(dev.data() + ((size_t) p[1]*p[3] + c % p[2])*nb, host[kv] + c*nb, nb) != 0;
+            }
+
+            // the rows of the lists. the stage has those of the last layer
+            if (is_stage) {
+                if (t != nodes.back()) {
+                    continue;
+                }
+                store = t->src[5 + kv];
+                dev.resize((cells.back() + 1)*nb);
+                ggml_backend_tensor_get(store, dev.data(), 0, dev.size());
+            }
+            for (size_t e = 0; e < lists.size(); ++e) {
+                if (lists[e] < 0 || rows[e] < 0) {
+                    n_bad += lists[e] != rows[e];
                     continue;
                 }
                 ++n_rows;
-                n_bad += memcmp(dev.data() + rows[e]*nb, host[kv] + cells[e]*nb, nb) != 0;
+                n_bad += memcmp(dev.data() + rows[e]*nb, host[kv] + lists[e]*nb, nb) != 0;
             }
         }
-    }
-    if (n_rows > n_rows_0 && ++n_graphs % 100 == 0) {
-        LLAMA_LOG_WARN("%s: %lld graphs, %lld rows, %lld wrong\n", __func__, (long long) n_graphs, (long long) n_rows, (long long) n_bad);
+        if (t == nodes.back() && ++n_graphs[is_stage] % (is_stage ? 10 : 100) == 0) {
+            LLAMA_LOG_WARN("%s: %lld graphs with the store, %lld with the stage, %lld rows of lists, %lld blocks and rows of the store, %lld wrong\n", __func__,
+                    (long long) n_graphs[0], (long long) n_graphs[1], (long long) n_rows, (long long) n_store, (long long) n_bad);
+        }
     }
 }
 

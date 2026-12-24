@@ -12680,6 +12680,67 @@ static void ggml_compute_forward_internal_kv_slots(
     }
 }
 
+// the rows of all cells of the lists go from host memory to the stage: K and V with one row per cell, which the layers of a graph use in turn
+// the graph has written the rows of the new tokens to the stage, they go to host memory and the last ones to the ring of the store (see ggml_internal_kv_slots)
+//
+// in place on the lists. src: rows I32 [n_res, n_lists] (blocks of kpool cells, then single cells after the first new block, -1: none), cells I32 [n_tokens],
+//      tab, K and V of the store, K and V of the stage [n_embd, n_cells], work I32 [16 + n_blocks]
+// params: as ggml_internal_kv_slots
+static void ggml_compute_forward_internal_kv_stage(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    if (params->ith != 0) {
+        return;
+    }
+    const ggml_tensor * rows  = dst->src[0];
+    const ggml_tensor * cells = dst->src[1];
+
+    struct { int32_t n_top, n_cache, n_ring, kpool; char * host[2]; } p;
+    memcpy(&p, &dst->op_params[GGML_INTERNAL_OP_PARAMS], sizeof(p));
+
+    const int64_t n_tokens = cells->ne[0];
+    const int32_t c0       = ((const int32_t *) cells->data)[0];
+    const int32_t c1       = ((const int32_t *) cells->data)[n_tokens - 1] + 1;
+
+    GGML_ASSERT(rows->type == GGML_TYPE_I32 && rows->data == dst->data && c1 - c0 == n_tokens && c1 > p.n_ring);
+
+    int32_t * head = (int32_t *) dst->src[2]->data;
+    head[4] = MAX(head[4], GGML_PAD(c1 - p.n_ring, p.kpool));
+
+    // the marks of the blocks
+    int32_t *     mark     = (int32_t *) dst->src[7]->data + 16;
+    const int64_t n_blocks = dst->src[7]->ne[0] - 16;
+    memset(mark, 0, n_blocks*sizeof(int32_t));
+    if (c0 % p.kpool != 0) {
+        mark[c0/p.kpool] = 1;
+    }
+    for (int64_t g = 0; g < rows->ne[1]; ++g) {
+        const int32_t * list = (const int32_t *) ((const char *) rows->data + g*rows->nb[1]);
+        for (int64_t e = 0; e < rows->ne[0]; e += p.kpool) {
+            if (list[e] >= 0 && list[e] < c0) {
+                mark[list[e]/p.kpool] = 1;
+            }
+        }
+    }
+
+    for (int kv = 0; kv < 2; ++kv) {
+        const ggml_tensor * store = dst->src[3 + kv];
+        const ggml_tensor * stage = dst->src[5 + kv];
+        const size_t nb = stage->nb[1];
+
+        memcpy(p.host[kv] + c0*nb, (const char *) stage->data + c0*nb, n_tokens*nb);
+        for (int64_t c = MAX(c0, c1 - p.n_ring); c < c1; ++c) {
+            memcpy((char *) store->data + ((int64_t) p.kpool*p.n_cache + c % p.n_ring)*nb, (const char *) stage->data + c*nb, nb);
+        }
+        for (int64_t b = 0; b < n_blocks; ++b) {
+            if (mark[b] != 0) {
+                const int64_t c = b*p.kpool;
+                memcpy((char *) stage->data + c*nb, p.host[kv] + c*nb, (MIN(c + p.kpool, c0) - c)*nb);
+            }
+        }
+    }
+}
+
 typedef void (*ggml_internal_op_fun)(const ggml_compute_params * params, ggml_tensor * dst);
 
 static const struct {
@@ -12690,6 +12751,7 @@ static const struct {
     { "ggml_internal_top_k_rows", ggml_compute_forward_top_k_rows     },
     { "ggml_internal_qsa_rows",   ggml_compute_forward_internal_qsa_rows },
     { "ggml_internal_kv_slots",   ggml_compute_forward_internal_kv_slots },
+    { "ggml_internal_kv_stage",   ggml_compute_forward_internal_kv_stage },
 };
 
 static ggml_internal_op_fun ggml_internal_op_find(const char * id) {
