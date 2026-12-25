@@ -1915,7 +1915,8 @@ void llama_model_qwen4exp::prefetch_tokens(const llama_token * tokens, int32_t n
 
     {
         std::lock_guard<std::mutex> lock(ahead_mutex);
-        ahead_rows = idx;
+        ahead_rows[1] = std::move(ahead_rows[0]);
+        ahead_rows[0] = idx;
     }
 
     // TIGWELD_PLE_AHEAD=2
@@ -2019,7 +2020,7 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
         bool prefetch = model.can_prefetch.count(ple);
         if (const auto * m = dynamic_cast<const llama_model_qwen4exp *>(&model); prefetch && m != nullptr) {
             std::lock_guard<std::mutex> lock(m->ahead_mutex);
-            prefetch = m->ahead_rows != idx;
+            prefetch = m->ahead_rows[0] != idx && m->ahead_rows[1] != idx;
         }
         if (prefetch) {
             llama_prefetch_rows(ple, todo.data(), todo.size());

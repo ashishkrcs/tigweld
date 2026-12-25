@@ -17,6 +17,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
+#include <vector>
 
 // TIGWELD_PP_LOG=1: print at the end how often each part ran
 struct pp_counts {
@@ -57,22 +58,30 @@ bool ggml_cuda_pp_enabled(const ggml_cuda_pp_part part, const int64_t n_tokens) 
 // matmuls
 //
 
-template <int nrg, int ncg, int wr, int wc, int split_k>
+template <int wr, int wc, int split_k, bool packed>
 static void pp_mm_launch_t(const uint8_t * x, const uint8_t * y, float * dst, const pp_mm_dims & d, cudaStream_t stream) {
+    constexpr int nrg = 8;
+    constexpr int ncg = 8;
     const dim3   grid((d.cols + ncg*8*wc - 1)/(ncg*8*wc), d.rows/(nrg*8*wr));
     const dim3   block(32, wr*wc*split_k);
     const size_t smem = (split_k - 1)*wr*wc*ncg*32*sizeof(float2);
-    pp_mm_q8_kernel<nrg, ncg, wr, wc, split_k, 1, 2><<<grid, block, smem, stream>>>(x, y, dst, d.rs, d.k/64, pp_y_stride(d.cols), d.cols, d.ds);
+    pp_mm_q8_kernel<nrg, ncg, wr, wc, split_k, 1, 2, packed><<<grid, block, smem, stream>>>(x, y, dst, d.rs, d.k/64, pp_y_stride(d.cols), d.cols, d.ds);
 }
 
 // y: the quantized activations in the layout of pp_quantize_kernel
-static void pp_mm_launch(const uint8_t * x, const uint8_t * y, float * dst, const pp_mm_dims & d, cudaStream_t stream) {
+static void pp_mm_launch(ggml_backend_cuda_context & ctx, const uint8_t * x, const uint8_t * y, float * dst, const pp_mm_dims & d) {
+    cudaStream_t stream = ctx.stream();
     // few tiles do not fill the GPU, the warps then share the tiles along K
     const int64_t n_tiles = (d.cols + 63)/64*(d.rows/64);
-    if (n_tiles >= 1024 || d.k < 1024) {
-        pp_mm_launch_t<8, 8, 2, 4, 1>(x, y, dst, d, stream);
+    if (d.cols > 192 && n_tiles >= 64) {
+        // the copy of the weights takes less time than the kernel wins with them
+        ggml_cuda_pool_alloc<uint8_t> xp(ctx.pool(), pp_pk_size(d.k, d.rows));
+        pp_mm_pack_launch(x, xp.get(), d.rs, d.k, d.rows, stream);
+        pp_mm_launch_t<1, 2, 2, true>(xp.get(), y, dst, d, stream);
+    } else if (n_tiles >= 128 || d.k < 1024) {
+        pp_mm_launch_t<2, 2, 2, false>(x, y, dst, d, stream);
     } else {
-        pp_mm_launch_t<8, 8, 1, 1, 8>(x, y, dst, d, stream);
+        pp_mm_launch_t<1, 1, 8, false>(x, y, dst, d, stream);
     }
     CUDA_CHECK(cudaGetLastError());
 }
@@ -85,20 +94,24 @@ static bool pp_is_q8_matrix(const ggml_tensor * t) {
     return t->type == GGML_TYPE_Q8_0 && ggml_is_matrix(t) && ggml_is_contiguous(t) && (uintptr_t) t->data % 4 == 0 && t->ne[0] % 128 == 0;
 }
 
-bool ggml_cuda_pp_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
-    pp_mm_dims d;
+static bool pp_mul_mat_dims(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, pp_mm_dims & d) {
     d.k    = src0->ne[0];
     d.rows = src0->ne[1];
     d.cols = src1->ne[1];
     d.rs   = src0->nb[1];
     d.ds   = dst->nb[1]/sizeof(float);
-    if (!ggml_cuda_pp_enabled(GGML_CUDA_PP_MM, d.cols) || !pp_is_q8_matrix(src0) || d.rows % 128 != 0 || !pp_is_f32(src1) || !pp_is_f32(dst) ||
-            !ggml_is_matrix(src1) || !ggml_is_matrix(dst) || !ggml_cuda_is_aligned(src1, 16)) {
+    return ggml_cuda_pp_enabled(GGML_CUDA_PP_MM, d.cols) && pp_is_q8_matrix(src0) && d.rows % 128 == 0 && pp_is_f32(src1) && pp_is_f32(dst) &&
+            ggml_is_matrix(src1) && ggml_is_matrix(dst) && ggml_cuda_is_aligned(src1, 16);
+}
+
+bool ggml_cuda_pp_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+    pp_mm_dims d;
+    if (!pp_mul_mat_dims(src0, src1, dst, d)) {
         return false;
     }
     ggml_cuda_pool_alloc<uint8_t> y(ctx.pool(), pp_y_size(d.k, d.cols));
     pp_quantize_launch((const float *) src1->data, src1->nb[1]/sizeof(float), y.get(), d.k, d.cols, ctx.stream());
-    pp_mm_launch((const uint8_t *) src0->data, y.get(), (float *) dst->data, d, ctx.stream());
+    pp_mm_launch(ctx, (const uint8_t *) src0->data, y.get(), (float *) dst->data, d);
     g_pp_counts.add(GGML_CUDA_PP_MM);
     return true;
 }
@@ -672,7 +685,7 @@ static int pp_try_fuse_hc(ggml_backend_cuda_context & ctx, const ggml_cgraph * c
     d.cols = T;
     d.rs   = wd->nb[1];
     d.ds   = lo->nb[1]/sizeof(float);
-    pp_mm_launch((const uint8_t *) wd->data, y.get(), (float *) lo->data, d, stream);
+    pp_mm_launch(ctx, (const uint8_t *) wd->data, y.get(), (float *) lo->data, d);
 
     uint8_t * y_lo = y.get() + n_y;
     pp_hc_lo_kernel<<<(T + 7)/8, dim3(32, 16), 0, stream>>>((float *) lo->data, in.part, y_lo, d.ds, ys, ggml_get_op_params_f32(lo, 0), T);
@@ -755,7 +768,7 @@ static int pp_try_fuse_gated_norm(ggml_backend_cuda_context & ctx, const ggml_cg
     a.n_tokens = T;
     pp_gated_norm_kernel<<<dim3((T + 7)/8, a.n_heads), dim3(32, 8), 0, ctx.stream()>>>(a);
 
-    pp_mm_launch((const uint8_t *) wo->data, y.get(), (float *) dst->data, d, ctx.stream());
+    pp_mm_launch(ctx, (const uint8_t *) wo->data, y.get(), (float *) dst->data, d);
     g_pp_counts.add(GGML_CUDA_PP_NORM);
     return out - i;
 }
@@ -911,8 +924,46 @@ static int pp_try_fuse_moe(ggml_backend_cuda_context & ctx, const ggml_cgraph * 
     return out - i;
 }
 
+// matmuls in a row that read the same activations: they are quantized once
+static int pp_try_fuse_mm_group(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i) {
+    ggml_tensor * first = cgraph->nodes[i];
+    pp_mm_dims d;
+    if (!pp_mul_mat_dims(first->src[0], first->src[1], first, d)) {
+        return 0;
+    }
+    std::vector<ggml_tensor *> group = { first };
+    int last = i;
+    for (int j = i + 1; j < cgraph->n_nodes; ++j) {
+        ggml_tensor * t = cgraph->nodes[j];
+        if (ggml_cuda_is_view_or_noop(t)) {
+            continue;
+        }
+        if (t->op != GGML_OP_MUL_MAT || t->src[1] != first->src[1] || t->src[0]->op != GGML_OP_NONE || !pp_mul_mat_dims(t->src[0], t->src[1], t, d) ||
+                std::any_of(group.begin(), group.end(), [&](const ggml_tensor * o) { return ggml_cuda_tensors_overlap(o, t); })) {
+            break;
+        }
+        group.push_back(t);
+        last = j;
+    }
+    if (group.size() < 2) {
+        return 0;
+    }
+    const ggml_tensor * x = first->src[1];
+    ggml_cuda_pool_alloc<uint8_t> y(ctx.pool(), pp_y_size(x->ne[0], x->ne[1]));
+    pp_quantize_launch((const float *) x->data, x->nb[1]/sizeof(float), y.get(), x->ne[0], x->ne[1], ctx.stream());
+    for (ggml_tensor * t : group) {
+        pp_mul_mat_dims(t->src[0], x, t, d);
+        pp_mm_launch(ctx, (const uint8_t *) t->src[0]->data, y.get(), (float *) t->data, d);
+        g_pp_counts.add(GGML_CUDA_PP_MM);
+    }
+    return last - i;
+}
+
 int ggml_cuda_try_fuse_pp(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const int i) {
     const ggml_tensor * node = cgraph->nodes[i];
+    if (node->op == GGML_OP_MUL_MAT) {
+        return pp_try_fuse_mm_group(*cuda_ctx, cgraph, i);
+    }
     if (node->op == GGML_OP_MUL_MAT_ID) {
         return pp_try_fuse_moe(*cuda_ctx, cgraph, i);
     }

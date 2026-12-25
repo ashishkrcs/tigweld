@@ -2927,15 +2927,17 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         }
         // the training graphs use the compute buffer without this call
         cache->elastic_compute(arena.range.base != nullptr && !cparams.training ? &arena.range : nullptr, ubatch.n_tokens, sched_child);
-        if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && !sched_child && !cparams.training) {
-            cache->stream_begin(ubatch.n_tokens);
-        }
     }
 
+    // before stream_begin: a copy of more than a few rows waits for all the uploads that are in the queue
     if (draft_vocab && ubatch.token != nullptr && draft_vocab->has_new(ubatch.token, ubatch.n_tokens)) {
         // the graph before can still read the list, the other contexts have no graph now
         ggml_backend_sched_synchronize(sched.get());
         draft_vocab->see(ubatch.token, ubatch.n_tokens);
+    }
+
+    if (auto * cache = moe_cache_elastic(); cache != nullptr && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && !sched_child && !cparams.training) {
+        cache->stream_begin(ubatch.n_tokens);
     }
 
     // set the input data for the input tensors

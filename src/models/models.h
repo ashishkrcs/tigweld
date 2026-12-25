@@ -3237,7 +3237,7 @@ struct llama_model_qwen4exp : public llama_model_base {
 
     // the rows of the n-gram table that the last prefetch_tokens() has read
     mutable std::mutex           ahead_mutex;
-    mutable std::vector<int32_t> ahead_rows;
+    mutable std::array<std::vector<int32_t>, 2> ahead_rows; // of the last two requests, the newest first
 
     // if false, the derived model does not use the LM head and builds its own output
     virtual bool has_lm_head() const { return true; }

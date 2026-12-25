@@ -1552,6 +1552,7 @@ struct llama_moe_cache::impl {
         // a tensor of an item
         struct part {
             int32_t item;
+            int32_t ip;    // index in item::experts
             size_t  offs;
             size_t  size;
             int32_t after; // the last of the earlier items that use the same memory, -1 if there is none
@@ -1566,7 +1567,8 @@ struct llama_moe_cache::impl {
         ggml_backend_buffer_ptr buf_host;
         ggml_backend_event_ptr computed;
 
-        size_t  size   = 0;     // of the ring
+        const uint8_t * base = nullptr; // of the ring
+        size_t  size   = 0;
         bool    active = false; // the ring has streamed experts, its slots are dropped
         bool    pending = false;
         int32_t next   = 0;     // the first part that is not uploaded in this ubatch
@@ -2434,60 +2436,98 @@ struct llama_moe_cache::impl {
             return best;
         };
 
-        size_t offs = 0;
         size_t n_tensors = 0;
-        stream.item_of.assign(layers.size(), -1);
-        for (int32_t il = 0; il < n_layer_main && il < (int32_t) layers.size(); ++il) {
-            const layer & l = layers[il];
-            if (l.ig < 0 || groups[l.ig].stride == 0 || groups[l.ig].n_slots == 0) {
-                continue;
-            }
-            expert_stream::item it = {};
-            it.il    = il;
-            it.first = (int32_t) stream.parts.size();
-            size_t size = 0;
-            for (const ggml_tensor * w : l.experts) {
-                if (ggml_backend_buft_get_alloc_size(devices[0].buft, w) != ggml_nbytes(w)) {
-                    return "the experts need padding";
+        size_t n_late    = 0; // bytes that can only be uploaded when the item before is done, the device waits for them
+        // order: the tensors of each layer are uploaded in this order
+        const auto place = [&](const std::vector<int32_t> & order) -> const char * {
+            size_t offs = 0;
+            n_tensors = 0;
+            n_late    = 0;
+            stream.items.clear();
+            stream.parts.clear();
+            stream.item_of.assign(layers.size(), -1);
+            for (int32_t il = 0; il < n_layer_main && il < (int32_t) layers.size(); ++il) {
+                const layer & l = layers[il];
+                if (l.ig < 0 || groups[l.ig].stride == 0 || groups[l.ig].n_slots == 0) {
+                    continue;
                 }
-                size += GGML_PAD(ggml_nbytes(w), alignment);
-            }
-            if (size > stream.size) {
-                return "the cache is smaller than a layer";
-            }
-            if (offs + size > stream.size) {
-                offs = 0;
-            }
-            const int32_t i = (int32_t) stream.items.size();
-            for (const ggml_tensor * w : l.experts) {
-                expert_stream::part p = {};
-                p.item = i;
-                p.size = GGML_PAD(ggml_nbytes(w), alignment);
-                p.offs = by_tensor ? find_offs(i, p.size) : offs;
-                if (p.offs == SIZE_MAX) {
-                    return "the tensors of a layer do not fit in the cache";
+                expert_stream::item it = {};
+                it.il    = il;
+                it.first = (int32_t) stream.parts.size();
+                size_t size = 0;
+                for (const ggml_tensor * w : l.experts) {
+                    if (ggml_backend_buft_get_alloc_size(devices[0].buft, w) != ggml_nbytes(w)) {
+                        return "the experts need padding";
+                    }
+                    size += GGML_PAD(ggml_nbytes(w), alignment);
                 }
-                p.after = find_after(p.offs, p.size);
-                offs   += p.size;
-                stream.parts.push_back(p);
-            }
-            if (!by_tensor) {
-                int32_t after = -1;
+                if (size > stream.size) {
+                    return "the cache is smaller than a layer";
+                }
+                if (offs + size > stream.size) {
+                    offs = 0;
+                }
+                const int32_t i = (int32_t) stream.items.size();
+                for (const int32_t ip : order) {
+                    if (ip >= (int32_t) l.experts.size()) {
+                        continue;
+                    }
+                    expert_stream::part p = {};
+                    p.item = i;
+                    p.ip   = ip;
+                    p.size = GGML_PAD(ggml_nbytes(l.experts[ip]), alignment);
+                    p.offs = by_tensor ? find_offs(i, p.size) : offs;
+                    if (p.offs == SIZE_MAX) {
+                        return "the tensors of a layer do not fit in the cache";
+                    }
+                    p.after = find_after(p.offs, p.size);
+                    offs   += p.size;
+                    stream.parts.push_back(p);
+                }
+                if (!by_tensor) {
+                    int32_t after = -1;
+                    for (size_t j = it.first; j < stream.parts.size(); ++j) {
+                        after = std::max(after, stream.parts[j].after);
+                    }
+                    for (size_t j = it.first; j < stream.parts.size(); ++j) {
+                        stream.parts[j].after = after;
+                    }
+                }
+                bool late = false;
                 for (size_t j = it.first; j < stream.parts.size(); ++j) {
-                    after = std::max(after, stream.parts[j].after);
+                    late = late || (i > 0 && stream.parts[j].after == i - 1);
+                    n_late += late ? stream.parts[j].size : 0;
                 }
-                for (size_t j = it.first; j < stream.parts.size(); ++j) {
-                    stream.parts[j].after = after;
-                }
+                n_tensors += l.experts.size();
+                stream.item_of[il] = i;
+                stream.items.push_back(std::move(it));
             }
-            n_tensors += l.experts.size();
-            stream.item_of[il] = i;
-            stream.items.push_back(std::move(it));
+            return stream.items.empty() ? "no layer is in a pool" : nullptr;
+        };
+
+        size_t n_max = 0;
+        for (const layer & l : layers) {
+            n_max = std::max(n_max, l.experts.size());
         }
-        if (stream.items.empty()) {
-            return "no layer is in a pool";
+        std::vector<int32_t> order(n_max);
+        std::iota(order.begin(), order.end(), 0);
+        std::vector<int32_t> best = order;
+        // TIGWELD_RING_ORDER=1: the order with the fewest bytes that the device waits for
+        static const bool any_order = getenv("TIGWELD_RING_ORDER") != nullptr && atoi(getenv("TIGWELD_RING_ORDER")) != 0;
+        if (by_tensor && any_order && n_max <= 4) {
+            size_t n_best = SIZE_MAX;
+            do {
+                if (place(order) == nullptr && n_late < n_best) {
+                    n_best = n_late;
+                    best   = order;
+                }
+            } while (std::next_permutation(order.begin(), order.end()));
+        }
+        if (const char * err = place(best)) {
+            return err;
         }
 
+        stream.base     = base;
         stream.ctx      = init_ctx(n_tensors);
         stream.ctx_host = init_ctx(stream.items.size());
         int32_t n_serial = 0;
@@ -2495,7 +2535,7 @@ struct llama_moe_cache::impl {
             auto & it = stream.items[i];
             bool serial = false;
             for (const ggml_tensor * w : layers[it.il].experts) {
-                const auto & p = stream.parts[it.first + it.experts.size()];
+                const auto & p = *std::find_if(stream.parts.begin() + it.first, stream.parts.end(), [&](const auto & o) { return o.ip == (int32_t) it.experts.size(); });
                 ggml_tensor * t = ggml_new_tensor(stream.ctx.get(), w->type, GGML_MAX_DIMS, w->ne);
                 ggml_format_name(t, "moe_stream.%s", w->name);
                 t->buffer = devices[0].buf.get();
@@ -2536,8 +2576,8 @@ struct llama_moe_cache::impl {
                 n_unpinned += !pins.has(w) && ggml_backend_buffer_get_type(w->buffer) != ggml_backend_dev_host_buffer_type(dev);
             }
         }
-        LLAMA_LOG_INFO("llama_moe_cache: ubatches of more than %d tokens stream the experts of %zu layers through %.2f MiB, %d layers wait for the one before, %zu tensors are not pinned\n",
-            (int) max_lookup(), stream.items.size(), stream.size/1024.0/1024.0, n_serial, n_unpinned);
+        LLAMA_LOG_INFO("llama_moe_cache: ubatches of more than %d tokens stream the experts of %zu layers through %.2f MiB, %d layers wait for the one before (%.1f MiB), %zu tensors are not pinned\n",
+            (int) max_lookup(), stream.items.size(), stream.size/1024.0/1024.0, n_serial, n_late/1024.0/1024.0, n_unpinned);
         return nullptr;
     }
 
@@ -2550,7 +2590,7 @@ struct llama_moe_cache::impl {
     void stream_start(int32_t k) {
         if (!stream.active) {
             ahead_finish();
-            const uint8_t * lo = (const uint8_t *) stream.items[0].experts[0]->data;
+            const uint8_t * lo = stream.base;
             const uint8_t * hi = lo + stream.size;
             for (size_t ig = 0; ig < groups.size(); ++ig) {
                 group & g = groups[ig];
@@ -2601,11 +2641,10 @@ struct llama_moe_cache::impl {
                 waited = true;
             }
             // whole tensors: hundreds of small copies per layer take longer than the bytes that the cached experts would save
-            const size_t ip = stream.next - it.first;
-            const ggml_tensor * w = layers[it.il].experts[ip];
-            ggml_backend_tensor_set_async(side, it.experts[ip], w->data, 0, ggml_nbytes(w));
+            const ggml_tensor * w = layers[it.il].experts[p.ip];
+            ggml_backend_tensor_set_async(side, it.experts[p.ip], w->data, 0, ggml_nbytes(w));
             stream.bytes_up += ggml_nbytes(w);
-            if (ip + 1 == it.experts.size()) {
+            if (stream.next - it.first + 1 == (int32_t) it.experts.size()) {
                 ggml_backend_event_record(it.uploaded.get(), side);
             }
             stream.pending = true;
