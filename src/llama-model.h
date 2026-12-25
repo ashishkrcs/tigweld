@@ -1,6 +1,7 @@
 #pragma once
 
 #include "llama.h"
+#include "llama-ffn-split.h"
 #include "llama-arch.h"
 #include "llama-graph.h"
 #include "llama-hparams.h"
@@ -985,6 +986,8 @@ struct llama_model {
     std::vector<int32_t> target_layer_ids;
 
     std::vector<llama_layer> layers;
+
+    std::unique_ptr<llama_ffn_split> ffn_split;
 
     //Dense linear projections for SentenceTransformers models like embeddinggemma
     // For Sentence Transformers models structure see

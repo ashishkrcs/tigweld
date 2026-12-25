@@ -2222,6 +2222,10 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     load_tensors_hadamard();
 
+    if (arch == LLM_ARCH_MUSE_GLIMMER) {
+        ffn_split = llama_ffn_split::create(*this);
+    }
+
     return true;
 }
 

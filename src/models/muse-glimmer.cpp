@@ -143,12 +143,16 @@ llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
         cb(cur, "ffn_norm", il);
 
         // SwiGLU dense FFN
-        cur = build_ffn(cur,
-                model.layers[il].ffn_up,   NULL,
-                model.layers[il].ffn_gate, NULL,
-                model.layers[il].ffn_down, NULL,
-                NULL,
-                LLM_FFN_SILU, LLM_FFN_PAR, il);
+        if (model.ffn_split) {
+            cur = model.ffn_split->build(*this, cur, il);
+        } else {
+            cur = build_ffn(cur,
+                    model.layers[il].ffn_up,   NULL,
+                    model.layers[il].ffn_gate, NULL,
+                    model.layers[il].ffn_down, NULL,
+                    NULL,
+                    LLM_FFN_SILU, LLM_FFN_PAR, il);
+        }
         cb(cur, "ffn_out", il);
 
         cur = ggml_rms_norm(ctx0, cur, post_norm_eps);
