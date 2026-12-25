@@ -87,36 +87,44 @@ std::unique_ptr<llama_ffn_split> llama_ffn_split::create(const llama_model & mod
         const int64_t n_cpu = steps[il]*STEP;
         const int64_t n_dev = n_ff - n_cpu;
         ggml_backend_dev_t dev = model.dev_layer(il);
-        ggml_backend_buffer_type_t buft_dev  = ggml_backend_dev_buffer_type(dev);
-        ggml_backend_buffer_type_t buft_host = ggml_backend_dev_host_buffer_type(dev);
 
-        const auto make = [&](part & p, ggml_backend_buffer_type_t buft, int64_t first, int64_t n, const char * suffix) {
-            ggml_init_params params = { 3*ggml_tensor_overhead(), nullptr, true };
-            ggml_context * ctx = ggml_init(params);
-            res->ctxs.emplace_back(ctx);
+        ggml_init_params params = { 5*ggml_tensor_overhead(), nullptr, true };
+        ggml_context * ctx = ggml_init(params);
+        res->ctxs.emplace_back(ctx);
+        {
+            part & p = r.dev;
+            const int64_t n = n_dev;
             p.gate = ggml_new_tensor_2d(ctx, l.ffn_gate->type, l.ffn_gate->ne[0], n);
             p.up   = ggml_new_tensor_2d(ctx, l.ffn_up  ->type, l.ffn_up  ->ne[0], n);
             p.down = ggml_new_tensor_2d(ctx, l.ffn_down->type, n, l.ffn_down->ne[1]);
-            ggml_format_name(p.gate, "%s.%s", l.ffn_gate->name, suffix);
-            ggml_format_name(p.up,   "%s.%s", l.ffn_up  ->name, suffix);
-            ggml_format_name(p.down, "%s.%s", l.ffn_down->name, suffix);
-            ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
+            ggml_format_name(p.gate, "%s.dev", l.ffn_gate->name);
+            ggml_format_name(p.up,   "%s.dev", l.ffn_up  ->name);
+            ggml_format_name(p.down, "%s.dev", l.ffn_down->name);
+            ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, ggml_backend_dev_buffer_type(dev));
             if (buf == nullptr) {
                 throw std::runtime_error(format("%s: no memory for the FFN of layer %d", __func__, il));
             }
             ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
             res->bufs.emplace_back(buf);
-            ggml_backend_tensor_set(p.gate, (const char *) l.ffn_gate->data + first*l.ffn_gate->nb[1], 0, ggml_nbytes(p.gate));
-            ggml_backend_tensor_set(p.up,   (const char *) l.ffn_up  ->data + first*l.ffn_up  ->nb[1], 0, ggml_nbytes(p.up));
+            ggml_backend_tensor_set(p.gate, l.ffn_gate->data, 0, ggml_nbytes(p.gate));
+            ggml_backend_tensor_set(p.up,   l.ffn_up  ->data, 0, ggml_nbytes(p.up));
             std::vector<char> tmp(ggml_nbytes(p.down));
             for (int64_t i = 0; i < p.down->ne[1]; ++i) {
-                memcpy(tmp.data() + i*p.down->nb[1], (const char *) l.ffn_down->data + i*l.ffn_down->nb[1] + ggml_row_size(l.ffn_down->type, first), p.down->nb[1]);
+                memcpy(tmp.data() + i*p.down->nb[1], (const char *) l.ffn_down->data + i*l.ffn_down->nb[1], p.down->nb[1]);
             }
             ggml_backend_tensor_set(p.down, tmp.data(), 0, tmp.size());
-        };
-        make(r.dev, buft_dev, 0, n_dev, "dev");
+        }
         if (n_cpu > 0) {
-            make(r.host, buft_host ? buft_host : ggml_backend_cpu_buffer_type(), n_dev, n_cpu, "host");
+            // no copies: the pages of a mapped file stay free for others
+            const auto rows = [&](ggml_tensor * t) {
+                ggml_tensor * v = ggml_view_2d(ctx, t, t->ne[0], n_cpu, t->nb[1], n_dev*t->nb[1]);
+                ggml_format_name(v, "%s.host", t->name);
+                ggml_backend_view_init(v);
+                return v;
+            };
+            r.host.gate = rows(l.ffn_gate);
+            r.host.up   = rows(l.ffn_up);
+            r.host.down = l.ffn_down;
             r.cpu.reset(ggml_cpu_ffn_new(l.ffn_gate, l.ffn_up, l.ffn_down, n_dev, n_cpu, res->work.get()));
             if (!r.cpu) {
                 throw std::runtime_error(format("%s: no memory for the packed FFN of layer %d", __func__, il));
@@ -133,38 +141,42 @@ std::unique_ptr<llama_ffn_split> llama_ffn_split::create(const llama_model & mod
 ggml_tensor * llama_ffn_split::build(const llm_graph_context & g, ggml_tensor * cur, int il) const {
     const layer & l = layers[il];
 
-    const auto ffn = [&](const part & p) {
+    const auto act = [&](const part & p) {
         ggml_tensor * up = ggml_mul_mat(g.ctx0, p.up, cur);
         g.cb(up, "ffn_up", il);
         ggml_tensor * gate = ggml_mul_mat(g.ctx0, p.gate, cur);
         g.cb(gate, "ffn_gate", il);
         ggml_tensor * res = ggml_swiglu_split(g.ctx0, gate, up);
         g.cb(res, "ffn_swiglu", il);
-        res = ggml_mul_mat(g.ctx0, p.down, res);
-        g.cb(res, "ffn_down", il);
         // the order of the graph: gate, up
         ggml_build_forward_expand(g.gf, gate);
         ggml_build_forward_expand(g.gf, res);
         return std::make_pair(gate, res);
     };
+    const auto down = [&](ggml_tensor * w, ggml_tensor * x) {
+        ggml_tensor * res = ggml_mul_mat(g.ctx0, w, x);
+        g.cb(res, "ffn_down", il);
+        ggml_build_forward_expand(g.gf, res);
+        return res;
+    };
 
     ggml_build_forward_expand(g.gf, cur);
-    auto [first, res] = ffn(l.dev);
+    auto [first, x] = act(l.dev);
     if (!l.cpu) {
-        return res;
+        return down(l.dev.down, x);
+    }
+    if (cur->ne[1] > MAX_CPU_TOKENS) {
+        // the columns of a part of ffn_down are not contiguous in the file, so upload all of it
+        return down(l.host.down, ggml_concat(g.ctx0, x, act(l.host).second, 0));
     }
 
-    ggml_tensor * other;
-    if (cur->ne[1] <= MAX_CPU_TOKENS) {
-        // the CPU split reads only the results of the split before this one, so it does not wait for the FFN of the device
-        first->flags |= GGML_TENSOR_FLAG_SPLIT;
-        ggml_tensor * args[] = { cur };
-        other = ggml_custom_4d(g.ctx0, GGML_TYPE_F32, cur->ne[0], cur->ne[1], 1, 1, args, 1, ggml_cpu_ffn_compute, GGML_N_TASKS_MAX, l.cpu.get());
-        g.cb(other, "ffn_cpu", il);
-        ggml_backend_sched_set_tensor_backend(g.sched, other, g.backend_cpu);
-        ggml_build_forward_expand(g.gf, other);
-    } else {
-        other = ffn(l.host).second;
-    }
+    ggml_tensor * res = down(l.dev.down, x);
+    // the CPU split reads only the results of the split before this one, so it does not wait for the FFN of the device
+    first->flags |= GGML_TENSOR_FLAG_SPLIT;
+    ggml_tensor * args[] = { cur };
+    ggml_tensor * other = ggml_custom_4d(g.ctx0, GGML_TYPE_F32, cur->ne[0], cur->ne[1], 1, 1, args, 1, ggml_cpu_ffn_compute, GGML_N_TASKS_MAX, l.cpu.get());
+    g.cb(other, "ffn_cpu", il);
+    ggml_backend_sched_set_tensor_backend(g.sched, other, g.backend_cpu);
+    ggml_build_forward_expand(g.gf, other);
     return ggml_add(g.ctx0, res, other);
 }

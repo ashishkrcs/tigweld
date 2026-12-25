@@ -26,7 +26,7 @@ private:
     };
     struct layer {
         part dev;  // the first neurons
-        part host; // the others, for the batches that the device computes with uploaded weights
+        part host; // the others and all of ffn_down in the model file, for the batches that the device computes with uploaded weights
         std::unique_ptr<ggml_cpu_ffn, void (*)(ggml_cpu_ffn *)> cpu{ nullptr, ggml_cpu_ffn_free };
     };
 
