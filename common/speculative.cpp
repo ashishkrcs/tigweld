@@ -2674,9 +2674,17 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     llama_set_nextn_layer_offset(ctx_dft, head);
                 }
 
-                const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
-                n_dec_graph += 1;
-                n_dec_row   += batch.size();
+                // the draft context takes tokens or embeddings, not both in one batch
+                int32_t rc = 0;
+                for (int32_t beg = 0, end = 0; beg < batch.size() && rc == 0; beg = end) {
+                    const bool is_tok = batch.tokens[beg].id != LLAMA_TOKEN_NULL;
+                    while (end < batch.size() && (batch.tokens[end].id != LLAMA_TOKEN_NULL) == is_tok) {
+                        end++;
+                    }
+                    rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get_sub_batch(beg, end - beg));
+                    n_dec_graph += 1;
+                    n_dec_row   += end - beg;
+                }
                 if (rc != 0) {
                     SPC_ERR("llama_process(ctx_dft) head=%d failed rc=%d (pos=%d)\n",
                             head, (int) rc, (int) batch_in.tokens[0].pos[0]);
