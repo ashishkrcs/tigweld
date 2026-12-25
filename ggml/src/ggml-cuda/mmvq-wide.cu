@@ -241,12 +241,12 @@ static __device__ __forceinline__ float wide_reduce(const float * v, const int l
 static constexpr int WIDE_ROWS = 64; // rows per block
 
 // 16 lanes share 512 values of a row, the two halves of a warp have different rows, the warps of a block share nwarps*512 values
-// nseg: parts of a row, one after the other, nr: rows that a lane reads at a time
+// nchunks: chunks of 512 values in a row, nr: rows that a lane reads at a time
 template <ggml_type type, int ncols, int nwarps, int nr>
 __launch_bounds__(32*nwarps, 2)
 static __global__ void mul_mat_vec_q_wide(
         const char * __restrict__ x, const block_q8_1 * __restrict__ y, float * __restrict__ dst,
-        const int nrows, const int nseg, const uint32_t stride_row, const uint32_t stride_col_y, const uint32_t stride_col_dst) {
+        const int nrows, const int nchunks, const uint32_t stride_row, const uint32_t stride_col_y, const uint32_t stride_col_dst) {
     typedef wide_type<type> T;
     constexpr int np = wide_pow2(ncols);
     constexpr int nv = nr*np;
@@ -273,8 +273,8 @@ static __global__ void mul_mat_vec_q_wide(
     }
     __syncthreads();
 
-    for (int seg = 0; seg < nseg; ++seg) {
-        const int ib = 16*(nwarps*seg + warp) + l;
+    for (int chunk = warp; chunk < nchunks; chunk += nwarps) {
+        const int ib = 16*chunk + l;
 
         int   u [ncols][8];
         float du[ncols];
@@ -348,6 +348,152 @@ static __global__ void mul_mat_vec_q_wide(
     }
 }
 
+// The K quants keep 4 values 32 apart in a byte, so a lane owns 8 bytes, that is 8 values of each of the 4 parts of 128 values. Each part has a scale of its own.
+// scale: factors of the sums of the products, minus: factors of the sums of src1
+template <ggml_type type> struct wide_k_type;
+
+template <> struct wide_k_type<GGML_TYPE_Q3_K> {
+    static constexpr int  bs = sizeof(block_q3_K);
+    static constexpr bool has_minus = false;
+    static __device__ __forceinline__ void load(const char * b, const int i, int (&v)[8], float (&scale)[4], float (&)[4]) {
+        uint32_t hm[2];
+        uint32_t q[2];
+        uint32_t sc[3];
+        wide_load<2>(b + offsetof(block_q3_K, hmask) + 8*(i%4), hm);
+        wide_load<2>(b + offsetof(block_q3_K, qs)    + 8*i, q);
+        wide_load<3>(b + offsetof(block_q3_K, scales), sc);
+        const float d = wide_half(b + offsetof(block_q3_K, d));
+#pragma unroll
+        for (int g = 0; g < 4; ++g) {
+#pragma unroll
+            for (int k = 0; k < 2; ++k) {
+                v[2*g + k] = (int) (((q[k] >> 2*g) & 0x03030303u) | (((~hm[k] >> (4*(i/4) + g)) & 0x01010101u)*0xFCu));
+            }
+            const int k  = 2*g + (i%4)/2; // of 8 scales
+            const uint32_t lo = (sc[k/4] >> (8*(k%4) + 4*(i/4))) & 15;
+            const uint32_t hi = (sc[2] >> (8*(k%4) + 2*(k/4) + 4*(i/4))) & 3;
+            scale[g] = d*wide_i2f((int) (lo | hi << 4) - 32);
+        }
+    }
+};
+
+template <> struct wide_k_type<GGML_TYPE_Q2_K> {
+    static constexpr int  bs = sizeof(block_q2_K);
+    static constexpr bool has_minus = true;
+    static __device__ __forceinline__ void load(const char * b, const int i, int (&v)[8], float (&scale)[4], float (&minus)[4]) {
+        const uint32_t * sc = (const uint32_t *) (b + offsetof(block_q2_K, scales) + 8*(i/4));
+        const uint32_t * q  = (const uint32_t *) (b + offsetof(block_q2_K, qs)     + 8*i);
+        const uint32_t  sc0 = sc[0];
+        const uint32_t  sc1 = sc[1];
+        const uint32_t   q0 = q[0];
+        const uint32_t   q1 = q[1];
+        const float d    = wide_half(b + offsetof(block_q2_K, dm));
+        const float dmin = wide_half(b + offsetof(block_q2_K, dm) + sizeof(ggml_half));
+#pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            v[2*g + 0] = (int) ((q0 >> 2*g) & 0x03030303u);
+            v[2*g + 1] = (int) ((q1 >> 2*g) & 0x03030303u);
+            const uint32_t t = (g < 2 ? sc0 : sc1) >> (16*(g%2) + 8*((i%4)/2));
+            scale[g] = d*wide_i2f(t & 15);
+            minus[g] = dmin*wide_i2f((t >> 4) & 15);
+        }
+    }
+};
+
+template <ggml_type type, int ncols, int nwarps, int nr>
+__launch_bounds__(32*nwarps, 2)
+static __global__ void mul_mat_vec_q_wide_k(
+        const char * __restrict__ x, const block_q8_1 * __restrict__ y, float * __restrict__ dst,
+        const int nrows, const int nchunks, const uint32_t stride_row, const uint32_t stride_col_y, const uint32_t stride_col_dst) {
+    typedef wide_k_type<type> T;
+    constexpr int np = wide_pow2(ncols);
+    constexpr int nv = nr*np;
+    static_assert(nv <= 16 && WIDE_ROWS % (2*nr) == 0);
+
+    __shared__ float part[nwarps][WIDE_ROWS*ncols];
+
+    const int lane = threadIdx.x;
+    const int warp = threadIdx.y;
+    const int l    = lane%16;
+    const int half = lane/16;
+    const int id   = 32*warp + lane;
+    const int row0 = blockIdx.x*WIDE_ROWS;
+
+    for (int i = lane; i < WIDE_ROWS*ncols; i += 32) {
+        part[warp][i] = 0.0f;
+    }
+
+    for (int chunk = warp; chunk < nchunks; chunk += nwarps) {
+        const int ib = 2*chunk + l/8;
+        const int i  = l%8;
+
+        int   u [ncols][8];
+        float du[ncols][4];
+        float su[ncols][4];
+#pragma unroll
+        for (int j = 0; j < ncols; ++j) {
+#pragma unroll
+            for (int g = 0; g < 4; ++g) {
+                const block_q8_1 * yj = y + j*stride_col_y + 8*ib + 4*(i/4) + g;
+                u [j][2*g + 0] = ((const int *) yj->qs)[2*(i%4) + 0];
+                u [j][2*g + 1] = ((const int *) yj->qs)[2*(i%4) + 1];
+                du[j][g] = wide_half(&yj->ds);
+                if constexpr (T::has_minus) {
+                    su[j][g] = du[j][g]*wide_i2f(ggml_cuda_dp4a(0x01010101, u[j][2*g + 1], ggml_cuda_dp4a(0x01010101, u[j][2*g + 0], 0)));
+                }
+            }
+        }
+
+        for (int r = 0; r < WIDE_ROWS; r += 2*nr) {
+            float v[nv];
+#pragma unroll
+            for (int k = 0; k < nr; ++k) {
+                const int row = min(row0 + r + half*nr + k, nrows - 1);
+                int   q[8];
+                float scale[4];
+                float minus[4];
+                T::load(x + (size_t) row*stride_row + ib*T::bs, i, q, scale, minus);
+#pragma unroll
+                for (int j = 0; j < np; ++j) {
+                    float sum = 0.0f;
+                    if (j < ncols) {
+#pragma unroll
+                        for (int g = 0; g < 4; ++g) {
+                            const int s = ggml_cuda_dp4a(q[2*g + 1], u[j][2*g + 1], ggml_cuda_dp4a(q[2*g + 0], u[j][2*g + 0], 0));
+                            sum += wide_i2f(s)*scale[g]*du[j][g];
+                            if constexpr (T::has_minus) {
+                                sum -= minus[g]*su[j][g];
+                            }
+                        }
+                    }
+                    v[k*np + j] = sum;
+                }
+            }
+            float s = wide_reduce<nv>(v, lane);
+#pragma unroll
+            for (int b = nv; b < 16; b *= 2) {
+                s += __shfl_xor_sync(0xffffffff, s, b);
+            }
+            if (l < nv && l%np < ncols) {
+                part[warp][(r + half*nr + l/np)*ncols + l%np] += s;
+            }
+        }
+    }
+
+    __syncthreads();
+    for (int i = id; i < WIDE_ROWS*ncols; i += 32*nwarps) {
+        float s = 0.0f;
+#pragma unroll
+        for (int w = 0; w < nwarps; ++w) {
+            s += part[w][i];
+        }
+        const int row = row0 + i/ncols;
+        if (row < nrows) {
+            dst[(i%ncols)*stride_col_dst + row] = s;
+        }
+    }
+}
+
 bool ggml_cuda_mul_mat_vec_q_wide_try(
         const ggml_type type, const void * x, const void * y, float * dst, const int64_t ncols_x, const int64_t nrows, const int64_t ncols,
         const size_t row_size, const int64_t stride_col_y, const int64_t stride_col_dst, cudaStream_t stream) {
@@ -358,24 +504,37 @@ bool ggml_cuda_mul_mat_vec_q_wide_try(
     if (!enabled || ggml_cuda_info().devices[ggml_cuda_get_device()].cc != GGML_CUDA_CC_TURING) {
         return false;
     }
-    const int nwarps = ncols_x == 4096 ? 8 : ncols_x == 6656 || ncols_x == 19968 ? 13 : 0;
     // few rows do not pay for the grid
-    if (nwarps == 0 || ncols > 6 || nrows < 2048 || (uintptr_t) x % 8 != 0) {
+    const bool k_quant = type == GGML_TYPE_Q2_K || type == GGML_TYPE_Q3_K;
+    if (ncols_x < 4096 || ncols_x % 512 != 0 || ncols > 6 || nrows < (k_quant ? 1024 : 2048) || (uintptr_t) x % 8 != 0) {
         return false;
     }
-    const int nseg = ncols_x/(512*nwarps);
+    const int nchunks = ncols_x/512;
+    // the warps of a block wait for the one with the most chunks. The K quants need more registers per lane, two blocks of 13 warps do not have them
+    const int more   = k_quant || ncols >= 4 ? 7 : 13;
+    const int nwarps = 8*((nchunks + 7)/8) < more*((nchunks + more - 1)/more) ? 8 : more;
 
     const auto launch = [&](auto t, auto nc, auto nw) {
         constexpr int n  = decltype(nc)::value;
         constexpr int nr = n == 1 ? 8 : n == 2 ? 4 : 2;
         const ggml_cuda_kernel_launch_params params = ggml_cuda_kernel_launch_params(
             dim3((nrows + WIDE_ROWS - 1)/WIDE_ROWS, 1, 1), dim3(32, decltype(nw)::value, 1), 0, stream);
-        ggml_cuda_kernel_launch(mul_mat_vec_q_wide<decltype(t)::value, n, decltype(nw)::value, nr>, params,
-            (const char *) x, (const block_q8_1 *) y, dst, (int) nrows, nseg, (uint32_t) row_size, (uint32_t) stride_col_y, (uint32_t) stride_col_dst);
+        constexpr ggml_type tt = decltype(t)::value;
+        const auto run = [&](auto kernel) {
+            ggml_cuda_kernel_launch(kernel, params,
+                (const char *) x, (const block_q8_1 *) y, dst, (int) nrows, nchunks, (uint32_t) row_size, (uint32_t) stride_col_y, (uint32_t) stride_col_dst);
+        };
+        if constexpr (tt == GGML_TYPE_Q2_K || tt == GGML_TYPE_Q3_K) {
+            run(mul_mat_vec_q_wide_k<tt, n, decltype(nw)::value, nr>);
+        } else {
+            run(mul_mat_vec_q_wide<tt, n, decltype(nw)::value, nr>);
+        }
         return true;
     };
     const auto launch_nw = [&](auto t, auto nc) {
-        return nwarps == 8 ? launch(t, nc, std::integral_constant<int, 8>{}) : launch(t, nc, std::integral_constant<int, 13>{});
+        constexpr ggml_type tt = decltype(t)::value;
+        constexpr int more = tt == GGML_TYPE_Q2_K || tt == GGML_TYPE_Q3_K || decltype(nc)::value >= 4 ? 7 : 13;
+        return nwarps == 8 ? launch(t, nc, std::integral_constant<int, 8>{}) : launch(t, nc, std::integral_constant<int, more>{});
     };
     const auto launch_nc = [&](auto t) {
         switch (ncols) {
@@ -397,6 +556,8 @@ bool ggml_cuda_mul_mat_vec_q_wide_try(
         case GGML_TYPE_IQ3_XXS: return launch_nc(std::integral_constant<ggml_type, GGML_TYPE_IQ3_XXS>{});
         case GGML_TYPE_IQ3_S:   return launch_nc(std::integral_constant<ggml_type, GGML_TYPE_IQ3_S>{});
         case GGML_TYPE_Q2_0:    return launch_nc(std::integral_constant<ggml_type, GGML_TYPE_Q2_0>{});
+        case GGML_TYPE_Q2_K:    return launch_nc(std::integral_constant<ggml_type, GGML_TYPE_Q2_K>{});
+        case GGML_TYPE_Q3_K:    return launch_nc(std::integral_constant<ggml_type, GGML_TYPE_Q3_K>{});
         default:                return false;
     }
 }
