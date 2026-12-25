@@ -1,0 +1,402 @@
+#include "mmvq-wide.cuh"
+#include "common-arch.cuh"
+#include "common-context.cuh"
+#include "common-launch.cuh"
+#include "common-math.cuh"
+
+#include <cstdint>
+#include <cstdlib>
+#include <type_traits>
+
+// The general kernel reads src1 again for each row and looks the grids up in global memory, where the 32 lanes hit many cache lines at once.
+// Here a lane owns 32 values of a row and keeps its part of all the columns of src1 in registers while it goes down the rows, the grid is in shared memory.
+
+// exact for |s| < 2^22
+static __device__ __forceinline__ float wide_i2f(const int s) {
+    return __int_as_float(s + 0x4B400000) - 12582912.0f;
+}
+
+static __device__ __forceinline__ float wide_half(const void * p) {
+    return __half2float(__ushort_as_half(*(const uint16_t *) p));
+}
+
+// n ints at an address that is a multiple of 2
+template <int n>
+static __device__ __forceinline__ void wide_load(const char * p, uint32_t * v) {
+    const bool half = (uintptr_t) p & 2;
+    const uint32_t * q = (const uint32_t *) (p - (half ? 2 : 0));
+    uint32_t w = q[0];
+#pragma unroll
+    for (int i = 0; i < n; ++i) {
+        const uint32_t next = i < n - 1 || half ? q[i + 1] : 0;
+        v[i] = __funnelshift_rc(w, next, half ? 16 : 0);
+        w = next;
+    }
+}
+
+// g: 4 bytes > 0, the low 4 bits of s are their signs
+static __device__ __forceinline__ int wide_sign(const uint32_t g, const uint32_t s) {
+    const uint32_t m = ((s & 15)*0x00204081u) & 0x01010101u;
+    return (int) ((g ^ (m*255u)) + m);
+}
+
+// the 8th sign makes the number of negative values even
+static __device__ __forceinline__ uint32_t wide_parity(const uint32_t s) {
+    return (s & 127) | ((__popc(s & 127) & 1) << 7);
+}
+
+// low nibbles g in 0..2 -> 8*(g - 1) + 1, or - 1 with minus
+static __device__ __forceinline__ int wide_ternary(const uint32_t g, const bool minus) {
+    return (int) (((g & 0x0F0F0F0F)*8u + (minus ? 0x77777777u : 0x79797979u)) ^ 0x80808080u);
+}
+
+// load: values [32*i, 32*i + 32) of the block at b as signed bytes, s: scale of each half of them
+// split: the halves have scales of their own, nt: ints of the grid
+template <ggml_type type> struct wide_type;
+
+template <> struct wide_type<GGML_TYPE_IQ2_XXS> {
+    static constexpr int  qk = QK_K, bs = sizeof(block_iq2_xxs), nt = 512;
+    static constexpr bool split = false;
+    static __device__ const void * grid() { return iq2xxs_grid; }
+    static __device__ __forceinline__ void load(const char * b, const int i, const uint32_t * grid, int (&v)[8], float (&s)[2]) {
+        uint32_t q[2];
+        wide_load<2>(b + offsetof(block_iq2_xxs, qs) + 8*i, q);
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint2    g  = ((const uint2 *) grid)[(q[0] >> 8*l) & 255];
+            const uint32_t sg = wide_parity(q[1] >> 7*l);
+            v[2*l + 0] = wide_sign(g.x, sg);
+            v[2*l + 1] = wide_sign(g.y, sg >> 4);
+        }
+        s[0] = s[1] = 0.125f*wide_half(b)*wide_i2f((q[1] >> 27) | 1);
+    }
+};
+
+template <> struct wide_type<GGML_TYPE_IQ2_XS> {
+    static constexpr int  qk = QK_K, bs = sizeof(block_iq2_xs), nt = 1024;
+    static constexpr bool split = true;
+    static __device__ const void * grid() { return iq2xs_grid; }
+    static __device__ __forceinline__ void load(const char * b, const int i, const uint32_t * grid, int (&v)[8], float (&s)[2]) {
+        uint32_t q[2];
+        wide_load<2>(b + offsetof(block_iq2_xs, qs) + 8*i, q);
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint32_t e  = q[l/2] >> 16*(l%2);
+            const uint2    g  = ((const uint2 *) grid)[e & 511];
+            const uint32_t sg = wide_parity(e >> 9);
+            v[2*l + 0] = wide_sign(g.x, sg);
+            v[2*l + 1] = wide_sign(g.y, sg >> 4);
+        }
+        const uint32_t sc = *(const uint8_t *) (b + offsetof(block_iq2_xs, scales) + i);
+        const float    d  = 0.125f*wide_half(b);
+        s[0] = d*wide_i2f(2*(sc & 15) + 1);
+        s[1] = d*wide_i2f(2*(sc >> 4) + 1);
+    }
+};
+
+template <> struct wide_type<GGML_TYPE_IQ2_S> {
+    static constexpr int  qk = QK_K, bs = sizeof(block_iq2_s), nt = 2048;
+    static constexpr bool split = true;
+    static __device__ const void * grid() { return iq2s_grid; }
+    static __device__ __forceinline__ void load(const char * b, const int i, const uint32_t * grid, int (&v)[8], float (&s)[2]) {
+        uint32_t q;
+        uint32_t sg;
+        wide_load<1>(b + offsetof(block_iq2_s, qs)          + 4*i, &q);
+        wide_load<1>(b + offsetof(block_iq2_s, qs) + QK_K/8 + 4*i, &sg);
+        const uint32_t qh = *(const uint8_t *) (b + offsetof(block_iq2_s, qh)     + i);
+        const uint32_t sc = *(const uint8_t *) (b + offsetof(block_iq2_s, scales) + i);
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint2 g = ((const uint2 *) grid)[((q >> 8*l) & 255) | ((qh << (8 - 2*l)) & 0x300)];
+            v[2*l + 0] = wide_sign(g.x, sg >> (8*l + 0));
+            v[2*l + 1] = wide_sign(g.y, sg >> (8*l + 4));
+        }
+        const float d = 0.125f*wide_half(b);
+        s[0] = d*wide_i2f(2*(sc & 15) + 1);
+        s[1] = d*wide_i2f(2*(sc >> 4) + 1);
+    }
+};
+
+template <> struct wide_type<GGML_TYPE_IQ3_XXS> {
+    static constexpr int  qk = QK_K, bs = sizeof(block_iq3_xxs), nt = 256;
+    static constexpr bool split = false;
+    static __device__ const void * grid() { return iq3xxs_grid; }
+    static __device__ __forceinline__ void load(const char * b, const int i, const uint32_t * grid, int (&v)[8], float (&s)[2]) {
+        uint32_t q[2];
+        uint32_t a;
+        wide_load<2>(b + offsetof(block_iq3_xxs, qs)          + 8*i, q);
+        wide_load<1>(b + offsetof(block_iq3_xxs, qs) + QK_K/4 + 4*i, &a);
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint32_t e  = q[l/2] >> 16*(l%2);
+            const uint32_t sg = wide_parity(a >> 7*l);
+            v[2*l + 0] = wide_sign(grid[(e >> 0) & 255], sg);
+            v[2*l + 1] = wide_sign(grid[(e >> 8) & 255], sg >> 4);
+        }
+        s[0] = s[1] = 0.25f*wide_half(b)*wide_i2f((a >> 27) | 1);
+    }
+};
+
+template <> struct wide_type<GGML_TYPE_IQ3_S> {
+    static constexpr int  qk = QK_K, bs = sizeof(block_iq3_s), nt = 512;
+    static constexpr bool split = false;
+    static __device__ const void * grid() { return iq3s_grid; }
+    static __device__ __forceinline__ void load(const char * b, const int i, const uint32_t * grid, int (&v)[8], float (&s)[2]) {
+        uint32_t q[2];
+        uint32_t sg;
+        wide_load<2>(b + offsetof(block_iq3_s, qs)    + 8*i, q);
+        wide_load<1>(b + offsetof(block_iq3_s, signs) + 4*i, &sg);
+        const uint32_t qh = *(const uint8_t *) (b + offsetof(block_iq3_s, qh)     + i);
+        const uint32_t sc = *(const uint8_t *) (b + offsetof(block_iq3_s, scales) + i/2);
+#pragma unroll
+        for (int l = 0; l < 8; ++l) {
+            v[l] = wide_sign(grid[((q[l/4] >> 8*(l%4)) & 255) | ((qh << (8 - l)) & 0x100)], sg >> 4*l);
+        }
+        s[0] = s[1] = wide_half(b)*wide_i2f(2*((sc >> 4*(i%2)) & 15) + 1);
+    }
+};
+
+template <> struct wide_type<GGML_TYPE_IQ1_S> {
+    static constexpr int  qk = QK_K, bs = sizeof(block_iq1_s), nt = NGRID_IQ1S;
+    static constexpr bool split = false;
+    static __device__ const void * grid() { return iq1s_grid_gpu; }
+    static __device__ __forceinline__ void load(const char * b, const int i, const uint32_t * grid, int (&v)[8], float (&s)[2]) {
+        uint32_t q;
+        wide_load<1>(b + offsetof(block_iq1_s, qs) + 4*i, &q);
+        const uint32_t qh = *(const uint16_t *) (b + offsetof(block_iq1_s, qh) + 2*i);
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint32_t g = grid[((q >> 8*l) & 255) | (((qh >> 3*l) & 7) << 8)];
+            v[2*l + 0] = wide_ternary(g,      qh & 0x8000);
+            v[2*l + 1] = wide_ternary(g >> 4, qh & 0x8000);
+        }
+        s[0] = s[1] = 0.125f*wide_half(b)*wide_i2f(((qh >> 11) & 14) + 1);
+    }
+};
+
+template <> struct wide_type<GGML_TYPE_IQ1_M> {
+    static constexpr int  qk = QK_K, bs = sizeof(block_iq1_m), nt = NGRID_IQ1S;
+    static constexpr bool split = true;
+    static __device__ const void * grid() { return iq1s_grid_gpu; }
+    static __device__ __forceinline__ void load(const char * b, const int i, const uint32_t * grid, int (&v)[8], float (&s)[2]) {
+        const uint32_t q  = *(const uint32_t *) (b + offsetof(block_iq1_m, qs) + 4*i);
+        const uint32_t qh = *(const uint16_t *) (b + offsetof(block_iq1_m, qh) + 2*i);
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint32_t g     = grid[((q >> 8*l) & 255) | (((qh >> 4*l) & 7) << 8)];
+            const bool     minus = qh & (8 << 4*l);
+            v[2*l + 0] = wide_ternary(g,      minus);
+            v[2*l + 1] = wide_ternary(g >> 4, minus);
+        }
+        const uint2 sc = *(const uint2 *) (b + offsetof(block_iq1_m, scales));
+        const float d  = 0.125f*__half2float(__ushort_as_half((unsigned short)
+            (((sc.x >> 12) & 0xF) | ((sc.x >> 24) & 0xF0) | ((sc.y >> 4) & 0xF00) | ((sc.y >> 16) & 0xF000))));
+        const uint32_t t = (i < 4 ? sc.x : sc.y) >> (16*((i >> 1) & 1) + 6*(i & 1));
+        s[0] = d*wide_i2f(2*((t >> 0) & 7) + 1);
+        s[1] = d*wide_i2f(2*((t >> 3) & 7) + 1);
+    }
+};
+
+template <> struct wide_type<GGML_TYPE_Q2_0> {
+    static constexpr int  qk = QK2_0, bs = sizeof(block_q2_0), nt = 0;
+    static constexpr bool split = false;
+    static __device__ const void * grid() { return nullptr; }
+    static __device__ __forceinline__ void load(const char * b, const int i, const uint32_t *, int (&v)[8], float (&s)[2]) {
+        uint32_t q[2];
+        wide_load<2>(b + offsetof(block_q2_0, qs) + 8*i, q);
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint32_t e  = q[l/2] >> 16*(l%2);
+            const uint32_t qe = __byte_perm(0x020100FF, 0x020100FF, e);
+            const uint32_t qo = __byte_perm(0x020100FF, 0x020100FF, e >> 2);
+            v[2*l + 0] = (int) __byte_perm(qe, qo, 0x5140);
+            v[2*l + 1] = (int) __byte_perm(qe, qo, 0x7362);
+        }
+        s[0] = s[1] = wide_half(b);
+    }
+};
+
+static constexpr __host__ __device__ int wide_pow2(const int n) {
+    return n <= 1 ? 1 : n <= 2 ? 2 : n <= 4 ? 4 : 8;
+}
+
+// v[n] of each lane -> the sum of v[k] over groups of n lanes, in the lanes l with l % n == k
+template <int n, int bit = 1>
+static __device__ __forceinline__ float wide_reduce(const float * v, const int lane) {
+    if constexpr (n == 1) {
+        return v[0];
+    } else {
+        const bool hi = lane & bit;
+        float h[n/2];
+#pragma unroll
+        for (int i = 0; i < n/2; ++i) {
+            const float keep = hi ? v[2*i + 1] : v[2*i];
+            const float send = hi ? v[2*i] : v[2*i + 1];
+            h[i] = keep + __shfl_xor_sync(0xffffffff, send, bit);
+        }
+        return wide_reduce<n/2, 2*bit>(h, lane);
+    }
+}
+
+static constexpr int WIDE_ROWS = 64; // rows per block
+
+// 16 lanes share 512 values of a row, the two halves of a warp have different rows, the warps of a block share nwarps*512 values
+// nseg: parts of a row, one after the other, nr: rows that a lane reads at a time
+template <ggml_type type, int ncols, int nwarps, int nr>
+__launch_bounds__(32*nwarps, 2)
+static __global__ void mul_mat_vec_q_wide(
+        const char * __restrict__ x, const block_q8_1 * __restrict__ y, float * __restrict__ dst,
+        const int nrows, const int nseg, const uint32_t stride_row, const uint32_t stride_col_y, const uint32_t stride_col_dst) {
+    typedef wide_type<type> T;
+    constexpr int np = wide_pow2(ncols);
+    constexpr int nv = nr*np;
+    static_assert(nv <= 16 && WIDE_ROWS % (2*nr) == 0);
+
+    __shared__ float part[nwarps][WIDE_ROWS*ncols];
+    __shared__ __align__(8) uint32_t grid[T::nt > 0 ? T::nt : 1];
+
+    const int lane = threadIdx.x;
+    const int warp = threadIdx.y;
+    const int l    = lane%16;
+    const int half = lane/16;
+    const int id   = 32*warp + lane;
+    const int row0 = blockIdx.x*WIDE_ROWS;
+
+    if constexpr (T::nt > 0) {
+        const uint32_t * src = (const uint32_t *) T::grid();
+        for (int i = id; i < T::nt; i += 32*nwarps) {
+            grid[i] = src[i];
+        }
+    }
+    for (int i = lane; i < WIDE_ROWS*ncols; i += 32) {
+        part[warp][i] = 0.0f;
+    }
+    __syncthreads();
+
+    for (int seg = 0; seg < nseg; ++seg) {
+        const int ib = 16*(nwarps*seg + warp) + l;
+
+        int   u [ncols][8];
+        float du[ncols];
+#pragma unroll
+        for (int j = 0; j < ncols; ++j) {
+            const block_q8_1 * yj = y + j*stride_col_y + ib;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                u[j][i] = ((const int *) yj->qs)[i];
+            }
+            du[j] = wide_half(&yj->ds);
+        }
+
+        for (int r = 0; r < WIDE_ROWS; r += 2*nr) {
+            float v[nv];
+#pragma unroll
+            for (int k = 0; k < nr; ++k) {
+                const int row = min(row0 + r + half*nr + k, nrows - 1);
+                int   q[8];
+                float s[2];
+                T::load(x + (size_t) row*stride_row + ib/(T::qk/32)*T::bs, ib%(T::qk/32), grid, q, s);
+#pragma unroll
+                for (int j = 0; j < np; ++j) {
+                    float sum = 0.0f;
+                    if (j < ncols) {
+                        int s0 = 0;
+                        int s1 = 0;
+#pragma unroll
+                        for (int i = 0; i < 4; ++i) {
+                            s0 = ggml_cuda_dp4a(q[i], u[j][i], s0);
+                        }
+                        if constexpr (T::split) {
+#pragma unroll
+                            for (int i = 4; i < 8; ++i) {
+                                s1 = ggml_cuda_dp4a(q[i], u[j][i], s1);
+                            }
+                            sum = (wide_i2f(s0)*s[0] + wide_i2f(s1)*s[1])*du[j];
+                        } else {
+#pragma unroll
+                            for (int i = 4; i < 8; ++i) {
+                                s0 = ggml_cuda_dp4a(q[i], u[j][i], s0);
+                            }
+                            sum = wide_i2f(s0)*(s[0]*du[j]);
+                        }
+                    }
+                    v[k*np + j] = sum;
+                }
+            }
+            float s = wide_reduce<nv>(v, lane);
+#pragma unroll
+            for (int b = nv; b < 16; b *= 2) {
+                s += __shfl_xor_sync(0xffffffff, s, b);
+            }
+            if (l < nv && l%np < ncols) {
+                part[warp][(r + half*nr + l/np)*ncols + l%np] += s;
+            }
+        }
+    }
+
+    __syncthreads();
+    for (int i = id; i < WIDE_ROWS*ncols; i += 32*nwarps) {
+        float s = 0.0f;
+#pragma unroll
+        for (int w = 0; w < nwarps; ++w) {
+            s += part[w][i];
+        }
+        const int row = row0 + i/ncols;
+        if (row < nrows) {
+            dst[(i%ncols)*stride_col_dst + row] = s;
+        }
+    }
+}
+
+bool ggml_cuda_mul_mat_vec_q_wide_try(
+        const ggml_type type, const void * x, const void * y, float * dst, const int64_t ncols_x, const int64_t nrows, const int64_t ncols,
+        const size_t row_size, const int64_t stride_col_y, const int64_t stride_col_dst, cudaStream_t stream) {
+    static const bool enabled = [] {
+        const char * env = getenv("TIGWELD_MMVQ_WIDE");
+        return env != nullptr && atoi(env) != 0;
+    }();
+    if (!enabled || ggml_cuda_info().devices[ggml_cuda_get_device()].cc != GGML_CUDA_CC_TURING) {
+        return false;
+    }
+    const int nwarps = ncols_x == 4096 ? 8 : ncols_x == 6656 || ncols_x == 19968 ? 13 : 0;
+    // few rows do not pay for the grid
+    if (nwarps == 0 || ncols > 6 || nrows < 2048 || (uintptr_t) x % 8 != 0) {
+        return false;
+    }
+    const int nseg = ncols_x/(512*nwarps);
+
+    const auto launch = [&](auto t, auto nc, auto nw) {
+        constexpr int n  = decltype(nc)::value;
+        constexpr int nr = n == 1 ? 8 : n == 2 ? 4 : 2;
+        const ggml_cuda_kernel_launch_params params = ggml_cuda_kernel_launch_params(
+            dim3((nrows + WIDE_ROWS - 1)/WIDE_ROWS, 1, 1), dim3(32, decltype(nw)::value, 1), 0, stream);
+        ggml_cuda_kernel_launch(mul_mat_vec_q_wide<decltype(t)::value, n, decltype(nw)::value, nr>, params,
+            (const char *) x, (const block_q8_1 *) y, dst, (int) nrows, nseg, (uint32_t) row_size, (uint32_t) stride_col_y, (uint32_t) stride_col_dst);
+        return true;
+    };
+    const auto launch_nw = [&](auto t, auto nc) {
+        return nwarps == 8 ? launch(t, nc, std::integral_constant<int, 8>{}) : launch(t, nc, std::integral_constant<int, 13>{});
+    };
+    const auto launch_nc = [&](auto t) {
+        switch (ncols) {
+            case 1:  return launch_nw(t, std::integral_constant<int, 1>{});
+            case 2:  return launch_nw(t, std::integral_constant<int, 2>{});
+            case 3:  return launch_nw(t, std::integral_constant<int, 3>{});
+            case 4:  return launch_nw(t, std::integral_constant<int, 4>{});
+            case 5:  return launch_nw(t, std::integral_constant<int, 5>{});
+            case 6:  return launch_nw(t, std::integral_constant<int, 6>{});
+            default: return false;
+        }
+    };
+    switch (type) {
+        case GGML_TYPE_IQ1_S:   return launch_nc(std::integral_constant<ggml_type, GGML_TYPE_IQ1_S>{});
+        case GGML_TYPE_IQ1_M:   return launch_nc(std::integral_constant<ggml_type, GGML_TYPE_IQ1_M>{});
+        case GGML_TYPE_IQ2_XXS: return launch_nc(std::integral_constant<ggml_type, GGML_TYPE_IQ2_XXS>{});
+        case GGML_TYPE_IQ2_XS:  return launch_nc(std::integral_constant<ggml_type, GGML_TYPE_IQ2_XS>{});
+        case GGML_TYPE_IQ2_S:   return launch_nc(std::integral_constant<ggml_type, GGML_TYPE_IQ2_S>{});
+        case GGML_TYPE_IQ3_XXS: return launch_nc(std::integral_constant<ggml_type, GGML_TYPE_IQ3_XXS>{});
+        case GGML_TYPE_IQ3_S:   return launch_nc(std::integral_constant<ggml_type, GGML_TYPE_IQ3_S>{});
+        case GGML_TYPE_Q2_0:    return launch_nc(std::integral_constant<ggml_type, GGML_TYPE_Q2_0>{});
+        default:                return false;
+    }
+}

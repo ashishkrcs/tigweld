@@ -1,6 +1,7 @@
 #define _CRT_SECURE_NO_DEPRECATE // Disables "unsafe" warnings on Windows
 #define _USE_MATH_DEFINES // For M_PI on MSVC
 
+#include "few-rows.h"
 #include "ggml-backend-impl.h"
 #include "ggml-backend.h"
 #include "traits.h"
@@ -1518,6 +1519,17 @@ UseGgmlGemm1:;
     }
 UseGgmlGemm2:;
 #endif
+
+    // one decode of the weights for all rows of src1
+    if (!params->use_ref && src1->type != vec_dot_type && dst->type == GGML_TYPE_F32 && ne02*ne03*ne12*ne13 == 1 && ggml_cpu_few_rows_supported(src0->type)) {
+        const int64_t chunk = 64;
+        for (int64_t c = ith; c*chunk < ne01; c = atomic_fetch_add_explicit(&params->threadpool->current_chunk, 1, memory_order_relaxed)) {
+            ggml_cpu_few_rows(src0->type, ne00, src0->data, nb01, c*chunk, MIN((c + 1)*chunk, ne01),
+                    params->wdata, ggml_row_size(vec_dot_type, ne10), ne11, dst->data, nb1/sizeof(float));
+        }
+        ggml_compute_forward_mul_mat_scale(params, dst);
+        return;
+    }
 
     // This is the size of the first dimension of the result, so we can iterate that way. (see the ASSERT above, these are the same numbers)
     const int64_t nr0 = ne0;

@@ -10,6 +10,7 @@
 #include "fusion.cuh"
 #include "unary.cuh"
 #include "vecdotq.cuh"
+#include "mmvq-wide.cuh"
 #include "mmvq-few.cuh"
 #include "mmvq-moe.cuh"
 
@@ -2079,6 +2080,10 @@ void ggml_cuda_mul_mat_vec_q(
 
     const int64_t ids_stride = ids ? ids->nb[1] / ggml_type_size(ids->type) : 0;
 
+    if (!ids && !fusion && dst->type == GGML_TYPE_F32 && ne02*ne03*ne12*ne13 == 1 &&
+            ggml_cuda_mul_mat_vec_q_wide_try(src0->type, src0->data, src1_q8_1_d, (float *) dst_d, ne00, ne01, ne11, src0->nb[1], stride_col_y, stride_col_dst, stream)) {
+        return;
+    }
     if (!ids && !fusion && dst->type == GGML_TYPE_F32 && ne02*ne03*ne12*ne13 == 1 &&
             mul_mat_vec_q_few_try(src0->type, src0->data, src1_q8_1_d, dst_d, nullptr, ne00, ne01, ne11, src0->nb[1], stride_col_y, stride_col_dst, stream)) {
         return;
