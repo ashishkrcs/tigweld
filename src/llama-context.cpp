@@ -9,6 +9,7 @@
 #include "llama-impl.h"
 #include "llama-batch.h"
 #include "llama-io.h"
+#include "llama-kv-cache-iswa.h"
 #include "llama-memory.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
@@ -818,6 +819,10 @@ llama_context::~llama_context() {
     // wait for any pending asynchronous copies into the output buffers before they are freed
     synchronize();
 
+    if (ffn_split_lent) {
+        model.ffn_split->detach();
+    }
+
     // the MoE cache of the parent has experts in the memory of this context
     if (llama_moe_cache * cache = moe_cache_lent(); sched_child && cache != nullptr) {
         sched_sync_family();
@@ -1263,6 +1268,26 @@ void llama_context::sched_reserve() {
     const int n_outputs = n_seqs;
 
     LLAMA_LOG_DEBUG("%s: worst-case: n_tokens = %d, n_seqs = %d, n_outputs = %d\n", __func__, n_tokens, n_seqs, n_outputs);
+
+    // some FFN weights go to the free cells of the non-SWA cache
+    if (model.ffn_split && model.ffn_split->wants_regions()) {
+        auto * iswa = dynamic_cast<llama_kv_cache_iswa *>(memory.get());
+        auto * kv   = iswa ? iswa->get_base() : dynamic_cast<llama_kv_cache *>(memory.get());
+        std::vector<llama_ffn_split::region> regions;
+        if (kv && !model.no_alloc() && !cparams.training) {
+            for (const auto & t : kv->lend_cells([this](uint32_t n, bool shrink) { model.ffn_split->use(n, shrink); })) {
+                if (t.fixed == 0 && t.tensor->buffer && !ggml_backend_buffer_is_host(t.tensor->buffer)) {
+                    regions.push_back({ t.tensor, t.row });
+                }
+            }
+        }
+        model.ffn_split->lend(regions, [this] {
+            sched_sync_family();
+            synchronize();
+            gf_res_invalidate();
+        });
+        ffn_split_lent = true;
+    }
 
     // auto flash attention is resolved only in the first reserve, before anything is stored in the memory
     const bool fa_auto_disabled = resolve_fused_ops(mctx.get(), n_seqs);

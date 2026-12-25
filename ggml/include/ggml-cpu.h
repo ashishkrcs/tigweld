@@ -170,6 +170,7 @@ extern "C" {
         int64_t first, int64_t n, struct ggml_cpu_ffn_work * work);
     GGML_BACKEND_API void   ggml_cpu_ffn_free   (struct ggml_cpu_ffn * ffn);
     GGML_BACKEND_API size_t ggml_cpu_ffn_size   (const struct ggml_cpu_ffn * ffn);
+    GGML_BACKEND_API void   ggml_cpu_ffn_skip   (struct ggml_cpu_ffn * ffn, int64_t n); // compute without the first n of its neurons
     GGML_BACKEND_API void   ggml_cpu_ffn_compute(struct ggml_tensor * dst, int ith, int nth, void * userdata);
 
     //

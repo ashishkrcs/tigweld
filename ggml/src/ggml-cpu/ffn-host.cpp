@@ -543,6 +543,7 @@ struct ggml_cpu_ffn {
     matrix down;
     uint8_t * data = nullptr;
     size_t    size = 0;
+    int64_t   skip = 0; // neurons that something else computes
     ggml_cpu_ffn_work * work = nullptr;
 
     ~ggml_cpu_ffn() {
@@ -596,18 +597,18 @@ void convert_bias(input_rows & in, int64_t n, int nr, const pack_info * a, const
     }
 }
 
-// rows r0..r1 of the matrix times all input rows, out has the first of these rows
-void mul_rows(const matrix & w, const input_rows & in, int ibias, int64_t r0, int64_t r1, int nr, float * out, size_t stride_out) {
-    const int64_t nb = w.n_in/QK_K;
+// rows r0..r1 of the matrix without its first c0 columns times all input rows, out has the first of these rows
+void mul_rows(const matrix & w, int64_t c0, const input_rows & in, int ibias, int64_t r0, int64_t r1, int nr, float * out, size_t stride_out) {
+    const int64_t nb = (w.n_in - c0)/QK_K;
     if (w.info->kind == PACK_K) {
-        ggml_cpu_few_rows(w.type, w.n_in, (const char *) w.data + r0*w.stride, w.stride, 0, r1 - r0, (const char *) in.k.data(), nb*sizeof(block_q8_K), nr, out, stride_out);
+        ggml_cpu_few_rows(w.type, w.n_in - c0, (const char *) w.data + ggml_row_size(w.type, c0) + r0*w.stride, w.stride, 0, r1 - r0, (const char *) in.k.data(), nb*sizeof(block_q8_K), nr, out, stride_out);
         return;
     }
     const bool halves = needs_halves(*w.info, in.max_sum.load(std::memory_order_relaxed));
     for (int j = 0; j < nr; j += MAX_NR) {
         const tile_fn fn = get_tile(w.info->kind, halves, std::min(MAX_NR, nr - j));
         for (int64_t r = r0; r < r1; r += ROWS) {
-            fn(*w.info, *w.tab, w.data + r/ROWS*w.stride, nb, in.y + j*nb, ibias, out + j*stride_out + (r - r0), stride_out);
+            fn(*w.info, *w.tab, w.data + r/ROWS*w.stride + c0/QK_K*pack_block_size(w.info->kind), nb, in.y + j*nb, ibias, out + j*stride_out + (r - r0), stride_out);
         }
     }
 }
@@ -694,12 +695,18 @@ size_t ggml_cpu_ffn_size(const struct ggml_cpu_ffn * ffn) {
     return ffn->size;
 }
 
+void ggml_cpu_ffn_skip(struct ggml_cpu_ffn * ffn, int64_t n) {
+    GGML_ASSERT(n >= 0 && n < ffn->down.n_in && n % CHUNK == 0 && n % QK_K == 0);
+    ffn->skip = n;
+}
+
 void ggml_cpu_ffn_compute(struct ggml_tensor * dst, int ith, int nth, void * userdata) {
     ggml_cpu_ffn      & f = *(ggml_cpu_ffn *) userdata;
     ggml_cpu_ffn_work & w = *f.work;
     const ggml_tensor * x = dst->src[0];
     const int     nr = (int) x->ne[1];
-    const int64_t n  = f.down.n_in;
+    const int64_t r0 = f.skip;
+    const int64_t n  = f.down.n_in - r0;
     GGML_ASSERT(x->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 && x->ne[0] == f.gate.n_in && dst->ne[0] == f.down.n_out && dst->ne[1] == nr);
 
     w.barrier.wait(nth, [&] {
@@ -727,12 +734,12 @@ void ggml_cpu_ffn_compute(struct ggml_tensor * dst, int ith, int nth, void * use
             for (auto & t : todo) {
                 const int64_t nb = t.w.n_in/QK_K;
                 if (t.w.info->kind == PACK_K) {
-                    ggml_cpu_few_rows(t.w.type, t.w.n_in, (const char *) t.w.data + r*t.w.stride, t.w.stride, 0, CHUNK, (const char *) (w.in.k.data() + j*nb), nb*sizeof(block_q8_K), m, t.out, CHUNK);
+                    ggml_cpu_few_rows(t.w.type, t.w.n_in, (const char *) t.w.data + (r0 + r)*t.w.stride, t.w.stride, 0, CHUNK, (const char *) (w.in.k.data() + j*nb), nb*sizeof(block_q8_K), m, t.out, CHUNK);
                     continue;
                 }
                 const tile_fn fn = get_tile(t.w.info->kind, needs_halves(*t.w.info, w.in.max_sum.load(std::memory_order_relaxed)), m);
                 for (int64_t i = 0; i < CHUNK; i += ROWS) {
-                    fn(*t.w.info, *t.w.tab, t.w.data + (r + i)/ROWS*t.w.stride, nb, w.in.y + j*nb, t.ibias, t.out + i, CHUNK);
+                    fn(*t.w.info, *t.w.tab, t.w.data + (r0 + r + i)/ROWS*t.w.stride, nb, w.in.y + j*nb, t.ibias, t.out + i, CHUNK);
                 }
             }
             for (int k = 0; k < m; ++k) {
@@ -751,7 +758,7 @@ void ggml_cpu_ffn_compute(struct ggml_tensor * dst, int ith, int nth, void * use
     w.barrier.wait(nth, [] {});
 
     for (int64_t r; (r = w.next.fetch_add(CHUNK, std::memory_order_relaxed)) < f.down.n_out;) {
-        mul_rows(f.down, w.mid, 0, r, std::min(r + CHUNK, f.down.n_out), nr, (float *) dst->data + r, dst->nb[1]/sizeof(float));
+        mul_rows(f.down, r0, w.mid, 0, r, std::min(r + CHUNK, f.down.n_out), nr, (float *) dst->data + r, dst->nb[1]/sizeof(float));
     }
 }
 
@@ -764,6 +771,7 @@ void ggml_cpu_ffn_work_free(struct ggml_cpu_ffn_work *) {}
 struct ggml_cpu_ffn * ggml_cpu_ffn_new(const struct ggml_tensor *, const struct ggml_tensor *, const struct ggml_tensor *, int64_t, int64_t, struct ggml_cpu_ffn_work *) { return nullptr; }
 void ggml_cpu_ffn_free(struct ggml_cpu_ffn *) {}
 size_t ggml_cpu_ffn_size(const struct ggml_cpu_ffn *) { return 0; }
+void ggml_cpu_ffn_skip(struct ggml_cpu_ffn *, int64_t) {}
 void ggml_cpu_ffn_compute(struct ggml_tensor *, int, int, void *) { GGML_ABORT("not supported"); }
 
 #endif
