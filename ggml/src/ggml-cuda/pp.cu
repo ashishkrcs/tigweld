@@ -7,6 +7,7 @@
 #include "pp-fattn.cuh"
 #include "pp-fmm.cuh"
 #include "pp-gdn.cuh"
+#include "pp-gemm.cuh"
 #include "pp-hc.cuh"
 #include "pp-mm.cuh"
 #include "pp-moe.cuh"
@@ -116,7 +117,85 @@ bool ggml_cuda_pp_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * s
     return true;
 }
 
+// a weight of the image encoder, or its copy on the device: the scheduler puts the backend before the name
+static bool pp_is_image_weight(const ggml_tensor * t) {
+    return strncmp(t->name, "v.", 2) == 0 || strncmp(t->name, "mm.", 3) == 0 || strstr(t->name, "#v.") != nullptr || strstr(t->name, "#mm.") != nullptr;
+}
+
+// TIGWELD_PP_IMAGE=1: the matmuls and the attention of the image encoder with FP16 MMA and FP32 sums
+static bool pp_image_enabled() {
+    static const bool enabled = [] {
+        const char * env = getenv("TIGWELD_PP_IMAGE");
+        return env != nullptr && atoi(env) != 0;
+    }();
+    return enabled && ggml_cuda_pp_enabled(GGML_CUDA_PP_FMM, INT64_MAX);
+}
+
+// dst = src0*src1, with the bias and the GELU behind it if they are there
+static bool pp_mul_mat_image(ggml_backend_cuda_context & ctx, const ggml_tensor * mm, const ggml_tensor * bias, const bool gelu, ggml_tensor * dst) {
+    const ggml_tensor * src0 = mm->src[0];
+    const ggml_tensor * src1 = mm->src[1];
+    const int64_t k    = src0->ne[0];
+    const int64_t rows = src0->ne[1];
+    const int64_t cols = ggml_nrows(src1);
+    if (!pp_image_enabled() || k*rows*cols < 100000000 || !ggml_is_matrix(src0) || !ggml_is_contiguous(src0) || !pp_is_f32(src1) || !pp_is_f32(dst) ||
+            (!ggml_is_matrix(src1) && (!ggml_is_contiguous(src1) || !ggml_is_contiguous(dst))) || ggml_prec_get_acc(mm) == GGML_PREC_F32 ||
+            (src0->type != GGML_TYPE_BF16 && src0->type != GGML_TYPE_F16 && src0->type != GGML_TYPE_F32)) {
+        return false;
+    }
+    ggml_cuda_pool_alloc<uint8_t> w(ctx.pool(), pp_gm_size(k, rows));
+    ggml_cuda_pool_alloc<uint8_t> x(ctx.pool(), pp_gm_size(k, cols));
+    switch (src0->type) {
+        case GGML_TYPE_BF16: pp_gm_pack_launch((const __nv_bfloat16 *) src0->data, w.get(), k, k, rows, PP_FMM_SCALE, ctx.stream()); break;
+        case GGML_TYPE_F16:  pp_gm_pack_launch((const __half        *) src0->data, w.get(), k, k, rows, PP_FMM_SCALE, ctx.stream()); break;
+        default:             pp_gm_pack_launch((const float         *) src0->data, w.get(), k, k, rows, PP_FMM_SCALE, ctx.stream()); break;
+    }
+    pp_gm_pack_launch((const float *) src1->data, x.get(), src1->nb[1]/sizeof(float), k, cols, 1.0f, ctx.stream());
+    pp_gm_launch(w.get(), x.get(), bias ? (const float *) bias->data : nullptr, gelu, (float *) dst->data, dst->nb[1]/sizeof(float), k, rows, cols, ctx.stream());
+    CUDA_CHECK(cudaGetLastError());
+    g_pp_counts.add(GGML_CUDA_PP_FMM);
+    return true;
+}
+
+// attention without a mask, head size 72
+bool ggml_cuda_pp_image_attn(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    constexpr int D = 72;
+    const ggml_tensor * q = dst->src[0];
+    const ggml_tensor * k = dst->src[1];
+    const ggml_tensor * v = dst->src[2];
+    if (!pp_image_enabled() || dst->src[3] != nullptr || dst->src[4] != nullptr || dst->src[5] != nullptr || q->ne[0] != D || k->ne[0] != D || v->ne[0] != D ||
+            q->ne[1] != k->ne[1] || q->ne[2] != k->ne[2] || k->ne[2] != v->ne[2] || q->ne[3] != 1 || q->ne[1] < 32 || !pp_is_f32(q) || k->type != GGML_TYPE_F16 || v->type != GGML_TYPE_F16 ||
+            k->nb[0] != sizeof(__half) || v->nb[0] != sizeof(__half) || k->nb[1] % 4 != 0 || k->nb[2] % 4 != 0 || !pp_is_f32(dst) || !ggml_is_contiguous(dst)) {
+        return false;
+    }
+    pp_ia_args a = {};
+    a.q       = (const char *) q->data;
+    a.k       = (const char *) k->data;
+    a.v       = (const char *) v->data;
+    a.dst     = (float *) dst->data;
+    a.nbq1    = q->nb[1];
+    a.nbq2    = q->nb[2];
+    a.nbk1    = k->nb[1];
+    a.nbk2    = k->nb[2];
+    a.nbv1    = v->nb[1];
+    a.nbv2    = v->nb[2];
+    a.scale   = ggml_get_op_params_f32(dst, 0);
+    a.n       = q->ne[1];
+    a.n_heads = q->ne[2];
+
+    ggml_cuda_pool_alloc<uint8_t> kp(ctx.pool(), pp_ia_size(D, a.n, a.n_heads));
+    ggml_cuda_pool_alloc<uint8_t> vp(ctx.pool(), pp_ia_size(D, a.n, a.n_heads));
+    a.kp = (uint4 *) kp.get();
+    a.vp = (uint4 *) vp.get();
+    pp_ia_launch<D>(a, ctx.stream());
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+
 bool ggml_cuda_pp_mul_mat_float(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+    if (pp_is_image_weight(src0)) {
+        return pp_mul_mat_image(ctx, dst, nullptr, false, dst);
+    }
     pp_fmm_dims d;
     d.k    = src0->ne[0];
     d.rows = src0->ne[1];
@@ -124,8 +203,8 @@ bool ggml_cuda_pp_mul_mat_float(ggml_backend_cuda_context & ctx, const ggml_tens
     d.rs   = src0->nb[1];
     d.xs   = src1->nb[1]/sizeof(float);
     d.ds   = dst->nb[1]/sizeof(float);
-    // the activations are rounded to FP16, that is only measured for the weights of the language model
-    if (src0->op != GGML_OP_NONE || strncmp(src0->name, "v.", 2) == 0 || strncmp(src0->name, "mm.", 3) == 0) {
+    // the activations are rounded to FP16, that is only measured for weights
+    if (src0->op != GGML_OP_NONE) {
         return false;
     }
     // a small matmul does not fill the GPU. For a large matrix a few columns are enough, the usual path makes an F32 copy of BF16 weights for more than 8
@@ -773,6 +852,28 @@ static int pp_try_fuse_gated_norm(ggml_backend_cuda_context & ctx, const ggml_cg
     return out - i;
 }
 
+// a matmul of the image encoder with its bias and activation: MUL_MAT -> ADD -> GELU
+static int pp_try_fuse_image_mm(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i) {
+    for (const bool gelu : { true, false }) {
+        pp_chain c;
+        if (!(gelu ? pp_chain_find(cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_ADD, GGML_OP_UNARY }, c) : pp_chain_find(cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_ADD }, c))) {
+            continue;
+        }
+        const ggml_tensor * mm   = c.op[0];
+        const ggml_tensor * bias = c.op[1]->src[1];
+        ggml_tensor *       dst  = c.op[c.n_ops - 1];
+        const int           out  = c.at[c.n_ops - 1];
+        if (c.op[1]->src[0] != mm || !pp_is_f32(bias) || ggml_nelements(bias) != mm->ne[0] || bias->ne[0] != mm->ne[0] || !ggml_are_same_shape(mm, dst) ||
+                (gelu && (!pp_is_unary(dst, GGML_UNARY_OP_GELU) || dst->src[0] != c.op[1])) || !ggml_can_fuse_subgraph_ext(cgraph, c.idxs, c.n, c.ops, &out, 1)) {
+            continue;
+        }
+        if (pp_mul_mat_image(ctx, mm, bias, gelu, dst)) {
+            return out - i;
+        }
+    }
+    return 0;
+}
+
 // the selection of the sparse attention (qwen4exp QSA) with one row list per 8 tokens:
 // GET_ROWS(pooled keys) -> FILL(head weights) -> LIGHTNING_INDEXER -> TOP_K -> the row lists and their mask
 static int pp_try_fuse_qsa(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i) {
@@ -961,6 +1062,9 @@ static int pp_try_fuse_mm_group(ggml_backend_cuda_context & ctx, const ggml_cgra
 
 int ggml_cuda_try_fuse_pp(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const int i) {
     const ggml_tensor * node = cgraph->nodes[i];
+    if (node->op == GGML_OP_MUL_MAT && pp_image_enabled() && pp_is_image_weight(node->src[0])) {
+        return pp_try_fuse_image_mm(*cuda_ctx, cgraph, i);
+    }
     if (node->op == GGML_OP_MUL_MAT) {
         return pp_try_fuse_mm_group(*cuda_ctx, cgraph, i);
     }

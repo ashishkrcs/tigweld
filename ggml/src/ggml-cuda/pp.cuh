@@ -29,6 +29,9 @@ bool ggml_cuda_pp_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * s
 // the same for BF16 and F32 weights
 bool ggml_cuda_pp_mul_mat_float(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
 
+// the attention of the image encoder, false if the usual kernel must run
+bool ggml_cuda_pp_image_attn(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+
 // and for the experts: Q2_0, Q2_K and Q3_K weights
 bool ggml_cuda_pp_mul_mat_id(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst);
 

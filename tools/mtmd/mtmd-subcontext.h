@@ -38,6 +38,8 @@ ggml_backend_dev_t mtmd_select_device(bool use_gpu, ggml_backend_dev_t device);
 // TIGWELD_MMPROJ_HOST=2: the same, and the weights are read from the mapped file, so they need no memory of their own
 bool mtmd_weights_on_host();
 bool mtmd_weights_in_file();
+// TIGWELD_MMPROJ_HOLD=1: if enough device memory is free, all weights go there before the first image and stay until mtmd_release_device_memory()
+bool mtmd_weights_hold();
 
 // shared by the subcontexts, not thread-safe
 struct mtmd_backends {
@@ -222,8 +224,22 @@ struct mtmd_subcontext {
 
     bool support_batch = false;
 
+    // the weights that are on the device for a run of images, and their place in host memory
+    struct held_weight {
+        ggml_tensor *         tensor;
+        ggml_backend_buffer_t buffer;
+        void *                data;
+    };
+    ggml_backend_buffer_ptr  held_buf;
+    std::vector<held_weight> held;
+
+    size_t held_size() const; // device memory for all weights
+    bool   hold_weights();
+    void   release_weights();
+
     // model and backends must outlive the subcontext
     mtmd_subcontext(const mtmd_model & model, mtmd_backends & backends, const mtmd_subctx_params & params);
+    ~mtmd_subcontext() { release_weights(); }
 
     bool encode(mtmd_subctx_encode_params * params);
 

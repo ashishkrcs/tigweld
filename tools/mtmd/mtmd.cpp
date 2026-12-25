@@ -2947,6 +2947,14 @@ float * mtmd_get_output_embd(mtmd_context * ctx) {
     return ctx->out_embd.data();
 }
 
+void mtmd_release_device_memory(mtmd_context * ctx) {
+    std::lock_guard<std::mutex> lock(ctx->compute_mutex);
+    if (ctx->ctx_v && !ctx->ctx_v->held.empty()) {
+        ctx->ctx_v->release_weights();
+        ctx->backends->release_device();
+    }
+}
+
 //
 // audio generation
 //

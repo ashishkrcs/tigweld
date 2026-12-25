@@ -1216,6 +1216,8 @@ static int encode_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch,
     // TODO @ngxson : move this log line to debug when it become more stable
     SLT_TRC(slot, "encoding mtmd batch from idx = %zu, n_chunks = %d\n", idx, n_added);
 
+    const int64_t t_start = ggml_time_us();
+
     res = mtmd_batch_encode(mbatch.get());
     if (res != 0) {
         SLT_ERR(slot, "failed to encode mtmd batch for chunk idx = %zu, res = %d\n", idx, res);
@@ -1263,6 +1265,8 @@ static int process_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch
 
                     return common_speculative_process(data->spec, batch) ? 0 : 1;
                 };
+
+                mtmd_release_device_memory(mctx);
 
                 llama_pos new_n_past; // unused for now
                 res = mtmd_helper_decode_image_chunk(
@@ -5696,6 +5700,9 @@ private:
         {
             ft_spec_timer ft_t(ft, ft_spec_trace::TGT);
             queue_tasks.yield_to_queue([&]() {
+                if (mctx) {
+                    mtmd_release_device_memory(mctx);
+                }
                 common_speculative_settle(spec.get());
                 ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
                 if (ret == 0 && has_output) {
@@ -6255,7 +6262,12 @@ void server_context::start_loop() {
     auto & params = impl->params_base;
     // TIGWELD_SPARE_IDLE_S=<n>: after n seconds without a request the experts give the spare device memory back to other programs
     if (const char * env = getenv("TIGWELD_SPARE_IDLE_S"); env != nullptr && atoi(env) > 0) {
-        impl->queue_tasks.on_idle((int64_t) atoi(env)*1000, [] { llama_release_spare_memory(); });
+        impl->queue_tasks.on_idle((int64_t) atoi(env)*1000, [this] {
+            llama_release_spare_memory();
+            if (impl->mctx) {
+                mtmd_release_device_memory(impl->mctx);
+            }
+        });
     }
     impl->queue_tasks.start_loop(params.sleep_idle_seconds * 1000);
 }

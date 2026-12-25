@@ -79,6 +79,11 @@ bool mtmd_weights_in_file() {
     return env && atoi(env) == 2;
 }
 
+bool mtmd_weights_hold() {
+    static const char * env = std::getenv("TIGWELD_MMPROJ_HOLD");
+    return env && atoi(env) != 0;
+}
+
 mtmd_backends::mtmd_backends(ggml_backend_dev_t device, int n_threads, int max_nodes,
                              ggml_backend_sched_eval_callback cb_eval, void * cb_eval_user_data) :
         max_nodes(max_nodes), cb_eval(cb_eval), cb_eval_user_data(cb_eval_user_data) {
@@ -840,11 +845,19 @@ bool mtmd_subcontext::encode_batch(int n_threads, const mtmd_image_f32_batch * i
     }
 
     struct release_guard {
-        mtmd_backends & backends;
-        ~release_guard() { backends.release_device(); } // the output is copied
-    } guard { backends };
+        mtmd_subcontext & sctx;
+        ~release_guard() {
+            if (sctx.held.empty()) {
+                sctx.backends.release_device(); // the output is copied
+            }
+        }
+    } guard { *this };
 
-    llama_release_spare_memory();
+    if (held.empty()) {
+        llama_release_spare_memory();
+    }
+
+    ggml_backend_dev_t dev = ggml_backend_get_device(backends.backend);
 
     // a failed allocation within a device op aborts, so check first
     // for the input of the ops (36 MiB) and for other programs, an allocation can fail with 90 MiB free
@@ -852,22 +865,35 @@ bool mtmd_subcontext::encode_batch(int n_threads, const mtmd_image_f32_batch * i
     size_t free = 0;
     size_t need = reserve;
     size_t total = 0;
-    ggml_backend_dev_memory(ggml_backend_get_device(backends.backend), &free, &total);
+    ggml_backend_dev_memory(dev, &free, &total);
     if (free >= need) {
         if (!is_allocated) {
             warmup(*imgs_c_ptr); // picks the attention type
         }
-        std::vector<size_t> sizes(backends.ptrs.size());
-        ggml_backend_sched_reserve_size(backends.sched.get(), mtmd_get_graph_builder(this, *imgs_c_ptr, &params)->build(), sizes.data());
+        const auto plan = [&]() {
+            std::vector<size_t> sizes(backends.ptrs.size());
+            ggml_backend_sched_reserve_size(backends.sched.get(), mtmd_get_graph_builder(this, *imgs_c_ptr, &params)->build(), sizes.data());
+            return sizes[0];
+        };
         size_t weight_max = 0; // the ops convert a weight
         for (ggml_tensor * t = ggml_get_first_tensor(model.ctx_data.get()); t; t = ggml_get_next_tensor(model.ctx_data.get(), t)) {
             if (t->type != GGML_TYPE_F16 && t->type != GGML_TYPE_F32) {
                 weight_max = std::max(weight_max, ggml_nelements(t)*sizeof(float));
             }
         }
-        need += sizes[0] + weight_max;
+        need += plan() + weight_max;
         // the first query is from before the plan, which can make a stream
-        ggml_backend_dev_memory(ggml_backend_get_device(backends.backend), &free, &total);
+        ggml_backend_dev_memory(dev, &free, &total);
+        if (mtmd_weights_hold() && held.empty() && free >= need + held_size() && hold_weights()) {
+            need = reserve + plan() + weight_max;
+            ggml_backend_dev_memory(dev, &free, &total);
+        }
+        if (free < need && !held.empty()) {
+            release_weights();
+            backends.release_device();
+            need = reserve + plan() + weight_max;
+            ggml_backend_dev_memory(dev, &free, &total);
+        }
     }
 
     const int64_t t_start = ggml_time_ms();
@@ -880,11 +906,50 @@ bool mtmd_subcontext::encode_batch(int n_threads, const mtmd_image_f32_batch * i
     }
     if (on_cpu) {
         LOG_WRN("%s: %zu MiB of device memory free, %zu MiB needed: this image is encoded on the CPU\n", __func__, free >> 20, need >> 20);
+        release_weights();
         backends.new_sched(true);
         ok = encode(&params);
     }
-    LOG_INF("%s: %s, %zu MiB free, %zu MiB needed, %" PRId64 " ms\n", __func__, on_cpu ? "CPU" : "device, weights in host memory", free >> 20, need >> 20, ggml_time_ms() - t_start);
+    LOG_INF("%s: %s, %zu MiB free, %zu MiB needed, %" PRId64 " ms\n", __func__,
+            on_cpu ? "CPU" : held.empty() ? "device, weights in host memory" : "device", free >> 20, need >> 20, ggml_time_ms() - t_start);
     return ok;
+}
+
+size_t mtmd_subcontext::held_size() const {
+    ggml_backend_buffer_type_t buft = ggml_backend_get_default_buffer_type(backends.backend);
+    size_t size = 0;
+    for (ggml_tensor * t = ggml_get_first_tensor(model.ctx_data.get()); t; t = ggml_get_next_tensor(model.ctx_data.get(), t)) {
+        size += GGML_PAD(ggml_backend_buft_get_alloc_size(buft, t), ggml_backend_buft_get_alignment(buft));
+    }
+    return size;
+}
+
+bool mtmd_subcontext::hold_weights() {
+    ggml_backend_buffer_type_t buft = ggml_backend_get_default_buffer_type(backends.backend);
+    held_buf.reset(ggml_backend_buft_alloc_buffer(buft, held_size()));
+    if (!held_buf) {
+        return false;
+    }
+    ggml_backend_buffer_set_usage(held_buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    char * ptr = (char *) ggml_backend_buffer_get_base(held_buf.get());
+    for (ggml_tensor * t = ggml_get_first_tensor(model.ctx_data.get()); t; t = ggml_get_next_tensor(model.ctx_data.get(), t)) {
+        held.push_back({ t, t->buffer, t->data });
+        t->buffer = nullptr;
+        t->data   = nullptr;
+        ggml_backend_tensor_alloc(held_buf.get(), t, ptr);
+        ggml_backend_tensor_set(t, held.back().data, 0, ggml_nbytes(t));
+        ptr += GGML_PAD(ggml_backend_buft_get_alloc_size(buft, t), ggml_backend_buft_get_alignment(buft));
+    }
+    return true;
+}
+
+void mtmd_subcontext::release_weights() {
+    for (const auto & h : held) {
+        h.tensor->buffer = h.buffer;
+        h.tensor->data   = h.data;
+    }
+    held.clear();
+    held_buf.reset();
 }
 
 // persisted state slots of the gen-audio decoders and the streaming audio encoders
