@@ -100,9 +100,9 @@ static bool ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
     using traits = batched_mul_mat_traits<compute_type>;
     using cuda_t = typename traits::cuda_type;
 
-    // F32 chunks can have padding between rows to preserve the original destination stride.
+    // chunks can have padding between rows to preserve the original destination stride
     GGML_ASSERT(ggml_is_contiguous(dst) ||
-        (compute_type == GGML_TYPE_F32 && ggml_is_contiguous_1(dst)));
+        ((compute_type == GGML_TYPE_F32 || (dst->ne[2] == 1 && dst->ne[3] == 1)) && ggml_is_contiguous_1(dst)));
 
     // the GEMM writes F32 or the compute type, see ggml_cuda_cublas_preferred_type
     GGML_ASSERT(dst->type == GGML_TYPE_F32 || dst->type == compute_type);
@@ -391,14 +391,15 @@ static bool ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
         return scale_applied;
     }
 
-    constexpr size_t max_src0_convert_size = 512ull * 1024 * 1024;
-    const size_t src0_f32_size = ggml_nelements(src0) * sizeof(float);
+    // the matrices of quantized types without a kernel for batches are converted in smaller chunks, the pool keeps this memory
+    const bool chunk_quantized = ggml_is_quantized(src0->type) && ggml_n_dims(src0) <= 2 && ggml_n_dims(src1) <= 2 && ggml_get_src_scale(dst, 0) == nullptr;
+    const size_t max_src0_convert_size = (chunk_quantized ? 48ull : 512ull) * 1024 * 1024;
+    const size_t src0_converted_size = ggml_nelements(src0) * ggml_type_size(compute_type);
 
-    if (compute_type == GGML_TYPE_F32 &&
-            (src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_BF16) &&
-            src0_f32_size > max_src0_convert_size) {
-        const size_t f32_row_size = src0_f32_size / src0->ne[1];
-        const int64_t rows_per_chunk = std::max<int64_t>(1, (int64_t) (max_src0_convert_size / f32_row_size));
+    if (((compute_type == GGML_TYPE_F32 && (src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_BF16)) || chunk_quantized) &&
+            src0_converted_size > max_src0_convert_size) {
+        const size_t converted_row_size = src0_converted_size / src0->ne[1];
+        const int64_t rows_per_chunk = std::max<int64_t>(1, (int64_t) (max_src0_convert_size / converted_row_size));
 
         if (rows_per_chunk < src0->ne[1]) {
             ggml_tensor src0_chunk = *src0;
@@ -412,7 +413,10 @@ static bool ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
                 dst_chunk.ne[0] = src0_chunk.ne[1];
                 dst_chunk.data = (char *) dst->data + i01*dst->nb[0];
 
-                const bool scale_applied_chunk = ggml_cuda_mul_mat_cublas_impl<GGML_TYPE_F32>(ctx, &src0_chunk, src1, &dst_chunk);
+                const bool scale_applied_chunk =
+                    compute_type == GGML_TYPE_F16  ? ggml_cuda_mul_mat_cublas_impl<GGML_TYPE_F16> (ctx, &src0_chunk, src1, &dst_chunk) :
+                    compute_type == GGML_TYPE_BF16 ? ggml_cuda_mul_mat_cublas_impl<GGML_TYPE_BF16>(ctx, &src0_chunk, src1, &dst_chunk) :
+                                                     ggml_cuda_mul_mat_cublas_impl<GGML_TYPE_F32> (ctx, &src0_chunk, src1, &dst_chunk);
                 GGML_ASSERT(i01 == 0 || scale_applied_chunk == scale_applied);
                 scale_applied = scale_applied_chunk;
             }
