@@ -1241,6 +1241,7 @@ static int process_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch
         if (mbatch) {
             float * embd = mtmd_batch_get_output_embd(mbatch.get(), chunk.get());
             if (embd) {
+                common_speculative_settle(slot.spec);
                 struct cb_data_t {
                     common_speculative * spec;
                     llama_context * ctx;
@@ -4738,7 +4739,8 @@ private:
                     GGML_ASSERT(ckpt.load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
                 }
 
-                if (!llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, ckpt.pos_max + 1, -1)) {
+                const int32_t n_kept = use_ckpt_dft ? 0 : common_speculative_n_kept(spec.get(), slot.id);
+                if (!llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, ckpt.pos_max + 1 + n_kept, -1)) {
                     GGML_ABORT("failed to remove sequence %d\n", slot.id);
                 }
             }
@@ -5622,6 +5624,7 @@ private:
         {
             ft_spec_timer ft_t(ft, ft_spec_trace::TGT);
             queue_tasks.yield_to_queue([&]() {
+                common_speculative_settle(spec.get());
                 ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
                 if (ret == 0 && has_output) {
                     llama_synchronize(ctx_tgt);
