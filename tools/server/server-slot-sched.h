@@ -6,6 +6,7 @@
 #include "../../src/llama-ext.h" // staging API: llama_parked_rows
 
 #include <filesystem>
+#include <functional>
 #include <list>
 #include <memory>
 #include <optional>
@@ -108,7 +109,7 @@ struct server_prompt_cache_state {
 };
 
 // prompt cache on disk, one file per prompt in a flat directory: {compat}-{prompt hash}.cache
-// file: header | tokens | state | draft state | checkpoints
+// file: header | tokens | state | draft state | K and V that are not in the states | checkpoints
 // the directory can be shared by many servers, every operation holds a lock on it
 
 struct server_prompt_cache_disk_entry {
@@ -119,6 +120,14 @@ struct server_prompt_cache_disk_entry {
 
     // empty for unreadable files and other compat ids, these still count towards the size limit
     server_tokens tokens;
+};
+
+struct server_prompt_cache_disk_mem {
+    // called before the state gets `size` bytes of RAM, false: there is not enough
+    std::function<bool(size_t size)> make_room;
+
+    // memory for K and V of n_tokens tokens, nullptr: not possible
+    std::function<llama_parked_rows * (bool is_drft, uint32_t n_tokens)> make_rows;
 };
 
 struct server_prompt_cache_disk {
@@ -146,7 +155,8 @@ struct server_prompt_cache_disk {
     // n_prefix_min: the saved prompt must share over min_tokens more tokens than this
     // n_tokens_max: longer saved prompts are skipped
     // f_keep_min: fraction of the slot or RAM prompt kept by the best match so far
-    bool load(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max, server_prompt_cache_state & state, float f_keep_min = -1.0f);
+    // mem: how to get memory for the state, a prompt whose K and V are not in the states needs it
+    bool load(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max, server_prompt_cache_state & state, float f_keep_min = -1.0f, const server_prompt_cache_disk_mem & mem = {});
 
     // same match as load(), but only among the files that are already known: the directory is not accessed
     bool has_better(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max, float f_keep_min);
@@ -160,7 +170,7 @@ private:
     // the prompts are compared by their tokens in RAM, no file is read
     entry_list::iterator find(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max, float f_keep_min);
 
-    bool read(entry_list::iterator it, server_prompt_cache_state & state);
+    bool read(entry_list::iterator it, server_prompt_cache_state & state, const server_prompt_cache_disk_mem & mem);
 
     entry_list::iterator remove(entry_list::iterator it);
 
@@ -234,6 +244,9 @@ struct server_prompt_cache {
     void flush_to_disk();
 
 private:
+    // the checkpoints that a prompt rarely needs leave the RAM, true if there was one
+    bool thin(server_prompt_cache_state & state);
+
     void save_to_disk(const server_prompt_cache_state & state);
 
     void pop_oldest();

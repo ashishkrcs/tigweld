@@ -6435,6 +6435,22 @@ void llama_parked_rows_free(llama_parked_rows * rows) {
     delete rows;
 }
 
+uint32_t llama_parked_rows_n_tokens(const llama_parked_rows * rows) {
+    return rows->kv->n_cells;
+}
+
+void * llama_parked_rows_part(const llama_parked_rows * rows, size_t i, size_t * size) {
+    const auto & parts = rows->kv->parts;
+    *size = i < parts.size() ? parts[i].second : 0;
+    return i < parts.size() ? rows->kv->get_part(i) : nullptr;
+}
+
+llama_parked_rows * llama_parked_rows_init(llama_context * ctx, llama_seq_id seq_id, uint32_t n_tokens) {
+    const llama_kv_slots * slots = seq_id == 0 && ctx->get_cparams().n_seq_max == 1 ? ctx->get_kv_slots() : nullptr;
+    auto kv = slots == nullptr ? nullptr : slots->make_parked(n_tokens);
+    return kv ? new llama_parked_rows { std::move(kv) } : nullptr;
+}
+
 size_t llama_state_seq_save_file(llama_context * ctx, const char * filepath, llama_seq_id seq_id, const llama_token * tokens, size_t n_token_count) {
     ctx->synchronize();
 

@@ -79,7 +79,7 @@ static const std::regex re_file_name_tmp("[0-9a-f]{16}-[0-9a-f]{32}\\.cache\\.tm
 
 struct server_cache_disk_header {
     uint32_t magic   = 0x48434143; // "CACH"
-    uint32_t version = 2; // to be increased when the file format changes
+    uint32_t version = 3; // to be increased when the file format changes
 
     uint64_t n_tokens      = 0;
     uint64_t n_checkpoints = 0;
@@ -89,8 +89,17 @@ struct server_cache_disk_header {
     uint64_t size_main        = 0;
     uint64_t size_drft        = 0;
     uint64_t size_checkpoints = 0; // headers included
+    uint64_t size_main_rows   = 0;
+    uint64_t size_drft_rows   = 0;
+
+    // tokens with K and V
+    uint32_t n_main_rows = 0;
+    uint32_t n_drft_rows = 0;
+
+    int32_t n_system      = -1;
+    int32_t last_user_pos = -1;
 };
-static_assert(sizeof(server_cache_disk_header) == 56, "unexpected header size");
+static_assert(sizeof(server_cache_disk_header) == 88, "unexpected header size");
 
 struct server_cache_disk_checkpoint {
     int64_t n_tokens = 0;
@@ -151,6 +160,8 @@ static server_cache_disk_header read_header(std::ifstream & in, const std::strin
     consume_bytes(remaining, header.size_tokens);
     consume_bytes(remaining, header.size_main);
     consume_bytes(remaining, header.size_drft);
+    consume_bytes(remaining, header.size_main_rows);
+    consume_bytes(remaining, header.size_drft_rows);
     if (header.size_tokens % sizeof(llama_token) != 0 || header.size_checkpoints != remaining ||
             header.n_checkpoints > remaining / sizeof(server_cache_disk_checkpoint)) {
         throw std::runtime_error("invalid header");
@@ -283,6 +294,26 @@ void server_prompt_cache_disk::touch(entry_list::iterator it) {
     entries.splice(entries.end(), entries, it);
 }
 
+static size_t size_rows(const llama_parked_rows * rows) {
+    size_t res = 0;
+    size_t size;
+    for (size_t i = 0; rows && llama_parked_rows_part(rows, i, &size); i++) {
+        res += size;
+    }
+    return res;
+}
+
+static void write_rows(std::ofstream & out, const llama_parked_rows * rows) {
+    size_t size;
+    for (size_t i = 0; rows; i++) {
+        const void * data = llama_parked_rows_part(rows, i, &size);
+        if (!data) {
+            break;
+        }
+        write_bytes(out, data, size);
+    }
+}
+
 // tool calls can put the last user message several tasks back
 static std::vector<std::shared_ptr<const common_prompt_checkpoint>> select_checkpoints(const server_prompt & prompt) {
     std::vector<std::shared_ptr<const common_prompt_checkpoint>> res;
@@ -307,10 +338,15 @@ static std::vector<std::shared_ptr<const common_prompt_checkpoint>> select_check
         }
     }
 
+    // a long prompt that was read again has many from one task, a chat goes on near its end
+    const size_t n_last = 4;
+
+    size_t n_left = prompt.checkpoints.size();
     for (const auto & ckpt : prompt.checkpoints) {
-        if (ckpt->id_task == id_task || ckpt.get() == ckpt_system || ckpt.get() == ckpt_user) {
+        if ((ckpt->id_task == id_task && n_left <= n_last) || ckpt.get() == ckpt_system || ckpt.get() == ckpt_user) {
             res.push_back(ckpt);
         }
+        n_left--;
     }
 
     return res;
@@ -348,12 +384,25 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state) {
     header.size_tokens   = tokens_data.size();
     header.size_main     = state.data.main.size();
     header.size_drft     = state.data.drft.size();
+    header.n_system      = state.prompt.n_system;
+    header.last_user_pos = state.prompt.last_user_pos;
+
+    const auto * main_rows = state.data.main_rows.get();
+    const auto * drft_rows = state.data.drft_rows.get();
+    header.size_main_rows = size_rows(main_rows);
+    header.size_drft_rows = size_rows(drft_rows);
+    if (header.size_main_rows + header.size_drft_rows != state.data.size_rows) {
+        SRV_ERR("cannot read K and V of a prompt with %zu tokens\n", tokens.size());
+        return false;
+    }
+    header.n_main_rows    = main_rows ? llama_parked_rows_n_tokens(main_rows) : 0;
+    header.n_drft_rows    = drft_rows ? llama_parked_rows_n_tokens(drft_rows) : 0;
 
     for (const auto & ckpt : checkpoints) {
         header.size_checkpoints += sizeof(server_cache_disk_checkpoint) + ckpt->data_tgt.size() + ckpt->data_dft.size() + ckpt->data_spec.size();
     }
 
-    const size_t size_file = sizeof(header) + header.size_tokens + header.size_main + header.size_drft + header.size_checkpoints;
+    const size_t size_file = sizeof(header) + header.size_tokens + header.size_main + header.size_drft + header.size_main_rows + header.size_drft_rows + header.size_checkpoints;
 
     if (limit_size > 0 && size_file > limit_size) {
         stats.n_skips_quota++;
@@ -389,6 +438,8 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state) {
         write_bytes(out, tokens_data.data(), tokens_data.size());
         write_bytes(out, state.data.main.data(), state.data.main.size());
         write_bytes(out, state.data.drft.data(), state.data.drft.size());
+        write_rows(out, main_rows);
+        write_rows(out, drft_rows);
 
         for (const auto & ckpt : checkpoints) {
             server_cache_disk_checkpoint ckpt_header;
@@ -457,7 +508,7 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state) {
     stats.size_saved += size_file;
     stats.t_save     += ggml_time_us() - t_start;
 
-    SRV_INF("saved prompt with %zu tokens to disk, %.3f MiB, '%s'\n", tokens.size(), size_file / (1024.0 * 1024.0), name.c_str());
+    SRV_INF("saved prompt with %zu tokens to disk, %.3f MiB, %.1f ms, '%s'\n", tokens.size(), size_file / (1024.0 * 1024.0), (ggml_time_us() - t_start) / 1000.0, name.c_str());
 
     return true;
 }
@@ -491,7 +542,7 @@ bool server_prompt_cache_disk::has_better(const server_tokens & tokens, size_t n
     return find(tokens, n_prefix_min, n_tokens_max, f_keep_min) != entries.end();
 }
 
-bool server_prompt_cache_disk::load(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max, server_prompt_cache_state & state, float f_keep_min) {
+bool server_prompt_cache_disk::load(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max, server_prompt_cache_state & state, float f_keep_min, const server_prompt_cache_disk_mem & mem) {
     if (find(tokens, n_prefix_min, n_tokens_max, f_keep_min) == entries.end()) {
         std::error_code ec;
         if (fs::last_write_time(dir, ec) == dir_mtime && !ec) {
@@ -512,10 +563,10 @@ bool server_prompt_cache_disk::load(const server_tokens & tokens, size_t n_prefi
 
     SRV_TRC(" - found better prompt on disk with length %zu\n", it->tokens.size());
 
-    return read(it, state);
+    return read(it, state, mem);
 }
 
-bool server_prompt_cache_disk::read(entry_list::iterator it, server_prompt_cache_state & state) {
+bool server_prompt_cache_disk::read(entry_list::iterator it, server_prompt_cache_state & state, const server_prompt_cache_disk_mem & mem) {
     server_prompt_cache_state res;
 
     const int64_t t_start = ggml_time_us();
@@ -528,12 +579,41 @@ bool server_prompt_cache_disk::read(entry_list::iterator it, server_prompt_cache
         cur.size = it->size;
         const auto header = read_header(in, compat, has_mtmd, cur);
 
-        res.prompt.tokens = std::move(cur.tokens);
+        res.prompt.tokens        = std::move(cur.tokens);
+        res.prompt.n_system      = header.n_system;
+        res.prompt.last_user_pos = header.last_user_pos;
+
+        if (mem.make_room && !mem.make_room(it->size)) {
+            SRV_WRN("not enough RAM to load '%s' (%.0f MiB)\n", it->name.c_str(), it->size / (1024.0 * 1024.0));
+            return false;
+        }
 
         res.data.main.resize(header.size_main);
         res.data.drft.resize(header.size_drft);
         read_bytes(in, res.data.main.data(), header.size_main);
         read_bytes(in, res.data.drft.data(), header.size_drft);
+
+        const auto read_rows = [&](bool is_drft, uint32_t n_tokens, uint64_t size) {
+            decltype(res.data.main_rows) rows;
+            if (size == 0) {
+                return rows;
+            }
+            rows.reset(mem.make_rows ? mem.make_rows(is_drft, n_tokens) : nullptr);
+            if (!rows) {
+                throw std::bad_alloc();
+            }
+            if (size_rows(rows.get()) != size) {
+                throw std::runtime_error("K and V have another size");
+            }
+            size_t size_part;
+            for (size_t i = 0; void * data = llama_parked_rows_part(rows.get(), i, &size_part); i++) {
+                read_bytes(in, data, size_part);
+            }
+            return rows;
+        };
+        res.data.main_rows = read_rows(false, header.n_main_rows, header.size_main_rows);
+        res.data.drft_rows = read_rows(true,  header.n_drft_rows, header.size_drft_rows);
+        res.data.size_rows = header.size_main_rows + header.size_drft_rows;
 
         uint64_t remaining = header.size_checkpoints;
         for (uint64_t i = 0; i < header.n_checkpoints; i++) {
@@ -572,7 +652,7 @@ bool server_prompt_cache_disk::read(entry_list::iterator it, server_prompt_cache
         return false;
     }
 
-    SRV_INF("loaded prompt with %zu tokens from disk, %.3f MiB, '%s'\n", it->tokens.size(), it->size / (1024.0 * 1024.0), it->name.c_str());
+    SRV_INF("loaded prompt with %zu tokens from disk, %.3f MiB, %.1f ms, '%s'\n", it->tokens.size(), it->size / (1024.0 * 1024.0), (ggml_time_us() - t_start) / 1000.0, it->name.c_str());
 
     stats.n_loads++;
     stats.size_loaded += it->size;
@@ -691,6 +771,12 @@ bool server_prompt_cache::make_ram_room(size_t size, const server_prompt_cache_s
         }
     }
 
+    for (auto it = states.begin(); it != states.end() && room < size; ++it) {
+        if (&*it != keep && thin(*it)) {
+            room = server_ram_room();
+        }
+    }
+
     for (auto it = states.begin(); it != states.end() && room < size; room = server_ram_room()) {
         if (&*it == keep) {
             ++it;
@@ -718,12 +804,21 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
     }
 
     // calculate checkpoints size to see if it will fit with the prompt
-    size_t checkpoints_size = 0;
-    for (const auto & ckpt : prompt.checkpoints) {
-        checkpoints_size += ckpt->size();
-    }
+    auto checkpoints = prompt.checkpoints;
+    const auto get_size_new = [&] {
+        size_t res = state_size_tgt + state_size_dft;
+        for (const auto & ckpt : checkpoints) {
+            res += ckpt->size();
+        }
+        return res;
+    };
+    size_t state_size_new = get_size_new();
 
-    const size_t state_size_new = state_size_tgt + state_size_dft + checkpoints_size;
+    if (limit_size > 0 && state_size_new > limit_size) {
+        const auto sel = select_checkpoints(prompt);
+        checkpoints.assign(sel.begin(), sel.end());
+        state_size_new = get_size_new();
+    }
 
     // skip over-limit entries to avoid disturbing the cache
     if (limit_size > 0 && state_size_new > limit_size) {
@@ -746,6 +841,17 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
     }
 
     if (limit_size > 0) {
+        for (auto it = states.begin(); it != states.end() && size() + state_size_new > limit_size; ++it) {
+            if (&*it != keep) {
+                thin(*it);
+            }
+        }
+        if (size() + state_size_new > limit_size) {
+            const auto sel = select_checkpoints(prompt);
+            checkpoints.assign(sel.begin(), sel.end());
+            state_size_new = get_size_new();
+        }
+
         // make room before allocating the new vectors to avoid breaching the limit
         while (!states.empty() && size() + state_size_new > limit_size) {
             auto it = states.begin();
@@ -796,15 +902,26 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
         },
     });
 
+    states.back().prompt.checkpoints = std::move(checkpoints);
+
     return &states.back();
 }
 
-void server_prompt_cache::save_to_disk(const server_prompt_cache_state & state) {
-    if (disk && state.data.main_rows) {
-        // TODO: write the rows too
-        SRV_WRN(" - a prompt with %d tokens is not saved to disk, its K and V are not in the state\n", state.prompt.n_tokens());
-        return;
+bool server_prompt_cache::thin(server_prompt_cache_state & state) {
+    auto & checkpoints = state.prompt.checkpoints;
+
+    const auto   keep = select_checkpoints(state.prompt);
+    const size_t n    = checkpoints.size();
+    if (keep.size() == n) {
+        return false;
     }
+    checkpoints.assign(keep.begin(), keep.end());
+
+    SRV_INF(" - %zu of %zu checkpoints of the saved prompt with %d tokens leave the RAM\n", n - keep.size(), n, state.prompt.n_tokens());
+    return true;
+}
+
+void server_prompt_cache::save_to_disk(const server_prompt_cache_state & state) {
     if (disk) {
         disk->save(state);
     }
@@ -888,8 +1005,18 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
     auto it_found = find_better(prompt, tokens_new, lora_new, lcp_best, f_keep_best);
 
     if (disk && !lora_should_clear_cache(disk->lora, lora_new)) {
+        server_prompt_cache_disk_mem mem;
+        mem.make_room = [&](size_t size) {
+            // the match in the RAM stays, the file can still be broken
+            return make_ram_room(size, it_found == states.cend() ? nullptr : &*it_found, false);
+        };
+        mem.make_rows = [&](bool is_drft, uint32_t n_tokens) {
+            llama_context * ctx = is_drft ? ctx_dft : ctx_tgt;
+            return ctx ? llama_parked_rows_init(ctx, id_slot, n_tokens) : nullptr;
+        };
+
         server_prompt_cache_state state;
-        if (disk->load(tokens_new, lcp_best, n_ctx_slot, state, f_keep_best)) {
+        if (disk->load(tokens_new, lcp_best, n_ctx_slot, state, f_keep_best, mem)) {
             SRV_DBG("%s", "__TEST_TAG_PROMPT_CACHE_DISK_LOAD__\n");
             state.prompt.lora = disk->lora;
             lcp_best = state.prompt.tokens.get_common_prefix(tokens_new);
@@ -1157,7 +1284,9 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
             }
 
             // if we are about to lose a large portion of the existing context - save it in the prompt cache
-            if (f_keep < 0.5f) {
+            // this can be the end of another chat with the same start, to read it again takes longer than to save it
+            const size_t n_lost_max = 1024;
+            if (f_keep < 0.5f || ret->prompt->tokens.size() - lcp_best > n_lost_max) {
                 update_cache = !skip_compacted || !is_compacted(ret->prompt->tokens, task.tokens, lcp_best);
 
                 if (!update_cache) {

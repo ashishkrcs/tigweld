@@ -186,6 +186,13 @@ LLAMA_API bool llama_state_seq_unpark(struct llama_context * ctx, llama_seq_id s
 
 LLAMA_API void llama_parked_rows_free(llama_parked_rows * rows);
 
+// to write the rows to a file and to read them again: the number of tokens, and the memory of part i (nullptr: there are no more parts)
+LLAMA_API uint32_t llama_parked_rows_n_tokens(const llama_parked_rows * rows);
+LLAMA_API void *   llama_parked_rows_part(const llama_parked_rows * rows, size_t i, size_t * size);
+
+// memory for the rows of n_tokens tokens, with the same parts as the rows that left this context. nullptr: not possible
+LLAMA_API llama_parked_rows * llama_parked_rows_init(struct llama_context * ctx, llama_seq_id seq_id, uint32_t n_tokens);
+
 // bytes of host memory that K and V of a sequence with n_tokens tokens need on top of what they have now, 0 if they do not grow in host memory
 LLAMA_API size_t llama_state_seq_grow_size(struct llama_context * ctx, llama_seq_id seq_id, int32_t n_tokens);
 

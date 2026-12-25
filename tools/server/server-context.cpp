@@ -1494,7 +1494,7 @@ private:
         }
 
         for (auto & slot : slots) {
-            if (!slot.is_processing()) {
+            if (!slot.is_processing() && slot.prompt.n_tokens() > 0 && !park_prompt(slot, nullptr, 0)) {
                 slot.prompt_save(*prompt_cache);
             }
         }
