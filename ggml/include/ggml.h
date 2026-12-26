@@ -1250,6 +1250,14 @@ extern "C" {
             struct ggml_tensor  * a,
             float                 eps);
 
+    // rms_norm(a - scale*v*(v.a)), v is an F32 unit vector [ne0], only for the CPU and CUDA backends
+    GGML_API struct ggml_tensor * ggml_rms_norm_dir(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            struct ggml_tensor  * v,
+            float                 eps,
+            float                 scale);
+
     GGML_API struct ggml_tensor * ggml_rms_norm_inplace(
             struct ggml_context * ctx,
             struct ggml_tensor  * a,

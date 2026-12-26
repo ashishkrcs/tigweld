@@ -131,7 +131,7 @@ llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
             cb(cur, "attn_o_proj", il);
         }
 
-        cur = ggml_rms_norm(ctx0, cur, post_norm_eps);
+        cur = model.ablate ? model.ablate->norm(ctx0, cur, post_norm_eps, il, false) : ggml_rms_norm(ctx0, cur, post_norm_eps);
         cur = ggml_mul(ctx0, cur, model.layers[il].attn_post_norm);
         cb(cur, "attn_post_norm", il);
 
@@ -155,7 +155,7 @@ llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
         }
         cb(cur, "ffn_out", il);
 
-        cur = ggml_rms_norm(ctx0, cur, post_norm_eps);
+        cur = model.ablate ? model.ablate->norm(ctx0, cur, post_norm_eps, il, true) : ggml_rms_norm(ctx0, cur, post_norm_eps);
         cur = ggml_mul(ctx0, cur, model.layers[il].ffn_post_norm);
         cb(cur, "ffn_post_norm", il);
 

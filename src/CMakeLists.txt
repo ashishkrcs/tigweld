@@ -31,6 +31,7 @@ set(LLAMA_CORE_SOURCES
     llama-kv-cache-msa.cpp
     llama-kv-cache-dsv4.cpp
     llama-memory.cpp
+    llama-ablate.cpp
     llama-ffn-split.cpp
     llama-moe-cache.cpp
     llama-memory-hybrid.cpp

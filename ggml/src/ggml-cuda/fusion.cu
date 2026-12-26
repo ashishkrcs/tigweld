@@ -1095,6 +1095,13 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
         return std::equal(list1.begin(), list1.end(), list2.begin(), list2.end());
     };
 
+    if (ops.begin()[0] == GGML_OP_RMS_NORM && cgraph->nodes[node_idx]->src[1] != nullptr) {
+        // only the kernels of MUL and MUL + ADD take a direction
+        if (ops.size() < 2 || ops.size() > 3 || ops.begin()[1] != GGML_OP_MUL || (ops.size() == 3 && ops.begin()[2] != GGML_OP_ADD)) {
+            return false;
+        }
+    }
+
     std::initializer_list<enum ggml_op> mul_mat_bias_glu_ops    = { GGML_OP_MUL_MAT,    GGML_OP_ADD,    GGML_OP_MUL_MAT,    GGML_OP_ADD,    GGML_OP_GLU };
     std::initializer_list<enum ggml_op> mul_mat_id_bias_glu_ops = { GGML_OP_MUL_MAT_ID, GGML_OP_ADD_ID, GGML_OP_MUL_MAT_ID, GGML_OP_ADD_ID, GGML_OP_GLU };
 

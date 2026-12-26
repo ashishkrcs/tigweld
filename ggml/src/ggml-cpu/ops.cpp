@@ -12,6 +12,7 @@
 #include <cfloat>
 #include <cmath>
 #include <numeric>
+#include <vector>
 
 // ggml_compute_forward_dup
 
@@ -4281,11 +4282,25 @@ static void ggml_compute_forward_rms_norm_f32(
     memcpy(&eps, dst_rms_norm->op_params, sizeof(float));
     GGML_ASSERT(eps >= 0.0f);
 
+    const float * dir       = dst_rms_norm->src[1] ? (const float *) dst_rms_norm->src[1]->data : nullptr;
+    const float   dir_scale = ggml_get_op_params_f32(dst_rms_norm, 1);
+
+    std::vector<float> x_dir(dir ? ne00 : 0);
+
     // TODO: optimize
     for (int64_t i03 = 0; i03 < ne03; i03++) {
         for (int64_t i02 = 0; i02 < ne02; i02++) {
             for (int64_t i01 = ith; i01 < ne01; i01 += nth) {
                 const float * x = (float *) ((char *) src0->data + i01*nb01 + i02*nb02 + i03*nb03);
+
+                if (dir) {
+                    float dot = 0.0f;
+                    ggml_vec_dot_f32(ne00, &dot, 0, x, 0, dir, 0, 1);
+                    for (int64_t i00 = 0; i00 < ne00; i00++) {
+                        x_dir[i00] = x[i00] - dir_scale*dot*dir[i00];
+                    }
+                    x = x_dir.data();
+                }
 
                 ggml_float sum = 0.0;
                 // worth switching to explicit SIMD?
@@ -4327,6 +4342,7 @@ static void ggml_compute_forward_rms_norm_bf16(
 
     GGML_ASSERT(ggml_are_same_shape(src0, dst));
     GGML_ASSERT(src0->nb[0] == sizeof(ggml_bf16_t));
+    GGML_ASSERT(dst->src[1] == nullptr);
 
     const int ith = params->ith;
     const int nth = params->nth;

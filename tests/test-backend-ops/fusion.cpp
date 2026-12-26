@@ -748,6 +748,69 @@ struct test_add_rms_norm_mul : public test_case {
     }
 };
 
+// GGML_OP_RMS_NORM with a direction, alone (0), + GGML_OP_MUL (1), + GGML_OP_ADD (2)
+struct test_rms_norm_dir : public test_case {
+    const std::array<int64_t, 4> ne;
+    const int                    n_fuse;
+    const float                  scale;
+
+    ggml_tensor * out = nullptr;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "RMS_NORM_DIR";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return { out }; }
+
+    std::string vars() override { return VARS_TO_STR3(ne, n_fuse, scale); }
+
+    test_rms_norm_dir(std::array<int64_t, 4> ne, int n_fuse, float scale) : ne(ne), n_fuse(n_fuse), scale(scale) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne.data());
+        ggml_tensor * b = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne.data());
+        ggml_tensor * w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ne[0]);
+        ggml_tensor * v = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ne[0]);
+        ggml_set_name(a, "a");
+        ggml_set_name(b, "b");
+        ggml_set_name(w, "w");
+        ggml_set_name(v, "v");
+
+        out = ggml_rms_norm_dir(ctx, a, v, 1e-8f, scale);
+        if (n_fuse > 0) {
+            out = ggml_mul(ctx, out, w);
+        }
+        if (n_fuse > 1) {
+            out = ggml_add(ctx, out, b);
+        }
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "v") == 0) {
+                std::vector<float> v(ne[0]);
+                float sum = 0.0f;
+                for (size_t i = 0; i < v.size(); ++i) {
+                    v[i] = 1.0f + i % 7;
+                    sum += v[i]*v[i];
+                }
+                for (float & x : v) {
+                    x /= sqrtf(sum);
+                }
+                ggml_backend_tensor_set(t, v.data(), 0, ggml_nbytes(t));
+            } else {
+                // not centered, so that a large part of a is along v
+                init_tensor_uniform(t, -1.f, 3.f);
+            }
+        }
+    }
+};
+
 // GGML_OP_UNARY(RELU) + GGML_OP_SQR (fused operation)
 struct test_relu_sqr : public test_case {
     const ggml_type type;
@@ -4609,6 +4672,14 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     for (uint32_t n : { 768, 1024, 1280 }) {
         for (bool bias : { false, true }) {
             test_cases.emplace_back(new test_norm_mul_add(GGML_TYPE_F32, { n, 257, 1, 1 }, 1e-5f, false, true, bias));
+        }
+    }
+
+    for (int n_fuse : { 0, 1, 2 }) {
+        for (float scale : { 0.5f, 1.0f }) {
+            for (int64_t n : { 30, 128, 2048, 6656 }) {
+                test_cases.emplace_back(new test_rms_norm_dir({ n, 5, 2, 1 }, n_fuse, scale));
+            }
         }
     }
 

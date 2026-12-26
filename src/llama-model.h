@@ -1,6 +1,7 @@
 #pragma once
 
 #include "llama.h"
+#include "llama-ablate.h"
 #include "llama-ffn-split.h"
 #include "llama-arch.h"
 #include "llama-graph.h"
@@ -986,6 +987,8 @@ struct llama_model {
     std::vector<int32_t> target_layer_ids;
 
     std::vector<llama_layer> layers;
+
+    std::unique_ptr<llama_ablate> ablate;
 
     std::unique_ptr<llama_ffn_split> ffn_split;
 

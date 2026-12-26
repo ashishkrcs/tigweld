@@ -3251,6 +3251,22 @@ struct ggml_tensor * ggml_rms_norm(
     return ggml_rms_norm_impl(ctx, a, eps, false);
 }
 
+struct ggml_tensor * ggml_rms_norm_dir(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * a,
+        struct ggml_tensor  * v,
+        float                 eps,
+        float                 scale) {
+    GGML_ASSERT(v->type == GGML_TYPE_F32 && ggml_nelements(v) == a->ne[0] && v->ne[0] == a->ne[0]);
+
+    struct ggml_tensor * result = ggml_rms_norm_impl(ctx, a, eps, false);
+
+    ggml_set_op_params_f32(result, 1, scale);
+    result->src[1] = v;
+
+    return result;
+}
+
 struct ggml_tensor * ggml_rms_norm_inplace(
         struct ggml_context * ctx,
         struct ggml_tensor  * a,
