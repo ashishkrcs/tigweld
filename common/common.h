@@ -1445,15 +1445,18 @@ struct common_prompt_checkpoint {
             llama_pos pos_min,
             llama_pos pos_max);
 
+    // pos_end: see llama_state_seq_get_size_until()
     void update_tgt(
             llama_context * ctx,
             llama_seq_id seq_id,
-            llama_state_seq_flags flags);
+            llama_state_seq_flags flags,
+            llama_pos pos_end = -1);
 
     void update_dft(
             llama_context * ctx,
             llama_seq_id seq_id,
-            llama_state_seq_flags flags);
+            llama_state_seq_flags flags,
+            llama_pos pos_end = -1);
 
     // return false if the state could not be restored
     bool load_tgt(

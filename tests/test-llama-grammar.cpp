@@ -7,10 +7,50 @@
 #include "../src/llama-grammar.h"
 
 #include <cassert>
+#include <random>
 #include <stdexcept>
+
+static void test_trigger_last_char() {
+    const std::string tool_call = "<\\|start\\|>assistant( to=(?!self<\\|message\\|>)(?!user<\\|message\\|>)[^<]*?<\\|message\\|>)";
+
+    const std::vector<std::pair<std::string, char>> cases = {
+        { tool_call, '>' }, { "abc", 'c' }, { "(ab)c(?:de)", 'e' }, { "a\\.", '.' }, { "a(?!b)", 'a' }, { "[\\]a]b", 'b' }, { "a{2}b", 'b' },
+        { "", 0 }, { "ab*", 0 }, { "ab?", 0 }, { "a(b)?", 0 }, { "a{2}", 0 }, { "a|b", 0 }, { "(a|b)", 0 }, { "a.", 0 }, { "a[bc]", 0 }, { "a[^b]", 0 },
+        { "a\\d", 0 }, { "ab\\b", 0 }, { "a(?=b)", 0 }, { "(?!a(?!b))c", 0 }, { "^abc$", 0 },
+    };
+    for (const auto & [pattern, last] : cases) {
+        assert(llama_grammar_trigger_last_char(pattern) == last);
+    }
+
+    // a search only after the pieces with this character finds the same match at the same piece
+    const std::vector<std::string> pieces = { "<|start|>", "<|message|>", "assistant", " to=", "self", "user", "f.x", ">", "<", "->", "a", " " };
+    const std::vector<std::string> begin  = { "<|start|>", "assistant", " to=" };
+    std::mt19937 rng(1);
+    int n_match = 0;
+    for (const std::string & pattern : { tool_call, std::string("to=f\\.x<"), std::string("a(?!s)") }) {
+        const llama_grammar_trigger_pattern trigger = { pattern, std::regex(pattern), llama_grammar_trigger_last_char(pattern) };
+        assert(trigger.last != 0);
+        for (int trial = 0; trial < 3000; ++trial) {
+            std::string text;
+            for (int i = 0; i < 30; ++i) {
+                const std::string & piece = i%10 > 2 && i%10 < 6 && trial%2 ? begin[i%10 - 3] : pieces[rng()%pieces.size()];
+                text += piece;
+                const size_t start = trigger.find(text);
+                assert(start == std::string::npos || piece.find(trigger.last) != std::string::npos);
+                if (start != std::string::npos) {
+                    n_match++;
+                    break;
+                }
+            }
+        }
+    }
+    assert(n_match > 3000);
+}
 
 int main()
 {
+    test_trigger_last_char();
+
     llama_grammar_parser parsed_grammar;
 
     std::vector<std::pair<std::string, uint32_t>> expected = {

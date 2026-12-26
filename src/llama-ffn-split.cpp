@@ -5,10 +5,16 @@
 #include "llama-model.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <iterator>
+#include <map>
+#include <set>
 #include <stdexcept>
+#include <thread>
 
 // the device computes larger batches with uploaded weights, see GGML_OP_OFFLOAD_MIN_BATCH
 static constexpr int64_t MAX_CPU_TOKENS = 31;
@@ -19,13 +25,55 @@ static constexpr int64_t MIN_DEV = 2048;
 static constexpr int64_t MIN_EXT = 4096; // also of the device part in a layer with an extra part
 
 static constexpr int RING_SLOTS  = 2;
-static constexpr int RING_LEVELS = 5; // rings for 0, 25, .. 100% of the cells
+static constexpr int RING_LEVELS = 17; // rings for 0, 6.25, .. 100% of the cells
 
 namespace {
+
+template <typename F>
+void parallel_for(int n, F f) {
+    std::atomic<int> next{0};
+    const auto run = [&] {
+        for (int i; (i = next.fetch_add(1)) < n;) {
+            f(i);
+        }
+    };
+    std::vector<std::thread> threads;
+    for (int i = 1; i < std::min(n, (int) std::thread::hardware_concurrency()/2); ++i) {
+        threads.emplace_back(run);
+    }
+    run();
+    for (auto & t : threads) {
+        t.join();
+    }
+}
+
+// "5" or "4:2,5:3,8:1": numbers with their weights. The sum of the weights is 1 after this
+std::vector<std::pair<double, double>> get_weighted(const char * name) {
+    std::vector<std::pair<double, double>> res;
+    double sum = 0.0;
+    for (const char * s = getenv(name); s != nullptr && *s != 0;) {
+        const char * end = strchr(s, ',');
+        const char * w   = strchr(s, ':');
+        res.push_back({ atof(s), w != nullptr && (end == nullptr || w < end) ? atof(w + 1) : 1.0 });
+        if (!(res.back().first >= 0.0) || !(res.back().second >= 0.0)) {
+            throw std::runtime_error(format("%s is not valid", name));
+        }
+        sum += res.back().second;
+        s = end != nullptr ? end + 1 : nullptr;
+    }
+    if (!res.empty() && sum <= 0.0) {
+        throw std::runtime_error(format("%s is not valid", name));
+    }
+    for (auto & x : res) {
+        x.second /= sum;
+    }
+    return res;
+}
 
 // finds the layout with the shortest step for a few tokens, the times are from an RTX 2070 (PCIe 3.0) and a Ryzen 3900X
 struct planner {
     static constexpr int MAX_ROWS = 8;
+    static constexpr int VERSION  = 1; // of the search, for the plans in a file
 
     // the times for a number of tokens
     struct times {
@@ -62,6 +110,7 @@ struct planner {
     std::vector<double> regions;
     std::vector<bool>   shrinks; // with the cells in use
     double weights[MAX_ROWS] = {}; // how often a step has this number of tokens
+    std::vector<std::pair<double, double>> fills = {{ 0.0, 0.5 }, { 0.5, 0.5 }}; // the part of the cells in use, and how often
 
     // the times of 1..8 tokens relative to 5
     static double scale_wave(int rows) {
@@ -157,16 +206,18 @@ struct planner {
     double time(const layout & p, double fill, int rows) const {
         const double t_attn = T_ATTN*scale_attn(rows);
         const int n_layer = (int) layers.size();
-        std::vector<int> users;
+        thread_local std::vector<int>    users;
+        thread_local std::vector<double> loaded;
+        thread_local std::vector<std::pair<double, double>> copies;
+        users.clear();
         for (int i = 0; i < n_layer; ++i) {
             if (p.ring[i] > 0) {
                 users.push_back(i);
             }
         }
         const int n_users = (int) users.size();
-        std::vector<double> loaded(n_users, 0.0);
-        std::vector<std::pair<double, double>> copies;
-        copies.reserve(2*n_users + 1);
+        loaded.assign(n_users, 0.0);
+        copies.clear();
         size_t first_copy = 0;
         double t = 0.0;
         double res = 0.0;
@@ -226,29 +277,6 @@ struct planner {
         return res;
     }
 
-    // "5" or "4:2,5:3,8:1"
-    void set_weights(const char * str) {
-        double sum = 0.0;
-        for (const char * s = str; s != nullptr && *s != 0;) {
-            const int    rows = atoi(s);
-            const char * end  = strchr(s, ',');
-            const char * w    = strchr(s, ':');
-            const double x    = w != nullptr && (end == nullptr || w < end) ? atof(w + 1) : 1.0;
-            if (rows < 1 || rows > MAX_ROWS || !(x >= 0.0)) {
-                throw std::runtime_error("TIGWELD_FFN_ROWS is not valid");
-            }
-            weights[rows - 1] += x;
-            sum += x;
-            s = end != nullptr ? end + 1 : nullptr;
-        }
-        if (sum <= 0.0) {
-            weights[4] = sum = 1.0;
-        }
-        for (double & x : weights) {
-            x /= sum;
-        }
-    }
-
     bool valid(const layout & p, int i) const {
         const int dev = p.dev[i], ring_ = p.ring[i], extra = p.extra[i];
         if (dev == n_steps) {
@@ -259,13 +287,32 @@ struct planner {
             (p.region[i] < 0 ? extra == 0 : extra == 0 || (extra*STEP >= MIN_EXT && dev*STEP >= MIN_EXT && extra*layers[i].size <= regions[p.region[i]]));
     }
 
-    // a chat that is short, and one that fills half of the regions
-    double cost(const layout & p) const {
-        return regions.empty() ? time(p, 0.0) : 0.5*(time(p, 0.0) + time(p, 0.5));
+    bool valid_ring(const layout & p, int i, double fill, double max_slot) const {
+        const int n = p.ring[i];
+        return n == 0 || (ring && n*STEP >= MIN_EXT && n*layers[i].size <= max_slot && p.dev[i] + n + extra(p, i, fill) < n_steps);
     }
 
-    // simulated annealing, always with the same result
+    double cost(const layout & p) const {
+        if (regions.empty()) {
+            return time(p, 0.0);
+        }
+        double res = 0.0;
+        for (const auto & x : fills) {
+            res += x.second*time(p, x.first);
+        }
+        return res;
+    }
+
+    // the best of some searches, always with the same result
     layout find() const {
+        constexpr int N = 12;
+        std::vector<layout> res(N);
+        parallel_for(N, [&](int i) { res[i] = find(2*i + 1); });
+        return *std::min_element(res.begin(), res.end(), [&](const layout & a, const layout & b) { return cost(a) < cost(b); });
+    }
+
+    // simulated annealing
+    layout find(uint64_t seed) const {
         const int n_layer = (int) layers.size();
         layout p;
         p.dev   .assign(n_layer, 0);
@@ -276,9 +323,6 @@ struct planner {
             p.region[i*n_layer/std::min<size_t>(regions.size(), n_layer)] = (int) i;
         }
         p.dev.assign(n_layer, (int) (MIN_DEV/STEP));
-        if (memory(p) > budget) {
-            throw std::runtime_error("TIGWELD_FFN_CPU_MIB is too large");
-        }
         for (int i = 0; i < n_layer; ++i) {
             layout q = p;
             q.dev[i] = (int) (MIN_EXT/STEP);
@@ -307,7 +351,7 @@ struct planner {
             }
         }
 
-        uint64_t state = 1;
+        uint64_t state = seed;
         const auto rnd = [&](int n) {
             state = state*6364136223846793005ull + 1442695040888963407ull;
             return (int) ((state >> 33) % n);
@@ -315,7 +359,7 @@ struct planner {
         layout best = p;
         double cost_p    = cost(p);
         double cost_best = cost_p;
-        constexpr int N = 1000000;
+        constexpr int N = 200000;
         layout q = p;
         for (int it = 0; it < N; ++it) {
             const double temp = 0.6e6*std::pow(0.004, (double) it/N);
@@ -382,14 +426,116 @@ struct planner {
         return best;
     }
 
+    // the part of the cells in use for ring i of n
+    static double get_fill(size_t i, size_t n) {
+        return n > 1 ? (double) i/(n - 1) : 0.0;
+    }
+
+    // of all that a search depends on
+    uint64_t hash() const {
+        uint64_t res = 14695981039346656037ull;
+        const auto add = [&](std::initializer_list<double> values) {
+            for (double x : values) {
+                uint8_t bytes[sizeof(x)];
+                memcpy(bytes, &x, sizeof(x));
+                for (uint8_t b : bytes) {
+                    res = (res ^ b)*1099511628211ull;
+                }
+            }
+        };
+        add({ (double) VERSION, (double) RING_LEVELS, (double) STEP, (double) MIN_DEV, (double) MIN_EXT, SPEED_PCIE, SHARED, T_ATTN, T_CELL, T_BACK, T_REST });
+        add({ (double) n_steps, (double) n_slots, (double) ring, budget, n_cells, min_slot });
+        for (const layer & l : layers) {
+            add({ l.size, (double) l.swa });
+            for (const times & t : l.t) {
+                add({ t.cpu });
+                for (double x : t.dev) {
+                    add({ x });
+                }
+            }
+        }
+        for (int i = 0; i < MAX_ROWS; ++i) {
+            add({ weights[i], scale_attn(i + 1) });
+        }
+        for (size_t i = 0; i < regions.size(); ++i) {
+            add({ regions[i], (double) shrinks[i] });
+        }
+        for (const auto & x : fills) {
+            add({ x.first, x.second });
+        }
+        return res;
+    }
+
+    // a file has the plans of some inputs: "plan <hash> <layers> <rings>", then a line for each layer: dev extra region ring..
+    std::vector<layout> read(const std::string & path, size_t n_rings) const {
+        std::ifstream file(path);
+        const std::string head = format("plan %016llx %zu %zu", (unsigned long long) hash(), layers.size(), n_rings);
+        for (std::string line; std::getline(file, line);) {
+            if (line != head) {
+                continue;
+            }
+            layout p;
+            std::vector<std::vector<int>> rings(n_rings);
+            for (size_t i = 0; i < layers.size(); ++i) {
+                for (auto * v : { &p.dev, &p.extra, &p.region }) {
+                    file >> v->emplace_back();
+                }
+                for (auto & v : rings) {
+                    file >> v.emplace_back();
+                }
+            }
+            p.ring.assign(layers.size(), 0);
+            bool ok = !file.fail();
+            std::set<int> used;
+            for (int i = 0; ok && i < (int) layers.size(); ++i) {
+                ok = p.region[i] < (int) regions.size() && valid(p, i) && (p.region[i] < 0 || used.insert(p.region[i]).second);
+            }
+            std::vector<layout> res(n_rings, p);
+            for (size_t k = 0; ok && k < n_rings; ++k) {
+                res[k].ring = rings[k];
+                ok = memory(res[k]) <= budget;
+                for (int i = 0; ok && i < (int) layers.size(); ++i) {
+                    ok = valid_ring(res[k], i, get_fill(k, n_rings), budget);
+                }
+            }
+            if (ok) {
+                return res;
+            }
+            LLAMA_LOG_WARN("%s: a plan in %s is not valid\n", __func__, path.c_str());
+        }
+        return {};
+    }
+
+    void write(const std::string & path, const std::vector<layout> & plan) const {
+        std::ofstream file(path, std::ios::app);
+        file << format("plan %016llx %zu %zu\n", (unsigned long long) hash(), layers.size(), plan.size());
+        for (size_t i = 0; i < layers.size(); ++i) {
+            file << plan[0].dev[i] << " " << plan[0].extra[i] << " " << plan[0].region[i];
+            for (const layout & q : plan) {
+                file << " " << q.ring[i];
+            }
+            file << "\n";
+        }
+        file.flush();
+        if (!file) {
+            LLAMA_LOG_WARN("%s: cannot write %s\n", __func__, path.c_str());
+        }
+    }
+
+    // the best layout with n rings, for no cells in use to all of them
+    std::vector<layout> find_all(size_t n_rings) const {
+        const layout p = find();
+        std::vector<layout> res(n_rings, p);
+        if (ring) {
+            parallel_for((int) n_rings, [&](int i) { res[i].ring = find_ring(p, get_fill(i, n_rings)); });
+        }
+        return res;
+    }
+
     // the best ring for a fill, the rest stays
     std::vector<int> find_ring(layout p, double fill) const {
         const int    n_layer  = (int) layers.size();
         const double max_slot = slot(p);
-        const auto fits = [&](const layout & q, int i) {
-            const int n = q.ring[i];
-            return n == 0 || (n*STEP >= MIN_EXT && n*layers[i].size <= max_slot && q.dev[i] + n + extra(q, i, fill) < n_steps);
-        };
         std::vector<int> best = p.ring;
         double cost_p    = time(p, fill);
         double cost_best = cost_p;
@@ -413,7 +559,7 @@ struct planner {
             } else {
                 std::swap(p.ring[i], p.ring[j]);
             }
-            if (fits(p, i) && fits(p, j)) {
+            if (valid_ring(p, i, fill, max_slot) && valid_ring(p, j, fill, max_slot)) {
                 const double c = time(p, fill);
                 if (c < cost_p || std::exp((cost_p - c)/temp)*1e6 > rnd(1000000)) {
                     cost_p = c;
@@ -478,25 +624,44 @@ void llama_ffn_split::make(part & p, ggml_context * ctx, int il, int64_t n, cons
     ggml_format_name(p.down, "%s.%s", l.ffn_down->name, suffix);
 }
 
+static void copy_rows(void * dst, const ggml_tensor * t, const char * data, size_t stride) {
+    if (stride == t->nb[1]) {
+        memcpy(dst, data, ggml_nbytes(t));
+        return;
+    }
+    for (int64_t i = 0; i < t->ne[1]; ++i) {
+        memcpy((char *) dst + i*t->nb[1], data + i*stride, t->nb[1]);
+    }
+}
+
 // the neurons from first on
-void llama_ffn_split::pack(const part & p, int il, int64_t first, const std::function<void(ggml_tensor * t, const void * data)> & set) const {
+void llama_ffn_split::pack(const part & p, int il, int64_t first, const std::function<void(ggml_tensor * t, const char * data, size_t stride)> & set) const {
     const auto & l = model.layers[il];
     const auto & r = layers[il];
-    // the pages of the file may be gone
+    // the pages of the file may be gone, the pinned memory has the neurons after dev
     const char * gate = r.pinned[0] ? r.pinned[0] - r.n_dev*l.ffn_gate->nb[1] : (const char *) l.ffn_gate->data;
     const char * up   = r.pinned[1] ? r.pinned[1] - r.n_dev*l.ffn_up  ->nb[1] : (const char *) l.ffn_up  ->data;
-    const char * all  = r.pinned[2] ? r.pinned[2]                             : (const char *) l.ffn_down->data;
-    set(p.gate, gate + first*l.ffn_gate->nb[1]);
-    set(p.up,   up   + first*l.ffn_up  ->nb[1]);
-    std::vector<char> tmp(ggml_nbytes(p.down));
-    for (int64_t i = 0; i < p.down->ne[1]; ++i) {
-        memcpy(tmp.data() + i*p.down->nb[1], all + i*l.ffn_down->nb[1] + ggml_row_size(l.ffn_down->type, first), p.down->nb[1]);
-    }
-    set(p.down, tmp.data());
+    const char * down = r.pinned[2] ? r.pinned[2]                             : (const char *) l.ffn_down->data;
+    const size_t row  = r.pinned[2] ? r.large.down->nb[1]                     : l.ffn_down->nb[1];
+    down += ggml_row_size(l.ffn_down->type, r.pinned[2] ? first - r.n_dev : first);
+    set(p.gate, gate + first*l.ffn_gate->nb[1], l.ffn_gate->nb[1]);
+    set(p.up,   up   + first*l.ffn_up  ->nb[1], l.ffn_up  ->nb[1]);
+    set(p.down, down, row);
 }
 
 void llama_ffn_split::upload(const part & p, int il, int64_t first) const {
-    pack(p, il, first, [](ggml_tensor * t, const void * data) { ggml_backend_tensor_set(t, data, 0, ggml_nbytes(t)); });
+    const bool pinned = layers[il].pinned[2] != nullptr;
+    pack(p, il, first, [&](ggml_tensor * t, const char * data, size_t stride) {
+        if (stride == t->nb[1]) {
+            ggml_backend_tensor_set(t, data, 0, ggml_nbytes(t));
+        } else if (pinned) {
+            ggml_backend_tensor_set_2d(t, data, 0, t->nb[1], t->ne[1], t->nb[1], stride);
+        } else {
+            std::vector<char> tmp(ggml_nbytes(t));
+            copy_rows(tmp.data(), t, data, stride);
+            ggml_backend_tensor_set(t, tmp.data(), 0, tmp.size());
+        }
+    });
 }
 
 void llama_ffn_split::load_ring() {
@@ -522,12 +687,9 @@ void llama_ffn_split::load_ring() {
         if (!l.cpu) {
             continue;
         }
-        const auto & m = model.layers[il];
-        ggml_init_params params = { 4*ggml_tensor_overhead(), nullptr, true };
+        ggml_init_params params = { 3*ggml_tensor_overhead(), nullptr, true };
         l.ctx_large.reset(ggml_init(params));
         make(l.large, l.ctx_large.get(), il, n_ff - l.n_dev, "large");
-        l.large.down = ggml_new_tensor_2d(l.ctx_large.get(), m.ffn_down->type, n_ff, m.ffn_down->ne[1]);
-        ggml_format_name(l.large.down, "%s.large", m.ffn_down->name);
         for (const ggml_tensor * t : { l.large.gate, l.large.up, l.large.down }) {
             slot   = std::max(slot, ggml_nbytes(t));
             total += GGML_PAD(ggml_nbytes(t), 128);
@@ -552,19 +714,14 @@ void llama_ffn_split::load_ring() {
         if (!l.cpu) {
             continue;
         }
-        const auto & m = model.layers[il];
-        const char * src[] = {
-            (const char *) m.ffn_gate->data + l.n_dev*m.ffn_gate->nb[1],
-            (const char *) m.ffn_up  ->data + l.n_dev*m.ffn_up  ->nb[1],
-            (const char *) m.ffn_down->data,
-        };
-        ggml_tensor * ts[] = { l.large.gate, l.large.up, l.large.down };
-        for (int i = 0; i < 3; ++i) {
-            ggml_backend_tensor_alloc(buf_ring, ts[i], (char *) ggml_backend_buffer_get_base(buf_ring) + n++ % RING_SLOTS*slot);
-            memcpy(host, src[i], ggml_nbytes(ts[i]));
-            l.pinned[i] = host;
-            host += GGML_PAD(ggml_nbytes(ts[i]), 128);
-        }
+        std::vector<const char *> pinned;
+        pack(l.large, il, l.n_dev, [&](ggml_tensor * t, const char * data, size_t stride) {
+            ggml_backend_tensor_alloc(buf_ring, t, (char *) ggml_backend_buffer_get_base(buf_ring) + n++ % RING_SLOTS*slot);
+            copy_rows(host, t, data, stride);
+            pinned.push_back(host);
+            host += GGML_PAD(ggml_nbytes(t), 128);
+        });
+        std::copy(pinned.begin(), pinned.end(), l.pinned);
     }
     host_down = host;
     LLAMA_LOG_INFO("%s: %.0f MiB of pinned memory, slots of %.1f MiB\n", __func__, (total + max_down)/1024.0/1024.0, slot/1024.0/1024.0);
@@ -592,7 +749,8 @@ void llama_ffn_split::set_ring(int id) {
         }
         ggml_tensor * large[] = { l.large.gate, l.large.up, l.large.down };
         for (int i = 0; i < 3; ++i) {
-            iface->add(ring.get(), 1, n_large++ % RING_SLOTS, &large[i], (const void * const *) &l.pinned[i], 1);
+            // only the batches with outputs have the last layer, so the first one is loaded before it
+            iface->add(ring.get(), il + 1 < (int) layers.size() ? 1 : 2, n_large++ % RING_SLOTS, &large[i], (const void * const *) &l.pinned[i], 1);
         }
         if (l.n_ring == 0) {
             continue;
@@ -610,9 +768,9 @@ void llama_ffn_split::set_ring(int id) {
             total += ggml_nbytes(t);
         }
         // the rows of gate and up are in place
-        pack(l.ring, il, l.n_dev, [&](ggml_tensor * t, const void * data) {
+        pack(l.ring, il, l.n_dev, [&](ggml_tensor * t, const char * data, size_t stride) {
             if (t == l.ring.down) {
-                memcpy(host, data, ggml_nbytes(t));
+                copy_rows(host, t, data, stride);
             }
         });
         host += GGML_PAD(ggml_nbytes(l.ring.down), 128);
@@ -621,12 +779,27 @@ void llama_ffn_split::set_ring(int id) {
     LLAMA_LOG_INFO("%s: ring %d: %d layers, %.0f MiB per step (%.0f ms)\n", __func__, id, n_small, total/1024.0/1024.0, (ggml_time_us() - t_start)/1e3);
 }
 
-void llama_ffn_split::load(const std::vector<region> & regions_kv) {
-    std::vector<region> regions = regions_kv;
-    const char * env_tail = getenv("TIGWELD_FFN_TAIL_MIB");
+void llama_ffn_split::load(const std::vector<region> & regions_all) {
+    // TIGWELD_FFN_RING=1
     const char * env_ring = getenv("TIGWELD_FFN_RING");
-    // without the ring the large batches read the extra parts
-    if (env_tail != nullptr && atoi(env_tail) > 0 && !regions.empty() && env_ring != nullptr && atoi(env_ring) > 0) {
+    if (env_ring != nullptr && atoi(env_ring) > 0) {
+        ggml_backend_dev_t dev = model.dev_layer(0);
+        iface = (const ggml_backend_cuda_ring_i *) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "ggml_backend_cuda_ring_i");
+        for (int il = 1; il < (int) layers.size(); ++il) {
+            if (model.dev_layer(il) != dev) {
+                iface = nullptr;
+            }
+        }
+        if (iface == nullptr) {
+            LLAMA_LOG_WARN("%s: no ring of weights on this device\n", __func__);
+        }
+    }
+
+    // without the ring the large batches read the extra parts, so these cannot be in memory that a large batch writes to
+    std::vector<region> regions;
+    std::copy_if(regions_all.begin(), regions_all.end(), std::back_inserter(regions), [&](const region & r) { return r.row > 0 || iface != nullptr; });
+    const char * env_tail = getenv("TIGWELD_FFN_TAIL_MIB");
+    if (env_tail != nullptr && atoi(env_tail) > 0 && !regions.empty() && iface != nullptr) {
         const size_t size = (size_t) atoi(env_tail)*1024*1024;
         const int    n    = std::max<int>(1, (int) std::lround(size/(40.0*1024*1024)));
         ggml_init_params params = { n*ggml_tensor_overhead(), nullptr, true };
@@ -644,15 +817,27 @@ void llama_ffn_split::load(const std::vector<region> & regions_kv) {
     planner pl;
     pl.n_steps = (int) (n_ff/STEP);
     pl.n_slots = RING_SLOTS;
-    pl.budget  = -target;
+    double size_all = 0.0;
     // TIGWELD_FFN_ROWS: the numbers of tokens per step to plan for, with their weights
-    pl.set_weights(getenv("TIGWELD_FFN_ROWS"));
+    auto rows = get_weighted("TIGWELD_FFN_ROWS");
+    if (rows.empty()) {
+        rows = {{ 5, 1.0 }};
+    }
+    for (const auto & x : rows) {
+        if (x.first < 1 || x.first > planner::MAX_ROWS) {
+            throw std::runtime_error("TIGWELD_FFN_ROWS is not valid");
+        }
+        pl.weights[(int) x.first - 1] += x.second;
+    }
+    // TIGWELD_FFN_CPU_SPEED: in percent of the CPU that the times are from
+    const char * env_speed = getenv("TIGWELD_FFN_CPU_SPEED");
+    const double speed = env_speed != nullptr && atof(env_speed) > 0 ? atof(env_speed)/100.0 : 1.0;
     for (int il = 0; il < (int) layers.size(); ++il) {
         const auto & l = model.layers[il];
         planner::layer pl_l = {};
         for (const ggml_tensor * t : { l.ffn_gate, l.ffn_up, l.ffn_down }) {
             for (int k = 0; k < planner::MAX_ROWS; ++k) {
-                pl_l.t[k].cpu += ggml_cpu_ffn_bytes(t->type, t->ne[0]*t->ne[1]/n_ff*STEP)/planner::speed_cpu(t->type)*planner::scale_cpu(k + 1);
+                pl_l.t[k].cpu += ggml_cpu_ffn_bytes(t->type, t->ne[0]*t->ne[1]/n_ff*STEP)/planner::speed_cpu(t->type)*planner::scale_cpu(k + 1)/speed;
             }
         }
         for (int k = 0; k < planner::MAX_ROWS; ++k) {
@@ -663,8 +848,9 @@ void llama_ffn_split::load(const std::vector<region> & regions_kv) {
         pl_l.size = layers[il].step_bytes;
         pl_l.swa  = model.hparams.is_swa(il);
         pl.layers.push_back(pl_l);
-        pl.budget += pl_l.size*pl.n_steps;
+        size_all += pl_l.size*pl.n_steps;
     }
+    pl.budget = size_all - target;
     for (const region & r : regions) {
         pl.regions.push_back((double) ggml_nbytes(r.tensor));
         pl.shrinks.push_back(r.row > 0);
@@ -673,21 +859,14 @@ void llama_ffn_split::load(const std::vector<region> & regions_kv) {
         }
     }
     pl.n_cells = n_cells;
-    // TIGWELD_FFN_RING=1
-    const char * env = getenv("TIGWELD_FFN_RING");
-    if (env != nullptr && atoi(env) > 0) {
-        ggml_backend_dev_t dev = model.dev_layer(0);
-        iface = (const ggml_backend_cuda_ring_i *) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "ggml_backend_cuda_ring_i");
-        for (int il = 1; il < (int) layers.size(); ++il) {
-            if (model.dev_layer(il) != dev) {
-                iface = nullptr;
-            }
+    pl.ring    = iface != nullptr;
+    // TIGWELD_FFN_CELLS: the numbers of K/V cells in use to plan for, with their weights
+    if (auto cells = get_weighted("TIGWELD_FFN_CELLS"); !cells.empty() && n_cells > 0) {
+        for (auto & x : cells) {
+            x.first = std::min(1.0, x.first/n_cells);
         }
-        if (iface == nullptr) {
-            LLAMA_LOG_WARN("%s: no ring of weights on this device\n", __func__);
-        }
+        pl.fills = std::move(cells);
     }
-    pl.ring = iface != nullptr;
 
     if (pl.ring) {
         for (const auto & l : model.layers) {
@@ -697,50 +876,76 @@ void llama_ffn_split::load(const std::vector<region> & regions_kv) {
         }
     }
 
+    if (pl.n_slots*pl.min_slot + size_all/pl.n_steps*(MIN_DEV/STEP) > pl.budget) {
+        throw std::runtime_error("TIGWELD_FFN_CPU_MIB is too large");
+    }
+
     const int64_t t_start = ggml_time_us();
-    const planner::layout p = pl.find();
-    const int n_levels = regions.empty() ? 1 : RING_LEVELS;
-    std::string info;
-    for (int i = 0; i < n_levels; ++i) {
-        const double fill = n_levels > 1 ? (double) i/(n_levels - 1) : 0.0;
-        planner::layout q = p;
-        if (pl.ring) {
-            q.ring = pl.find_ring(p, fill);
+    // TIGWELD_FFN_PLAN=<file>: keeps the plans, a search takes some seconds
+    const char * env_plan = getenv("TIGWELD_FFN_PLAN");
+    const size_t n_rings = regions.empty() ? 1 : RING_LEVELS;
+    std::vector<planner::layout> levels;
+    if (env_plan != nullptr) {
+        levels = pl.read(env_plan, n_rings);
+    }
+    const bool known = !levels.empty();
+    if (!known) {
+        levels = pl.find_all(n_rings);
+        if (env_plan != nullptr) {
+            pl.write(env_plan, levels);
+        }
+    }
+    const planner::layout & p = levels[0]; // only the rings differ
+    if (pl.ring) {
+        for (const auto & q : levels) {
             rings.emplace_back();
             for (int n : q.ring) {
                 rings.back().push_back(n*STEP);
             }
         }
-        info += format(" %.1f", pl.time(q, fill)/1e6);
     }
-    LLAMA_LOG_INFO("%s: planned%s ms per step, from an empty to a full context (%.1f s)\n", __func__, info.c_str(), (ggml_time_us() - t_start)/1e6);
+    std::string info;
+    for (size_t i = 0; i < levels.size(); ++i) {
+        info += format(" %.1f", pl.time(levels[i], planner::get_fill(i, n_rings))/1e6);
+    }
+    LLAMA_LOG_INFO("%s: planned%s ms per step, from an empty to a full context (%s, %.1f s)\n", __func__, info.c_str(), known ? env_plan : "new", (ggml_time_us() - t_start)/1e6);
     info.clear();
     for (int k = 1; k <= planner::MAX_ROWS; ++k) {
-        info += format(" %.1f", pl.time(p, 0.0, k)/1e6);
+        info += format(" %.1f", pl.time(levels[0], 0.0, k)/1e6);
     }
     LLAMA_LOG_INFO("%s: 1 to %d tokens:%s ms\n", __func__, planner::MAX_ROWS, info.c_str());
+
+    // one buffer per device: each buffer can waste some memory at its end
+    std::map<ggml_backend_dev_t, ggml_context *> dev_ctxs;
+    for (int il = 0; il < (int) layers.size(); ++il) {
+        ggml_context *& ctx = dev_ctxs[model.dev_layer(il)];
+        if (ctx == nullptr) {
+            ggml_init_params params = { 3*layers.size()*ggml_tensor_overhead(), nullptr, true };
+            ctxs.emplace_back(ggml_init(params));
+            ctx = ctxs.back().get();
+        }
+        layers[il].n_dev = p.dev[il]*STEP;
+        make(layers[il].dev, ctx, il, layers[il].n_dev, "dev");
+    }
+    for (const auto & [dev, ctx] : dev_ctxs) {
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, ggml_backend_dev_buffer_type(dev));
+        if (buf == nullptr) {
+            throw std::runtime_error(format("%s: no memory for the FFN weights on %s", __func__, ggml_backend_dev_name(dev)));
+        }
+        ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        bufs.emplace_back(buf);
+    }
 
     size_t size_file   = 0;
     size_t size_packed = 0;
     for (int il = 0; il < (int) layers.size(); ++il) {
         const auto & l = model.layers[il];
         auto & r = layers[il];
-        r.n_dev = p.dev[il]*STEP;
         if (p.extra[il] > 0) {
             r.reg       = regions[p.region[il]];
             r.max_extra = p.extra[il]*STEP;
         }
         const int64_t n_cpu = n_ff - r.n_dev;
-
-        ggml_init_params params = { 3*ggml_tensor_overhead(), nullptr, true };
-        ctxs.emplace_back(ggml_init(params));
-        make(r.dev, ctxs.back().get(), il, r.n_dev, "dev");
-        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctxs.back().get(), ggml_backend_dev_buffer_type(model.dev_layer(il)));
-        if (buf == nullptr) {
-            throw std::runtime_error(format("%s: no memory for the FFN of layer %d", __func__, il));
-        }
-        ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
-        bufs.emplace_back(buf);
         upload(r.dev, il, 0);
 
         if (n_cpu > 0) {
@@ -978,12 +1183,16 @@ ggml_tensor * llama_ffn_split::build(const llm_graph_context & g, ggml_tensor * 
     };
 
     ggml_build_forward_expand(g.gf, cur);
-    if (cur->ne[1] > MAX_CPU_TOKENS && l.cpu) {
+    // not cur->ne[1]: the last layer has only the rows of the outputs, but a large batch can write to the memory of the extra part
+    if (g.n_tokens > MAX_CPU_TOKENS && l.cpu) {
+        if (l.large.gate != nullptr) {
+            // the part of the device comes second, so large.down has time to load
+            ggml_tensor * x   = act(l.large).second;
+            ggml_tensor * res = down(l.dev.down, act(l.dev).second);
+            return ggml_add(g.ctx0, res, down(l.large.down, x));
+        }
         // the columns of a part of ffn_down are not contiguous in the file, so upload all of it
         ggml_tensor * x = act(l.dev).second;
-        if (l.large.gate != nullptr) {
-            return down(l.large.down, ggml_concat(g.ctx0, x, act(l.large).second, 0));
-        }
         if (l.n_extra > 0) {
             x = ggml_concat(g.ctx0, x, act(l.extra).second, 0);
         }

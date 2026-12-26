@@ -58,7 +58,7 @@ private:
         part dev;
         part extra; // in the memory of a region
         part ring;  // in a slot of the ring
-        part large; // for the batches that the device computes: the rows after dev and all of ffn_down, in the slots of the ring
+        part large; // for the batches that the device computes: all neurons after dev, in the slots of the ring
         part host;  // the same in the model file, if there is no ring
         const char * pinned[3] = {}; // the data of large
         std::unique_ptr<ggml_cpu_ffn, void (*)(ggml_cpu_ffn *)> cpu{ nullptr, ggml_cpu_ffn_free };
@@ -79,7 +79,8 @@ private:
 
     void load     (const std::vector<region> & regions);
     void make     (part & p, ggml_context * ctx, int il, int64_t n, const char * suffix) const;
-    void pack     (const part & p, int il, int64_t first, const std::function<void(ggml_tensor * t, const void * data)> & set) const;
+    // set: the rows of data are stride bytes apart
+    void pack     (const part & p, int il, int64_t first, const std::function<void(ggml_tensor * t, const char * data, size_t stride)> & set) const;
     void upload   (const part & p, int il, int64_t first) const;
     void load_ring();
     void set_ring (int id);

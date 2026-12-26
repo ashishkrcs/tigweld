@@ -857,6 +857,10 @@ void llama_memory_recurrent::state_write(llama_io_write_i & io, llama_seq_id seq
         return;
     }
 
+    if (io.pos_end >= 0 && io.pos_end <= seq_pos_max(seq_id)) {
+        throw std::runtime_error("a recurrent memory has only the last state");
+    }
+
     std::vector<std::pair<uint32_t, uint32_t>> cell_ranges; // ranges, from inclusive, to exclusive
     std::vector<std::pair<uint32_t, uint32_t>> cell_ranges_data; // logical source row ranges
     uint32_t cell_count = 0;

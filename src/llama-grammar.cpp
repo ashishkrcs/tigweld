@@ -474,6 +474,65 @@ size_t llama_grammar_trigger_pattern::find(const std::string & input) const {
     return std::string::npos;
 }
 
+char llama_grammar_trigger_last_char(const std::string & pattern) {
+    std::vector<std::pair<bool, char>> groups; // is it a lookahead, last character before it
+    bool in_lookahead = false;
+    char last = 0;
+
+    for (size_t i = 0; i < pattern.size(); ++i) {
+        const char c = pattern[i];
+        switch (c) {
+            case '\\':
+                // classes, word boundaries and back references
+                if (++i == pattern.size() || isalnum((unsigned char) pattern[i])) {
+                    return 0;
+                }
+                last = pattern[i];
+                break;
+            case '(': {
+                const bool negative = pattern.compare(i, 3, "(?!") == 0;
+                if (in_lookahead || (!negative && pattern.compare(i, 2, "(?") == 0 && pattern.compare(i, 3, "(?:") != 0)) {
+                    return 0;
+                }
+                groups.emplace_back(negative, last);
+                in_lookahead = negative;
+                last = 0;
+                i += pattern.compare(i, 2, "(?") == 0 ? 2 : 0;
+            } break;
+            case ')':
+                if (groups.empty()) {
+                    return 0;
+                }
+                if (groups.back().first) {
+                    last         = groups.back().second;
+                    in_lookahead = false;
+                }
+                groups.pop_back();
+                break;
+            case '[':
+                while (++i < pattern.size() && pattern[i] != ']') {
+                    i += pattern[i] == '\\' ? 1 : 0;
+                }
+                last = 0;
+                break;
+            case '|':
+            case '^':
+            case '$':
+                return 0;
+            case '.':
+            case '*':
+            case '+':
+            case '?':
+            case '{':
+            case '}':
+                last = 0;
+                break;
+            default:
+                last = c;
+        }
+    }
+    return last;
+}
 
 //
 // implementation
@@ -1647,6 +1706,7 @@ struct llama_grammar * llama_grammar_init_impl(
         auto & trigger = vec_trigger_patterns.emplace_back();
         trigger.pattern = trigger_patterns[i];
         trigger.regex = std::regex(trigger.pattern);
+        trigger.last  = llama_grammar_trigger_last_char(trigger.pattern);
     }
 
     auto opaque_tokens = llama_grammar_opaque_tokens(vec_rules);
@@ -1743,6 +1803,10 @@ void llama_grammar_accept_impl(struct llama_grammar & grammar, llama_token token
             grammar.trigger_buffer += piece;
 
             for (const auto & trigger_pattern : grammar.trigger_patterns) {
+                // the text before this piece has no match, so a match must end in the piece
+                if (trigger_pattern.last != 0 && piece.find(trigger_pattern.last) == std::string::npos) {
+                    continue;
+                }
                 auto start = trigger_pattern.find(grammar.trigger_buffer);
                 if (start != std::string::npos) {
                     grammar.awaiting_trigger = false;

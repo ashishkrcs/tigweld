@@ -1838,6 +1838,38 @@ struct ft_spec_adaptive {
     }
 };
 
+// Takes the candidates out that the top-p and min-p of the request would cut, as the target does it before the temperature.
+// A draft from the tail is nearly always rejected.
+static void dflash2_trim(std::vector<float> & probs, const float * scores, float top_p, float min_p) {
+    if (top_p >= 1.0f && min_p <= 0.0f) {
+        return;
+    }
+    const size_t n = probs.size();
+
+    std::vector<std::pair<float, size_t>> order(n); // prob at temperature 1
+    const float s_max = *std::max_element(scores, scores + n);
+    float sum = 0.0f;
+    for (size_t k = 0; k < n; ++k) {
+        order[k] = { std::exp(scores[k] - s_max), k };
+        sum += order[k].first;
+    }
+    std::sort(order.begin(), order.end(), [](const auto & a, const auto & b) { return a.first > b.first; });
+
+    float cum  = 0.0f;
+    float left = 0.0f;
+    for (size_t i = 0; i < n; ++i) {
+        const auto [p, k] = order[i];
+        if (i > 0 && (cum >= top_p*sum || p < min_p)) {
+            probs[k] = 0.0f;
+        }
+        cum  += p;
+        left += probs[k];
+    }
+    for (float & p : probs) {
+        p /= left;
+    }
+}
+
 // DFlash2: walks the lattice of the selector over the top-k candidates of the block
 struct common_speculative_impl_draft_dflash2 final : public common_speculative_impl_draft_dflash {
     int32_t selector_top_k = 0;
@@ -1985,6 +2017,8 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                     }
                 }
                 if (sample) {
+                    dflash2_trim(probs, scores, dp.top_p, dp.min_p);
+
                     // ggml_top_k leaves candidates unordered, so walk them by token id to keep a seed's draft stable
                     sorted_idx.resize(top_k);
                     for (int32_t k = 0; k < top_k; ++k) {
@@ -2005,7 +2039,9 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                     auto & q = dp.result_q->emplace_back();
                     q.reserve(top_k);
                     for (int32_t k = 0; k < top_k; ++k) {
-                        q.push_back({ (llama_token) row[k], scores[k], probs[k] });
+                        if (probs[k] > 0.0f) {
+                            q.push_back({ (llama_token) row[k], scores[k], probs[k] });
+                        }
                     }
                 }
                 result.push_back((llama_token) row[predecessor]);

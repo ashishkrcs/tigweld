@@ -36,7 +36,9 @@ namespace {
 using moe_x86::block_x;
 
 constexpr int     ROWS   = 8;
-constexpr int64_t CHUNK  = 64; // rows that a thread takes at a time
+constexpr int64_t UNIT   = 16; // a thread takes 1 to MAX_UNITS units of rows at a time
+constexpr int64_t MAX_UNITS = 4;
+constexpr int64_t CHUNK  = UNIT*MAX_UNITS;
 constexpr int     MAX_NR = 8;
 
 enum pack_kind {
@@ -603,35 +605,46 @@ struct l3_map {
     }
 };
 
-// chunks of work, each L3 cache has its own range. A thread helps the others when its range is done
-struct chunk_queue {
+// rows of work, each L3 cache has its own range. A thread helps the others when its range is done
+// near the end of a range it takes fewer rows, so that all threads end at about the same time
+struct row_queue {
     struct alignas(64) range {
         std::atomic<int64_t> next{0};
         int64_t end = 0;
     };
     range r[MAX_L3];
-    int   n = 1;
+    int     n         = 1;
+    int64_t min_units = 1;
+    int64_t per_take  = 1; // the units that are left in a range per unit that a thread takes
 
-    void set(int64_t n_chunks, int n_l3) {
-        n = n_l3;
+    // whole chunks per L3 cache, see read_order
+    void set(int64_t n_rows, int n_l3, int nth, bool whole) {
+        const int64_t n_chunks = (n_rows + CHUNK - 1)/CHUNK;
+        n         = n_l3;
+        min_units = whole ? MAX_UNITS : 1;
+        per_take  = std::max(1, 2*nth/n_l3);
         for (int i = 0; i < n; ++i) {
-            r[i].end = n_chunks*(i + 1)/n;
-            r[i].next.store(n_chunks*i/n, std::memory_order_relaxed);
+            r[i].end = std::min(n_chunks*(i + 1)/n*MAX_UNITS, (n_rows + UNIT - 1)/UNIT);
+            r[i].next.store(n_chunks*i/n*MAX_UNITS, std::memory_order_relaxed);
         }
     }
 
-    // -1 if all are taken
-    int64_t take(int l3) {
+    // the rows first to last - 1, false if all are taken
+    bool take(int l3, int64_t & first, int64_t & last) {
         for (int i = 0; i < n; ++i) {
             range & q = r[(l3 + i)%n];
-            if (q.next.load(std::memory_order_relaxed) < q.end) {
-                const int64_t c = q.next.fetch_add(1, std::memory_order_relaxed);
+            const int64_t left = q.end - q.next.load(std::memory_order_relaxed);
+            if (left > 0) {
+                const int64_t k = std::max(min_units, std::min(left/per_take, MAX_UNITS));
+                const int64_t c = q.next.fetch_add(k, std::memory_order_relaxed);
                 if (c < q.end) {
-                    return c;
+                    first = c*UNIT;
+                    last  = std::min(c + k, q.end)*UNIT;
+                    return true;
                 }
             }
         }
-        return -1;
+        return false;
     }
 };
 
@@ -724,7 +737,7 @@ struct ggml_cpu_ffn_work {
     std::vector<float> act;
     spin_barrier barrier;
     l3_map       l3;
-    chunk_queue  queue;
+    row_queue    queue;
     alignas(64) std::atomic<int> n_done{0};
     std::unique_ptr<read_ahead> ahead;
 };
@@ -1060,13 +1073,15 @@ void ggml_cpu_ffn_compute(struct ggml_tensor * dst, int ith, int nth, void * use
     w.barrier.wait(nth, [&] {
         w.in .resize(nr*f.gate.n_in/QK_K);
         w.mid.resize(nr*n/QK_K);
-        if (w.act.size() < (size_t) (nr*n)) {
-            w.act.resize(nr*n);
+        if (w.act.size() < (size_t) (nr*n + 16)) {
+            w.act.resize(nr*n + 16);
         }
         w.in .max_sum = 0;
         w.mid.max_sum = 0;
-        w.queue.set(n/CHUNK, w.l3.n);
+        w.queue.set(n, w.l3.n, nth, f.gate.info->kind == PACK_K || f.up.info->kind == PACK_K);
     });
+    // no cache line belongs to two threads
+    float * act = (float *) GGML_PAD((uintptr_t) w.act.data(), 64);
     convert_rows(w.in, (const float *) x->data, x->nb[1]/sizeof(float), f.gate.n_in, nr, f.gate.info, f.up.info, ith, nth);
     w.barrier.wait(nth, [] {});
     convert_bias(w.in, f.gate.n_in, nr, f.gate.info, f.up.info, ith, nth);
@@ -1082,10 +1097,11 @@ void ggml_cpu_ffn_compute(struct ggml_tensor * dst, int ith, int nth, void * use
     }
     const far_reader far_none;
 
-    for (int64_t c; (c = w.queue.take(l3)) >= 0;) {
-        const int64_t r = c*CHUNK;
-        // a chunk of another L3 cache has no place in the order
-        const bool own = c >= far.order.a0 && c < far.order.a0 + far.order.n0;
+    for (int64_t r, r_end; w.queue.take(l3, r, r_end);) {
+        const int64_t n_rows = r_end - r;
+        // the rows of another L3 cache have no place in the order
+        const int64_t r_own = r - far.order.a0*CHUNK;
+        const bool    own   = r_own >= 0 && r_own < far.order.n0*CHUNK;
         float g[CHUNK*MAX_NR];
         float u[CHUNK*MAX_NR];
         for (int j = 0; j < nr; j += MAX_NR) {
@@ -1095,37 +1111,38 @@ void ggml_cpu_ffn_compute(struct ggml_tensor * dst, int ith, int nth, void * use
             for (auto & t : todo) {
                 const int64_t nb = t.w.n_in/QK_K;
                 if (t.w.info->kind == PACK_K) {
-                    ggml_cpu_few_rows(t.w.type, t.w.n_in, (const char *) t.w.data + (r0 + r)*t.w.stride, t.w.stride, 0, CHUNK, (const char *) (w.in.k.data() + j*nb), nb*sizeof(block_q8_K), m, t.out, CHUNK);
+                    ggml_cpu_few_rows(t.w.type, t.w.n_in, (const char *) t.w.data + (r0 + r)*t.w.stride, t.w.stride, 0, n_rows, (const char *) (w.in.k.data() + j*nb), nb*sizeof(block_q8_K), m, t.out, CHUNK);
                     continue;
                 }
                 const tile_fn fn = get_tile(t.w.info->kind, needs_halves(*t.w.info, w.in.max_sum.load(std::memory_order_relaxed)), m);
-                for (int64_t i = 0; i < CHUNK; i += ROWS) {
+                for (int64_t i = 0; i < n_rows; i += ROWS) {
+                    const size_t pos = (r_own + i)/CHUNK*(far.order.sg + far.order.su) + t.ibias*far.order.sg + (r_own + i)%CHUNK/ROWS*t.w.stride;
                     fn(*t.w.info, *t.w.tab, t.w.data + (r0 + r + i)/ROWS*t.w.stride, nb, w.in.y + j*nb, t.ibias, t.out + i, CHUNK,
-                        own && j == 0 ? far.get((c - far.order.a0)*(far.order.sg + far.order.su) + t.ibias*far.order.sg + i/ROWS*t.w.stride, t.w.stride, nb) : far_lines());
+                        own && j == 0 ? far.get(pos, t.w.stride, nb) : far_lines());
                 }
             }
             for (int k = 0; k < m; ++k) {
-                float * out = w.act.data() + (j + k)*n + r;
-                ggml_vec_silu_f32(CHUNK, out, g + k*CHUNK);
-                for (int64_t i = 0; i < CHUNK; ++i) {
+                float * out = act + (j + k)*n + r;
+                ggml_vec_silu_f32(n_rows, out, g + k*CHUNK);
+                for (int64_t i = 0; i < n_rows; ++i) {
                     out[i] *= u[k*CHUNK + i];
                 }
             }
         }
     }
     w.barrier.wait(nth, [&] {
-        w.queue.set((f.down.n_out + CHUNK - 1)/CHUNK, w.l3.n);
+        w.queue.set(f.down.n_out, w.l3.n, nth, f.down.info->kind == PACK_K);
     });
-    convert_rows(w.mid, w.act.data(), n, n, nr, f.down.info, nullptr, ith, nth);
+    convert_rows(w.mid, act, n, n, nr, f.down.info, nullptr, ith, nth);
     w.barrier.wait(nth, [] {});
     convert_bias(w.mid, n, nr, f.down.info, nullptr, ith, nth);
     w.barrier.wait(nth, [] {});
 
-    for (int64_t c; (c = w.queue.take(l3)) >= 0;) {
-        const int64_t r = c*CHUNK;
-        const bool own = c >= far.order.a1 && c < far.order.a1 + far.order.n1;
-        const size_t pos = far.order.n0*(far.order.sg + far.order.su) + (c - far.order.a1)*far.order.sd;
-        mul_rows(f.down, r0, w.mid, 0, r, std::min(r + CHUNK, f.down.n_out), nr, (float *) dst->data + r, dst->nb[1]/sizeof(float), own ? far : far_none, pos);
+    for (int64_t r, r_end; w.queue.take(l3, r, r_end);) {
+        const int64_t r_own = r - far.order.a1*CHUNK;
+        const bool    own   = r_own >= 0 && r_own < far.order.n1*CHUNK;
+        const size_t  pos   = far.order.n0*(far.order.sg + far.order.su) + r_own/ROWS*(far.order.sd/(CHUNK/ROWS));
+        mul_rows(f.down, r0, w.mid, 0, r, std::min(r_end, f.down.n_out), nr, (float *) dst->data + r, dst->nb[1]/sizeof(float), own ? far : far_none, pos);
     }
     if (w.ahead && w.n_done.fetch_add(1) == nth - 1) {
         w.n_done.store(0);

@@ -35,6 +35,9 @@ LLAMA_API bool llama_arch_supports_mixed_batch(llm_arch arch);
 // FIXME temporary function for better error messages
 LLAMA_API bool llama_arch_supports_save(llm_arch arch);
 
+// whether the sampler is a lazy grammar that waits for its trigger: it accepts tokens but does not change the candidates
+LLAMA_API bool llama_sampler_grammar_is_waiting(const struct llama_sampler * smpl);
+
 LLAMA_API bool llama_uses_kv_rows(const struct llama_context * ctx);
 
 // Make the layer inputs enabled with llama_set_embeddings_layer_inp() read the input of the layer's attention
@@ -271,6 +274,11 @@ LLAMA_API uint32_t llama_model_n_tokens_delay(const struct llama_model * model);
 
 // each sequence is paired with an unconditional one at n_seq_max / 2 + seq_id, in a unified KV cache
 LLAMA_API bool llama_model_classifier_free_guidance(const struct llama_model * model);
+
+// like llama_state_seq_get_size_ext() and llama_state_seq_get_data_ext(), for the state as it was before the token at pos_end
+// only for a KV cache. With SWA the cells before pos_end can be gone, see llama_memory_seq_pos_min()
+LLAMA_API size_t llama_state_seq_get_size_until(struct llama_context * ctx, llama_seq_id seq_id, llama_pos pos_end, llama_state_seq_flags flags);
+LLAMA_API size_t llama_state_seq_get_data_until(struct llama_context * ctx, uint8_t * dst, size_t size, llama_seq_id seq_id, llama_pos pos_end, llama_state_seq_flags flags);
 
 // TIGWELD_PLE_AHEAD=1: start to read the rows of a lazy token table for a batch that comes later, does not wait for the reads
 // tokens holds n_prev tokens before the batch and the n_tokens tokens of the batch

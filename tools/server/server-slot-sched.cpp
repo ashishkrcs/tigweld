@@ -1155,6 +1155,23 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         }
     }
 
+    if (best.it == states.cend()) {
+        // the place where a known chat has changed
+        int n_same = 0;
+        int n_cached = 0;
+        for (const auto & state : states) {
+            const int n = state.prompt.tokens.get_common_prefix(tokens_new);
+            if (n > n_same) {
+                n_same   = n;
+                n_cached = state.prompt.n_tokens();
+            }
+        }
+        if (n_same > 0) {
+            SRV_INF("slot %d: no saved prompt is used, the closest one has %d tokens, the first %d of %zu are the same\n", id_slot, n_cached, n_same, tokens_new.size());
+        }
+        return true;
+    }
+
     // an empty erase gives a mutable iterator to the same entry, its prompt is moved out below
     const auto it_best = states.erase(best.it, best.it);
 

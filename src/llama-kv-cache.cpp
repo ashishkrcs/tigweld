@@ -2055,15 +2055,8 @@ bool llama_kv_cache::can_use_mask_lens(const llama_ubatch & ubatch, bool reserve
     const auto & cells = v_cells[0];
 
     const uint32_t n = cells.used_max_p1();
-    llama_pos prev = -1;
-    for (uint32_t i = 0; i < n; ++i) {
-        if (cells.is_empty(i) || cells.pos_get(i) <= prev || !cells.seq_has(i, seq_id)) {
-            return false;
-        }
-        prev = cells.pos_get(i);
-    }
 
-    return true;
+    return cells.get_used() == n && cells.seq_n_cells(seq_id) == n && cells.pos_grows(n);
 }
 
 void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const {
@@ -2583,6 +2576,14 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
 
         const auto & cells = v_cells[s];
 
+        llama_pos pos_max = -1;
+        if (seq_id != -1) {
+            pos_max = cells.seq_pos_max(seq_id);
+            if (io.pos_end >= 0) {
+                pos_max = std::min(pos_max, io.pos_end - 1);
+            }
+        }
+
         // Count the number of cells with the specified seq_id
         // Find all the ranges of cells with this seq id (or all, when -1)
         uint32_t cell_range_begin = cells.size();
@@ -2595,9 +2596,9 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
 
             // check the cell is not SWA-masked
             if (add_cell && seq_id != -1) {
-                const bool is_masked = llama_hparams::is_masked_swa(n_swa, swa_type, cells.pos_get(i), cells.seq_pos_max(seq_id));
+                const llama_pos pos = cells.pos_get(i);
 
-                add_cell = !is_masked;
+                add_cell = pos <= pos_max && !llama_hparams::is_masked_swa(n_swa, swa_type, pos, pos_max);
             }
 
             if (add_cell) {

@@ -763,6 +763,20 @@ public:
         return pos[i];
     }
 
+    // whether the position grows from cell to cell in [0, n)
+    // note: call only if these cells are not empty
+    bool pos_grows(uint32_t n) const {
+        assert(n <= pos.size());
+
+        // no early exit, so that the compiler can vectorize it
+        int32_t res = 1;
+        for (uint32_t i = 1; i < n; ++i) {
+            res &= pos[i] > pos[i - 1];
+        }
+
+        return res;
+    }
+
     const llama_kv_cell_ext & ext_get(uint32_t i) const {
         assert(i < pos.size());
         assert(pos[i] != -1);

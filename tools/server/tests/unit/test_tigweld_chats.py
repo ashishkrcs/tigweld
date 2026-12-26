@@ -1,5 +1,6 @@
 import os
 import random
+import re
 import shutil
 import tempfile
 
@@ -446,6 +447,44 @@ def test_chats_with_the_same_start_do_not_fit(monkeypatch, tmp_path):
     for prompt in [chat_b, chat_a, chat_b]:
         timings = process_prompt(prompt + [7, 8, 9])
         assert timings["cache_n"] >= len(prompt)
+
+
+# the checkpoints inside of a batch are at the same tokens as the ones that end a batch, and hold the same state
+def test_late_checkpoints(monkeypatch):
+    system = {"role": "system", "content": words(1, 900)}
+    long_chat = [system, {"role": "user", "content": words(2, 300)}, {"role": "assistant", "content": words(3, 30)}]
+    chats = [
+        long_chat[:2],
+        [system, {"role": "user", "content": words(4, 70)}],
+        long_chat + [{"role": "user", "content": words(5, 90)}],
+        long_chat + [{"role": "user", "content": words(6, 20)}],
+        long_chat[:2],
+    ]
+    runs = []
+    for late in ["0", "1"]:
+        monkeypatch.setenv("TIGWELD_CKPT_LATE", late)
+        use_swa_model()
+        server.n_batch = 256
+        server.server_metrics = True
+        server.start()
+
+        def answer(messages, **kwargs):
+            res = chat(messages, max_tokens=8, temperature=0.0, logprobs=True, top_logprobs=1, **kwargs)
+            return res["timings"]["cache_n"], [(t["id"], t["logprob"]) for t in res["choices"][0]["logprobs"]["content"]]
+
+        cached = [answer(c) for c in chats]
+        res = server.make_request("GET", "/metrics")
+        n_decode = int(re.search(r"^llamacpp:n_decode_total (\d+)", res.body, re.M)[1])
+        for i, c in enumerate(chats):
+            _, fresh = answer(c, cache_prompt=False)
+            assert [t for t, _ in cached[i][1]] == [t for t, _ in fresh]
+            # another split into batches changes the last digits
+            assert [p for _, p in cached[i][1]] == pytest.approx([p for _, p in fresh], abs=0.1)
+        server.stop()
+        runs.append(([n for n, _ in cached], n_decode))
+
+    assert runs[1][0] == runs[0][0] and min(runs[1][0][1:]) >= 900
+    assert runs[1][1] <= runs[0][1] - len(chats)
 
 
 def test_stop_during_an_answer(monkeypatch, tmp_path):

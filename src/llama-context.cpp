@@ -5271,8 +5271,9 @@ size_t llama_context::state_set_data(const uint8_t * src, size_t size) {
 
 static constexpr uint32_t io_magic = 0xaf143cd8;
 
-size_t llama_context::state_seq_get_size(llama_seq_id seq_id, llama_state_seq_flags flags) {
+size_t llama_context::state_seq_get_size(llama_seq_id seq_id, llama_state_seq_flags flags, llama_pos pos_end) {
     llama_io_write_dummy io(flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE);
+    io.pos_end = pos_end;
     try {
         io.write(&io_magic, sizeof(io_magic));
         io.write(&seq_id, sizeof(seq_id));
@@ -5284,7 +5285,7 @@ size_t llama_context::state_seq_get_size(llama_seq_id seq_id, llama_state_seq_fl
     }
 }
 
-size_t llama_context::state_seq_get_data(llama_seq_id seq_id, uint8_t * dst, size_t size, llama_state_seq_flags flags) {
+size_t llama_context::state_seq_get_data(llama_seq_id seq_id, uint8_t * dst, size_t size, llama_state_seq_flags flags, llama_pos pos_end) {
     std::unique_ptr<llama_io_write_i> io;
     if (flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) {
         io = std::make_unique<llama_io_write_device>(dst, size, mem_storage[seq_id]);
@@ -5304,6 +5305,7 @@ size_t llama_context::state_seq_get_data(llama_seq_id seq_id, uint8_t * dst, siz
     } else {
         io = std::make_unique<llama_io_write_host>(dst, size);
     }
+    io->pos_end = pos_end;
 
     try {
         io->write(&io_magic, sizeof(io_magic));
@@ -6552,6 +6554,17 @@ size_t llama_state_seq_get_data_ext(llama_context * ctx, uint8_t * dst, size_t s
 
 void llama_state_seq_wait(llama_context * ctx) {
     ctx->state_seq_wait();
+}
+
+size_t llama_state_seq_get_size_until(llama_context * ctx, llama_seq_id seq_id, llama_pos pos_end, llama_state_seq_flags flags) {
+    return ctx->state_seq_get_size(seq_id, flags, pos_end);
+}
+
+size_t llama_state_seq_get_data_until(llama_context * ctx, uint8_t * dst, size_t size, llama_seq_id seq_id, llama_pos pos_end, llama_state_seq_flags flags) {
+    ctx->state_seq_wait();
+    ctx->synchronize();
+
+    return ctx->state_seq_get_data(seq_id, dst, size, flags, pos_end);
 }
 
 size_t llama_state_seq_set_data_ext(llama_context * ctx, const uint8_t * src, size_t size, llama_seq_id seq_id, llama_state_seq_flags flags) {
