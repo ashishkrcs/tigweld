@@ -1767,7 +1767,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
         const char * env = getenv("TIGWELD_SHEXP_EARLY");
         return env != nullptr && atoi(env) != 0;
     }();
-    moe_side = shexp_early ? ffn_shexp : nullptr;
+    if (shexp_early && ffn_shexp != nullptr) {
+        moe_side = [&] { ggml_build_forward_expand(gf, ffn_shexp); };
+    }
 
     ggml_tensor * moe_out =
         build_moe_ffn(cur,

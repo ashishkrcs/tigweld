@@ -55,6 +55,7 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
         ggml-cpu/vec.h
         ggml-cpu/vec.cpp
         ggml-cpu/moe-host.cpp
+        ggml-cpu/moe-relu.cpp
         ggml-cpu/few-rows.h
         ggml-cpu/few-rows.cpp
         ggml-cpu/ffn-host.cpp

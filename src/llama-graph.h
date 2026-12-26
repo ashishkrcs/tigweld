@@ -24,6 +24,7 @@ struct llama_prec_policy;
 struct llama_hadamard;
 
 class llama_moe_cache;
+struct llama_moe_store;
 class llama_draft_vocab;
 struct llama_weight_scales;
 
@@ -908,6 +909,7 @@ struct llm_graph_params {
     const llama_memory_context_i * mctx;
     const llama_cross            * cross;
     const llama_moe_cache        * moe_cache;
+    const llama_moe_store        * moe_store;
     const llama_draft_vocab      * draft_vocab;
 
     ggml_tensor * layer_inp_dev = nullptr; // own layer input device buffer (write)
@@ -1197,11 +1199,12 @@ struct llm_graph_context {
     const llama_memory_context_i * mctx;
     const llama_cross            * cross;
     const llama_moe_cache        * moe_cache;
+    const llama_moe_store        * moe_store;
     const llama_draft_vocab      * draft_vocab;
 
-    // built with the experts that a MoE layer reads from its cache, so that the device computes it while the host computes the others
-    // set before build_moe_ffn, nullptr if none
-    ggml_tensor * moe_side = nullptr;
+    // adds work to the graph right after the experts that a MoE layer reads from its cache, so that the device does it while the host computes the others
+    // set before build_moe_ffn, which calls it only if the host computes experts. nullptr if none
+    std::function<void()> moe_side;
 
     const llama_hadamard * hdmd;
 

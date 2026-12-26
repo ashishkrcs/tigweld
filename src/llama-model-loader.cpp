@@ -1228,7 +1228,7 @@ ggml_backend_buffer_type_t llama_model_loader::lazy_read::buft() {
     return ggml_backend_dev_buffer_type(cpu_dev);
 }
 
-bool llama_model_loader::lazy_read::add(const std::string & name, const ggml_tensor * t, const llama_tensor_weight * w) {
+bool llama_model_loader::lazy_read::add(const std::string & name, const ggml_tensor * t, const llama_tensor_weight * w, bool any_size) {
     if (mode == LLAMA_LAZY_MODE_OFF) {
         return false;
     }
@@ -1239,7 +1239,7 @@ bool llama_model_loader::lazy_read::add(const std::string & name, const ggml_ten
         const char * env = getenv("TIGWELD_LAZY_MIN_MIB");
         return (env != nullptr && atoi(env) > 0 ? (size_t) atoi(env) : 4096) * 1024 * 1024;
     }();
-    if (mode != LLAMA_LAZY_MODE_ON && ggml_nbytes(t) <= auto_min_size) {
+    if (mode != LLAMA_LAZY_MODE_ON && !any_size && ggml_nbytes(t) <= auto_min_size) {
         return false;
     }
 
@@ -1549,7 +1549,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
 
     if (flags & TENSOR_READ_LAZY) {
         // the decision must not depend on the load mode, or the memory-fit pass (no_alloc, no mmap)
-        is_lazy = lazy.add(tn.str(), cur, no_alloc ? nullptr : &require_weight(tn.str().c_str()));
+        is_lazy = lazy.add(tn.str(), cur, no_alloc ? nullptr : &require_weight(tn.str().c_str()), flags & TENSOR_LAZY_ANY_SIZE);
     }
 
     ggml_tensor t_meta = *cur;

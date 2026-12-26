@@ -34,6 +34,7 @@ set(LLAMA_CORE_SOURCES
     llama-ablate.cpp
     llama-ffn-split.cpp
     llama-moe-cache.cpp
+    llama-moe-store.cpp
     llama-memory-hybrid.cpp
     llama-memory-hybrid-iswa.cpp
     llama-memory-hybrid-idx.cpp

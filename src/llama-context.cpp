@@ -14,6 +14,7 @@
 #include "llama-mmap.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
+#include "llama-moe-store.h"
 #include "llama-draft-vocab.h"
 #include "llama-ext.h"
 #include "llama-sampler.h"
@@ -672,6 +673,13 @@ llama_context::llama_context(
             moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share);
         } else if (llama_moe_cache::required(model)) {
             throw std::runtime_error("the experts that are not in host memory need a MoE cache (moe_cache_size > 0)");
+        }
+
+        if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT) {
+            moe_store = llama_moe_store::create(model);
+            if (moe_store) {
+                moe_store->fill();
+            }
         }
 
         if (model.arch == LLM_ARCH_DFLASH && cparams.ctx_other != nullptr) {
@@ -4387,6 +4395,7 @@ llm_graph_params llama_context::graph_params(
         /*.mctx        =*/ mctx,
         /*.cross       =*/ &cross,
         /*.moe_cache   =*/ moe_cache_graph(),
+        /*.moe_store   =*/ moe_store.get(),
         /*.draft_vocab =*/ draft_vocab.get(),
         /*.layer_inp_dev =*/ layer_inp_dev,
         /*.layer_inp_src =*/ supports_embd_row() ? cparams.ctx_other->get_layer_inp_dev() : nullptr,

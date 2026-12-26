@@ -1159,6 +1159,7 @@ struct llama_model_base : public llama_model {
     const int TENSOR_ALLOW_RESHAPE;
     const int TENSOR_READ_LAZY;
     const int TENSOR_NO_SCALE;
+    const int TENSOR_LAZY_ANY_SIZE;
 
     explicit llama_model_base(const llama_model_params & params);
     virtual ~llama_model_base() = default;

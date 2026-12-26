@@ -157,6 +157,40 @@ extern "C" {
     GGML_BACKEND_API bool ggml_cpu_moe_experts_supported(const struct ggml_tensor * gate, const struct ggml_tensor * up, const struct ggml_tensor * down);
     GGML_BACKEND_API void ggml_cpu_moe_experts(struct ggml_tensor * dst, int ith, int nth, void * userdata);
 
+    // the experts of a MoE layer without a gate, w*down(relu(c*tanh(up x/c))^2) summed for each token, as a ggml_custom_4d op with GGML_N_TASKS_MAX and a ggml_cpu_moe_relu as its data
+    // dst: F32 [n_embd, n_tokens]
+    // src: input F32 [n_embd, n_tokens], selected experts I32 [n_used, n_tokens], weights F32 [1, n_used, n_tokens], optional map I32 [1, n_expert] with -1 for the experts to skip
+    // the down projections are by columns, in the same number of bytes: most hidden units are zero and their columns are not read
+    // the result does not depend on the number of threads or on the other tokens. The layers that share a work cannot run at the same time
+    struct ggml_cpu_moe_relu;
+    struct ggml_cpu_moe_relu_work;
+    struct ggml_cpu_moe_relu_params {
+        enum ggml_type type_up;
+        enum ggml_type type_down;
+        int64_t n_embd;
+        int64_t n_ff;
+        int32_t n_expert;
+        float   limit; // c, 0 for no limit
+        // optional: use gets the experts of an op, ascending, and how many of the n_tokens use each, before the op looks for their data
+        // done comes for each when its data is not needed any more, from any thread
+        void (*use) (void * data, const int32_t * experts, const int32_t * n_rows, int n, int n_tokens);
+        void (*done)(void * data, int32_t expert);
+        void * data;
+    };
+    GGML_BACKEND_API struct ggml_cpu_moe_relu_work * ggml_cpu_moe_relu_work_new     (void);
+    GGML_BACKEND_API void                            ggml_cpu_moe_relu_work_free    (struct ggml_cpu_moe_relu_work * work);
+    GGML_BACKEND_API void                            ggml_cpu_moe_relu_work_set_side(struct ggml_cpu_moe_relu_work * work, ggml_cpu_moe_side_t side, void * data); // see ggml_cpu_moe_state_set_side
+    GGML_BACKEND_API bool ggml_cpu_moe_relu_supported(enum ggml_type type_up, enum ggml_type type_down, int64_t n_embd, int64_t n_ff);
+    GGML_BACKEND_API struct ggml_cpu_moe_relu * ggml_cpu_moe_relu_new(const struct ggml_cpu_moe_relu_params * params, struct ggml_cpu_moe_relu_work * work); // NULL if not supported
+    GGML_BACKEND_API void ggml_cpu_moe_relu_free(struct ggml_cpu_moe_relu * layer);
+    // the data of an expert, up by rows and down by columns, or NULL. An op waits for the experts that have none
+    GGML_BACKEND_API void ggml_cpu_moe_relu_set(struct ggml_cpu_moe_relu * layer, int32_t expert, const void * up, const void * down);
+    GGML_BACKEND_API bool ggml_cpu_moe_relu_has(const struct ggml_cpu_moe_relu * layer, int32_t expert);
+    // a down projection with n_rows rows of n weights, by rows as in the model file <-> by columns
+    GGML_BACKEND_API void ggml_cpu_moe_relu_to_columns(enum ggml_type type, const void * rows, void * columns, int64_t n_rows, int64_t n);
+    GGML_BACKEND_API void ggml_cpu_moe_relu_to_rows   (enum ggml_type type, const void * columns, void * rows, int64_t n_rows, int64_t n);
+    GGML_BACKEND_API void ggml_cpu_moe_relu_compute(struct ggml_tensor * dst, int ith, int nth, void * userdata);
+
     // some neurons of a SwiGLU FFN (without bias), packed for the CPU and computed as a ggml_custom_4d op with GGML_N_TASKS_MAX and the ggml_cpu_ffn as its data
     // dst: F32 [n_embd, n_tokens], src: input F32 [n_embd, n_tokens]
     // the data of the matrices must be in host memory, it is copied. first and n are multiples of 256. The FFNs that share a work cannot run at the same time
