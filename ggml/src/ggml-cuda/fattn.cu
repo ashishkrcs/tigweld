@@ -771,7 +771,10 @@ static bool ggml_cuda_flash_attn_ext_mma_q4_supported(const int device, const gg
     const ggml_tensor * K    = dst->src[1];
     const ggml_tensor * V    = dst->src[2];
     const ggml_tensor * mask = dst->src[3];
+    // the kernel reads the rows as 32-bit words
+    const auto aligned = [](const ggml_tensor * t) { return (t->view_offs | t->nb[1] | t->nb[2] | t->nb[3]) % 4 == 0; };
     return K->type == GGML_TYPE_Q4_0 && V->type == GGML_TYPE_Q4_0 && K->ne[0] == 128 && V->ne[0] == 128 && (K->data != V->data || K->data == nullptr) &&
+        aligned(K) && aligned(V) &&
         mask && mask->ne[2] == 1 && dst->src[5] == nullptr && !ggml_flash_attn_ext_has_bias(dst) &&
         ggml_get_op_params_f32(dst, 1) == 0.0f && ggml_get_op_params_f32(dst, 2) == 0.0f &&
         K->ne[1] % FATTN_KQ_STRIDE == 0 && ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(cc, dst) == 8;

@@ -529,6 +529,147 @@ static __device__ __forceinline__ void flash_attn_ext_f16_load_mask(
     }
 }
 
+// with a mask of visible K/V cells per query: the K/V blocks after the last visible cell of the tile are not read
+template<int ncols1, int nbatch_fa>
+static __device__ __forceinline__ int flash_attn_ext_f16_lens_stop(const half * const __restrict__ mask_h, const int j0, const uint3 ne01) {
+    const int32_t * lens = (const int32_t *) mask_h;
+    int len = 0;
+#pragma unroll
+    for (int j = 0; j < ncols1; ++j) {
+        len = max(len, lens[fastmodulo(j0 + j, ne01)]);
+    }
+    return (len + nbatch_fa - 1) / nbatch_fa;
+}
+
+// The Q4_0 rows of a K or V tile. Each thread loads whole blocks with aligned 32-bit words and writes their values as FP16.
+// load() and store() are apart, so that the words of K and V can be on the way at the same time.
+// The rows have to start at a multiple of 4 bytes.
+template<int nwarps, int I, int J>
+struct flash_attn_ext_f16_q4_tile {
+    static constexpr int blocks_per_row = J / QK4_0;
+    static constexpr int rows_per_warp  = 32 / blocks_per_row;
+    static constexpr int stride_i       = nwarps * rows_per_warp;
+    static constexpr int npass          = (I + stride_i - 1) / stride_i;
+
+    static_assert(sizeof(block_q4_0) == 18, "bad block size");
+    static_assert(J % (2*QK4_0) == 0 && 32 % blocks_per_row == 0, "bad J");
+
+    uint32_t words[npass][5];
+
+    static __device__ __forceinline__ int get_row(const int ip) {
+        return ip*stride_i + threadIdx.y*rows_per_warp + threadIdx.x/blocks_per_row;
+    }
+
+    // rows >= i_sup are filled with the last row, they have to be masked
+    template<bool oob_check>
+    __device__ __forceinline__ void load(const block_q4_0 * const __restrict__ KV, const int stride_KV, const int k_VKQ_0, const int i_sup) {
+        const int ib = threadIdx.x % blocks_per_row;
+#pragma unroll
+        for (int ip = 0; ip < npass; ++ip) {
+            int i = get_row(ip);
+            if (oob_check || (ip + 1)*stride_i > I) {
+                i = min(i, min(I, i_sup) - 1);
+            }
+            // the odd blocks start 2 bytes after a word
+            const uint32_t * src = (const uint32_t *) ((const char *) (KV + int64_t(k_VKQ_0 + i)*stride_KV + ib) - 2*(ib % 2));
+#pragma unroll
+            for (int l = 0; l < 5; ++l) {
+                words[ip][l] = src[l];
+            }
+        }
+    }
+
+    template<int stride_tile, bool use_swizzle>
+    __device__ __forceinline__ void store(half2 * const __restrict__ tile_KV) const {
+        constexpr int cpy_nb = 16;
+        constexpr int cpy_ne = cpy_nb / sizeof(half2);
+        const int      ib    = threadIdx.x % blocks_per_row;
+        const uint32_t shift = ib % 2 == 0 ? 16 : 32;     // of the 16 data bytes, 32 is the next word
+        const uint32_t sel_d = ib % 2 == 0 ? 0x1010 : 0x3232;
+#pragma unroll
+        for (int ip = 0; ip < npass; ++ip) {
+            const int i = get_row(ip);
+            if ((ip + 1)*stride_i > I && i >= I) {
+                break;
+            }
+
+            const uint32_t d_bits = __byte_perm(words[ip][0], 0, sel_d);
+            const half2    d      = *((const half2 *) &d_bits);
+#pragma unroll
+            for (int l0 = 0; l0 < 4; l0 += cpy_ne/2) {
+                uint32_t q[cpy_ne/2];
+#pragma unroll
+                for (int l = 0; l < cpy_ne/2; ++l) {
+                    q[l] = __funnelshift_rc(words[ip][l0 + l], words[ip][l0 + l + 1], shift);
+                }
+                // the first 16 values are in the low nibbles of the bytes, the other ones in the high nibbles
+#pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    __align__(16) half2 val[cpy_ne];
+#pragma unroll
+                    for (int l = 0; l < cpy_ne/2; ++l) {
+                        // the nibbles in the mantissa of 1024.0
+                        const uint32_t v   = (q[l] >> (4*h)) & 0x0F0F0F0F;
+                        const uint32_t v01 = __byte_perm(v, 0x64646464, 0x4140);
+                        const uint32_t v23 = __byte_perm(v, 0x64646464, 0x4342);
+                        val[2*l + 0] = __hmul2(d, __hadd2(*((const half2 *) &v01), make_half2(-1032.0f, -1032.0f)));
+                        val[2*l + 1] = __hmul2(d, __hadd2(*((const half2 *) &v23), make_half2(-1032.0f, -1032.0f)));
+                    }
+                    const int offset = i*stride_tile + ib*QK4_0/2 + h*QK4_0/4 + 2*l0;
+                    if constexpr (use_swizzle) {
+                        ggml_cuda_memcpy_1<cpy_nb>(ggml_cuda_mma::swizzle<stride_tile>(tile_KV, offset, i), val);
+                    } else {
+                        ggml_cuda_memcpy_1<cpy_nb>(tile_KV + offset, val);
+                    }
+                }
+            }
+        }
+    }
+};
+
+// In FP16 a sum over many K/V cells loses the small values, so it moves to an FP32 sum after each NKB K/V blocks.
+// The FP32 sums are not used in between, so they can be spilled at a low cost.
+template<typename T_C, int ntiles, int cols_per_thread>
+struct flash_attn_ext_f16_sums {
+    static constexpr int NKB = 16;
+
+    float2 x[ntiles][T_C::ne];
+    float  KQ_max[cols_per_thread];
+
+    __device__ __forceinline__ flash_attn_ext_f16_sums() {
+#pragma unroll
+        for (int i = 0; i < ntiles; ++i) {
+#pragma unroll
+            for (int l = 0; l < T_C::ne; ++l) {
+                x[i][l] = make_float2(0.0f, 0.0f);
+            }
+        }
+#pragma unroll
+        for (int col = 0; col < cols_per_thread; ++col) {
+            KQ_max[col] = -FLT_MAX/2.0f;
+        }
+    }
+
+    __device__ __forceinline__ void add(T_C * const __restrict__ C, const float * const __restrict__ KQ_max_C) {
+#pragma unroll
+        for (int col = 0; col < cols_per_thread; ++col) {
+            const float KQ_max_diff = KQ_max[col] - KQ_max_C[col];
+            const float scale       = KQ_max_diff >= SOFTMAX_FTZ_THRESHOLD ? expf(KQ_max_diff) : 0.0f;
+            KQ_max[col] = KQ_max_C[col];
+#pragma unroll
+            for (int i = 0; i < ntiles; ++i) {
+#pragma unroll
+                for (int l = col; l < T_C::ne; l += cols_per_thread) {
+                    const float2 val = __half22float2(C[i].x[l]);
+                    x[i][l].x = scale*x[i][l].x + val.x;
+                    x[i][l].y = scale*x[i][l].y + val.y;
+                    C[i].x[l] = make_half2(0.0f, 0.0f);
+                }
+            }
+        }
+    }
+};
+
 template<int ncols1, int nbatch_fa>
 static __device__ __forceinline__ int * flash_attn_ext_f16_tile_bins(half * const tile_mask) {
     return (int *) (tile_mask + ncols1*(nbatch_fa + 8));
@@ -645,6 +786,20 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
     };
 
     const int k_VKQ_0 = kb0 * nbatch_fa;
+
+#if defined(TURING_MMA_AVAILABLE)
+    constexpr bool q4_tiles = nstages == 0 && !use_sparse && !V_is_K_view && std::is_same_v<T_K, block_q4_0> && std::is_same_v<T_V, block_q4_0> &&
+        nbatch_K2 == DKQ/2 && nbatch_V2 == DV/2;
+#else
+    constexpr bool q4_tiles = false;
+#endif // defined(TURING_MMA_AVAILABLE)
+    std::conditional_t<q4_tiles, flash_attn_ext_f16_q4_tile<nwarps, nbatch_fa, DKQp>, char> K_q4;
+    std::conditional_t<q4_tiles, flash_attn_ext_f16_q4_tile<nwarps, nbatch_fa, DVp>,  char> V_q4;
+    if constexpr (q4_tiles) {
+        K_q4.template load<oob_check>(K_h2, stride_K, k_VKQ_0, k_VKQ_sup);
+        V_q4.template load<oob_check>(V_h2, stride_V, k_VKQ_0, k_VKQ_sup);
+    }
+
 #if defined(TURING_MMA_AVAILABLE)
     T_C_KQ KQ_C[nbatch_fa/(np*(cols_per_warp == 8 ? T_C_KQ::I : T_C_KQ::J))];
 #elif defined(AMD_WMMA_AVAILABLE) || defined(AMD_MFMA_AVAILABLE)
@@ -677,7 +832,10 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
     for (int k0_start = (DKQp/2-1) - (DKQp/2-1) % nbatch_K2; k0_start >= 0; k0_start -= nbatch_K2) {
         const int k0_stop = k0_start + nbatch_K2 < DKQp/2 ? k0_start + nbatch_K2 : DKQp/2;
 
-        if constexpr (nstages <= 1) {
+        if constexpr (q4_tiles) {
+            K_q4.template store<stride_tile_K, swz>(tile_K);
+            __syncthreads();
+        } else if constexpr (nstages <= 1) {
             const int k0_diff = (k0_stop < DKQ/2 ? k0_stop : DKQ/2) - k0_start; // Only load the real head size from global memory.
             constexpr bool use_cp_async = nstages == 1;
             flash_attn_load_tile<warp_size, nwarps, nbatch_fa, 2*nbatch_K2, stride_tile_K, use_cp_async, oob_check, use_sparse, KV_indirection, swz, T_K, half2>
@@ -1047,7 +1205,10 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
         static_assert(DVp % (2*nbatch_V2) == 0, "bad loop size");
         const int i0_stop = i0_start + 2*nbatch_V2;
 
-        if constexpr (nstages <= 1) {
+        if constexpr (q4_tiles) {
+            V_q4.template store<stride_tile_V, swz>(tile_V);
+            __syncthreads();
+        } else if constexpr (nstages <= 1) {
             // An explicit DVp == DV short-circuit is needed here because the compiler may decide not to unroll the loop if the body is too large:
             const int i0_diff = ((DVp == DV || i0_stop < DV) ? i0_stop : DV) - i0_start; // Only load the real head size from global memory.
             if (!V_is_K_view || i0_stop > 2*nbatch_K2) {
@@ -1355,6 +1516,13 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
         KQ_max[col] = -FLT_MAX/2.0f;
     }
 
+#if defined(TURING_MMA_AVAILABLE)
+    // Quantized K/V are for long contexts.
+    constexpr bool sum_f32 = std::is_same_v<T_K, block_q4_0> && cols_per_warp == 16;
+    flash_attn_ext_f16_sums<T_C_VKQ, sum_f32 ? DVp/(2*T_C_VKQ::J) : 1, cols_per_thread> VKQ_sums;
+    float VKQ_div[cols_per_thread]; // The FP32 sums divided by it fit in FP16.
+#endif // defined(TURING_MMA_AVAILABLE)
+
     // Load Q data into tile_Q, either temporarily or permanently.
     // Q in registers is faster, but register pressure is the biggest bottleneck.
     // The loading is done with decreasing granularity for D for better memory bandwidth.
@@ -1489,6 +1657,13 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
                 (Q_f2, K_h2, V_h2, mask_h, indices, dstk, dstk_fixup, scale, slope, logit_softcap,
                  ne01, ne02, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, Q_B, VKQ_C,
                  KQ_max, KQ_rowsum, bias, jt, zt_gqa, kb0, kb0_next, k_VKQ_sup);
+#if defined(TURING_MMA_AVAILABLE)
+            if constexpr (sum_f32) {
+                if (kb0 % VKQ_sums.NKB == VKQ_sums.NKB - 1) {
+                    VKQ_sums.add(VKQ_C, KQ_max);
+                }
+            }
+#endif // defined(TURING_MMA_AVAILABLE)
             kb0 = kb0_next;
         }
         constexpr bool last_iter = true;
@@ -1530,6 +1705,13 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
                 (Q_f2, K_h2, V_h2, mask_h, indices, dstk, dstk_fixup, scale, slope, logit_softcap,
                  ne01, ne02, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, Q_B, VKQ_C,
                  KQ_max, KQ_rowsum, bias, jt, zt_gqa, kb0, kb0 + 1, k_VKQ_sup);
+#if defined(TURING_MMA_AVAILABLE)
+            if constexpr (sum_f32) {
+                if (kb0 % VKQ_sums.NKB == VKQ_sums.NKB - 1) {
+                    VKQ_sums.add(VKQ_C, KQ_max);
+                }
+            }
+#endif // defined(TURING_MMA_AVAILABLE)
         }
         constexpr bool last_iter = true;
         constexpr int  k_VKQ_sup = nbatch_fa;
@@ -1574,6 +1756,24 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
             }
         }
     }
+
+#if defined(TURING_MMA_AVAILABLE)
+    if constexpr (sum_f32) {
+        VKQ_sums.add(VKQ_C, KQ_max);
+#pragma unroll
+        for (int col = 0; col < cols_per_thread; ++col) {
+            VKQ_div[col] = KQ_rowsum[col];
+            const float mul = KQ_rowsum[col] > 0.0f ? 1.0f/KQ_rowsum[col] : 0.0f;
+#pragma unroll
+            for (int i = 0; i < DVp/(2*T_C_VKQ::J); ++i) {
+#pragma unroll
+                for (int l = col; l < T_C_VKQ::ne; l += cols_per_thread) {
+                    VKQ_C[i].x[l] = make_half2(mul*VKQ_sums.x[i][l].x, mul*VKQ_sums.x[i][l].y);
+                }
+            }
+        }
+    }
+#endif // defined(TURING_MMA_AVAILABLE)
 
     // If attention sinks are used, potentially re-scale if KQ_max is small.
     // Also add the sink as a value to KQ_rowsum, this is done after synchronization of KQ_rowsum
@@ -1711,6 +1911,13 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
         if (((!needs_fixup && !is_fixup) || np > 1) && thread_should_write) {
             ((float2 *) tile_Q)[jc_cwm*(tile_stride/2) + nbatch_combine/2] = KQ_cmr;
         }
+#if defined(TURING_MMA_AVAILABLE)
+        if constexpr (sum_f32) {
+            if (thread_should_write) {
+                ((float2 *) tile_Q)[jc_cwm*(tile_stride/2) + nbatch_combine/2 + 1] = make_float2(VKQ_div[threadIdx.x % cols_per_thread], 0.0f);
+            }
+        }
+#endif // defined(TURING_MMA_AVAILABLE)
 
         __syncthreads();
 
@@ -1907,7 +2114,12 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
                         float2 dstk_val = make_float2(0.0f, 0.0f);
 #pragma unroll
                         for (int ip = 0; ip < np; ++ip) {
-                            const float KQ_crs = np == 1 ? 1.0f : meta_j[ip*cols_per_warp * tile_stride + 0];
+                            float KQ_crs = np == 1 ? 1.0f : meta_j[ip*cols_per_warp * tile_stride + 0];
+#if defined(TURING_MMA_AVAILABLE)
+                            if constexpr (sum_f32) {
+                                KQ_crs *= meta_j[ip*cols_per_warp * tile_stride + 2];
+                            }
+#endif // defined(TURING_MMA_AVAILABLE)
                             const float2 dstk_val_add = __half22float2(tile_Q[(jc_tile_K + ip*cols_per_warp) * tile_stride + k]);
                             dstk_val.x += dstk_val_add.x*KQ_crs;
                             dstk_val.y += dstk_val_add.y*KQ_crs;
@@ -2078,6 +2290,15 @@ static __global__ void flash_attn_ext_f16(
         KV_max = KV_max_ptr + int64_t(iter_j)*ne33*ne11;
     }
 
+    const auto get_kb0_max = [&](const half * mask_h, const int sequence, const int jt) {
+        if constexpr (std::is_same_v<T_K, block_q4_0>) {
+            if (mask_h && s31 == 0) {
+                return min(iter_k, flash_attn_ext_f16_lens_stop<ncols1, nbatch_fa>(mask_h, jt*ncols1, ne01));
+            }
+        }
+        return KV_max ? KV_max[sequence*iter_j + jt] / nbatch_fa : iter_k;
+    };
+
     // kbc == k block continuous, current index in continuous ijk space.
     int       kbc      = int64_t(blockIdx.x + 0)*(iter_k*iter_j*iter_z_gqa*ne12*ne03) / gridDim.x;
     const int kbc_stop = int64_t(blockIdx.x + 1)*(iter_k*iter_j*iter_z_gqa*ne12*ne03) / gridDim.x;
@@ -2128,10 +2349,10 @@ static __global__ void flash_attn_ext_f16(
         // With rotation kb0_stop is not cut, process_tile skips the fully masked K/V blocks >= kb0_max.
         if (use_sparse) {
             kb0_stop = min(kb0_stop, (KV_max[(sequence % ne33)*iter_j + jt] + nbatch_fa - 1) / nbatch_fa);
-        } else if (KV_max && !rotate) {
-            kb0_stop = min(kb0_stop, KV_max[sequence*iter_j + jt] / nbatch_fa);
+        } else if (!rotate) {
+            kb0_stop = min(kb0_stop, get_kb0_max(mask_h, sequence, jt));
         }
-        const int kb0_max = rotate && KV_max ? KV_max[sequence*iter_j + jt] / nbatch_fa : iter_k;
+        const int kb0_max = rotate ? get_kb0_max(mask_h, sequence, jt) : iter_k;
         const int kb0_rot = rotate ? (kbc - kbc_tile) % iter_k : kb0_start;
         constexpr bool is_fixup = false; // All but (potentially) the last iterations write their data to dst rather than the fixup buffer.
         if (kb0_start == 0) {
@@ -2182,10 +2403,10 @@ static __global__ void flash_attn_ext_f16(
 
     if (use_sparse) {
         kb0_stop = min(kb0_stop, (KV_max[(sequence % ne33)*iter_j + jt] + nbatch_fa - 1) / nbatch_fa);
-    } else if (KV_max && !rotate) {
-        kb0_stop = min(kb0_stop, KV_max[sequence*iter_j + jt] / nbatch_fa);
+    } else if (!rotate) {
+        kb0_stop = min(kb0_stop, get_kb0_max(mask_h, sequence, jt));
     }
-    const int kb0_max = rotate && KV_max ? KV_max[sequence*iter_j + jt] / nbatch_fa : iter_k;
+    const int kb0_max = rotate ? get_kb0_max(mask_h, sequence, jt) : iter_k;
     const int kb0_rot = rotate ? (kbc - kbc_tile) % iter_k : kb0_start;
 
     constexpr bool is_fixup = true; // Last index writes its data to fixup buffer to avoid data races with other blocks.
