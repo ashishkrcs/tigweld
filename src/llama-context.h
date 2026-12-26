@@ -411,10 +411,11 @@ private:
 
     llama_memory_ptr memory;
     llama_memory_params params_mem = {}; // kept to recreate the memory if auto flash attention resolves to disabled
+
+    // the experts in host memory, if they do not all fit there, nullptr if off. The cache uses it, so it goes last
+    std::unique_ptr<llama_moe_store> moe_store;
     llama_moe_cache_ptr moe_cache;
 
-    // the experts in host memory, if they do not all fit there, nullptr if off
-    std::unique_ptr<llama_moe_store> moe_store;
     std::shared_ptr<llama_draft_vocab> draft_vocab; // of a draft context, also of its parent if the output matrix is split; nullptr if none
     std::future<void> prefetching; // see llama_prefetch_tokens
 

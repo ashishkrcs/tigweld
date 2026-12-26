@@ -678,6 +678,9 @@ llama_context::llama_context(
         if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT) {
             moe_store = llama_moe_store::create(model);
             if (moe_store) {
+                if (moe_cache) {
+                    moe_cache->set_store(moe_store.get());
+                }
                 moe_store->fill();
             }
         }

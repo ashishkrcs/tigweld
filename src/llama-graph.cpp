@@ -2697,21 +2697,29 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     // compute the expert input before the slot lookup, so that the scheduler prefetches it for the CPU part (the router can read a different tensor)
     ggml_build_forward_expand(gf, cur);
 
-    // without a MoE cache the CPU computes all experts, the store has their data
-    if (moe_store != nullptr && moe_cache == nullptr && moe_store->has(il) && type_op == LLM_FFN_RELU_SQR && loras->empty() && !post_exp_norm && !down_exps_b &&
-            up_exps == model.layers[il].ffn_up_exps && down_exps == model.layers[il].ffn_down_exps) {
-        ggml_tensor * sum = moe_store->build_sum(ctx0, il, cur, selected_experts, weights, nullptr);
-        cb(sum, "ffn_moe_out", il);
-        return sum;
-    }
+    // the experts are in a store
+    const bool in_store = moe_store != nullptr && moe_store->has(il) && type_op == LLM_FFN_RELU_SQR && loras->empty() && !weight_before_ffn && !post_exp_norm &&
+        !up_exps_b && !down_exps_b && up_exps == model.layers[il].ffn_up_exps && down_exps == model.layers[il].ffn_down_exps;
 
     // the experts of host-resident layers may be read from the MoE cache (see llama_moe_cache::build_lookup)
     llama_moe_cache_lookup cache = moe_cache == nullptr ? llama_moe_cache_lookup{} :
         moe_cache->build_lookup(*this, { il, up_exps, gate_exps, down_exps, gate_up_exps, weight_before_ffn, up_exps_b || gate_exps_b || gate_up_exps_b, moe_cache->build_next(*this, cur, il) }, selected_experts);
 
+    if (in_store && cache.slots == nullptr) {
+        // the CPU computes all of them
+        ggml_tensor * sum = moe_store->build_sum(ctx0, il, cur, selected_experts, weights, nullptr);
+        cb(sum, "ffn_moe_out", il);
+        return sum;
+    }
+
     // the misses computed on the host, already weighted and summed, so that the device sums its experts while the host computes
     ggml_tensor * host_sum = nullptr;
-    if (cache.cpu_ids != nullptr && type_op == LLM_FFN_SILU && gate_exps && up_exps && down_exps && !gate_up_exps &&
+    if (cache.cpu_ids != nullptr && in_store) {
+        host_sum = moe_cache->build_host_sum(*this, cache, cur, weights, nullptr, up_exps, down_exps);
+        if (host_sum != nullptr) {
+            cache.cpu_ids = nullptr;
+        }
+    } else if (cache.cpu_ids != nullptr && type_op == LLM_FFN_SILU && gate_exps && up_exps && down_exps && !gate_up_exps &&
             !up_exps_b && !gate_exps_b && !down_exps_b && !weight_before_ffn && !post_exp_norm && !llm_arch_mmid_down_bf16(arch) &&
             n_expert_used == hparams.n_expert_used(il) && hparams.swiglu_clamp_exp[il] <= 1e-6f) {
         host_sum = moe_cache->build_host_sum(*this, cache, cur, weights, gate_exps, up_exps, down_exps);
