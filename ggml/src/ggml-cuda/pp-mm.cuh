@@ -24,10 +24,6 @@ static __device__ __forceinline__ uint32_t pp_ld32(const uint8_t * p) {
     return *(const uint32_t *) p;
 }
 
-static __device__ __forceinline__ float pp_ldf(const uint8_t * p) {
-    return *(const float *) p;
-}
-
 static __device__ __forceinline__ float pp_half(const uint32_t bits) {
     return __half2float(__ushort_as_half((unsigned short) bits));
 }
@@ -46,11 +42,42 @@ struct pp_touch {
     }
 };
 
+// packed weights: for each group of 8 rows [k/64][32 lanes] int4 with the words in the order of the MMA lanes, then [k/64][8] the FP16 scales of the two blocks
+// a load of the usual rows touches 8 cache lines, often the same word of each, here the 32 lanes read 4 whole lines
+constexpr int PP_PK_STEP = 512 + 32;
+
+static __device__ __forceinline__ void pp_mm_words(int (&a)[4], const uint8_t * p, const uint32_t w0, const int lk) {
+    const uint32_t w = pp_ld32(p + 20 + lk*4);
+    a[0] = pp_ld32(p +  4 + lk*4);
+    a[1] = lk == 3 ? ((w & 0xFFFFu) | (w0 & 0xFFFF0000u)) : w;
+    a[2] = pp_ld32(p + 36 + lk*4);
+    a[3] = pp_ld32(p + 52 + lk*4);
+}
+
+__global__ void pp_mm_pack_kernel(const uint8_t * __restrict__ x, uint8_t * __restrict__ xp, const int64_t rs, const int nk64) {
+    const int lane = threadIdx.x;
+    const int li   = lane >> 2;
+    const uint8_t * xr = x + ((int64_t) blockIdx.x*8 + li)*rs;
+    uint8_t * o = xp + (int64_t) blockIdx.x*nk64*PP_PK_STEP;
+    for (int k = threadIdx.y; k < nk64; k += blockDim.y) {
+        const uint8_t * p = xr + k*68;
+        const uint32_t w0 = pp_ld32(p);
+        const uint32_t w8 = pp_ld32(p + 32);
+        int a[4];
+        pp_mm_words(a, p, w0, lane & 3);
+        ((int4 *) (o + k*512))[lane] = make_int4(a[0], a[1], a[2], a[3]);
+        if ((lane & 3) == 0) {
+            ((uint32_t *) (o + nk64*512 + k*32))[li] = (w0 & 0xFFFFu) | (w8 & 0xFFFF0000u);
+        }
+    }
+}
+
 // one step of 64 values of K for the tile of a warp: nrg groups of 8 rows and ncg groups of 8 columns
 // s[r][c][0..1]: row li of the group r, columns lk*2 and lk*2 + 1 of the group c. xr: row li of the first group, off(r): byte offset of the group r
-template <int nrg, int ncg, typename F>
+// packed: xr are the words of this lane, xs the scales of the row
+template <int nrg, int ncg, bool packed = false, typename F>
 static __device__ __forceinline__ void pp_mm_step(
-        float (&s)[nrg][ncg][2], const uint8_t * xr, const uint8_t * yb, const int64_t ys, const int lane, const F & off) {
+        float (&s)[nrg][ncg][2], const uint8_t * xr, const uint8_t * yb, const int64_t ys, const int lane, const F & off, const uint8_t * xs = nullptr) {
     const int lk = lane & 3;
     const int m0 = PP_SUM_BIAS_I;
     const int m1 = PP_SUM_BIAS_I;
@@ -63,13 +90,19 @@ static __device__ __forceinline__ void pp_mm_step(
 #pragma unroll
     for (int r = 0; r < nrg; ++r) {
         const uint8_t * p = xr + off(r);
-        const uint32_t w0 = pp_ld32(p);
-        const uint32_t w8 = pp_ld32(p + 32);
-        a[r][0] = pp_ld32(p +  4 + lk*4);
-        const uint32_t w  = pp_ld32(p + 20 + lk*4);
-        a[r][1] = lk == 3 ? ((w & 0xFFFFu) | (w0 & 0xFFFF0000u)) : w;
-        a[r][2] = pp_ld32(p + 36 + lk*4);
-        a[r][3] = pp_ld32(p + 52 + lk*4);
+        uint32_t w0, w8;
+        if constexpr (packed) {
+            const int4 v = *(const int4 *) p;
+            a[r][0] = v.x;
+            a[r][1] = v.y;
+            a[r][2] = v.z;
+            a[r][3] = v.w;
+            w0 = w8 = pp_ld32(xs + off(r));
+        } else {
+            w0 = pp_ld32(p);
+            w8 = pp_ld32(p + 32);
+            pp_mm_words(a[r], p, w0, lk);
+        }
         da[r][0] = pp_half(w0 & 0xFFFFu);
         da[r][1] = pp_half(w8 >> 16);
         nm[r][0] = __fmul_rn(da[r][0], -PP_SUM_BIAS_F);
@@ -83,8 +116,7 @@ static __device__ __forceinline__ void pp_mm_step(
             const uint8_t * q = yb + c*PP_Y_BYTES + (j ? ys : 0);
             const int   b0 = pp_ld32(q + lane*4);
             const int   b1 = pp_ld32(q + lane*4 + 128);
-            const float d0 = pp_ldf(q + 256 + lk*8);
-            const float d1 = pp_ldf(q + 256 + lk*8 + 4);
+            const float2 d = *(const float2 *) (q + 256 + lk*8);
 #pragma unroll
             for (int r = 0; r < nrg; ++r) {
                 int h0, h1, e0, e1;
@@ -93,8 +125,8 @@ static __device__ __forceinline__ void pp_mm_step(
                 // same rounding as sum += float(c)*da*db, the bias of the product is exact because da has 11 bits
                 const float f0 = __fmaf_rn(__int_as_float(e0), da[r][j], nm[r][j]);
                 const float f1 = __fmaf_rn(__int_as_float(e1), da[r][j], nm[r][j]);
-                s[r][c][0] = __fmaf_rn(f0, d0, s[r][c][0]);
-                s[r][c][1] = __fmaf_rn(f1, d1, s[r][c][1]);
+                s[r][c][0] = __fmaf_rn(f0, d.x, s[r][c][0]);
+                s[r][c][1] = __fmaf_rn(f1, d.y, s[r][c][1]);
             }
         }
     }
@@ -114,7 +146,8 @@ static __device__ __forceinline__ void pp_mm_zero(float (&s)[nrg][ncg][2]) {
 
 // nrg, ncg: groups of 8 rows and 8 columns per warp. wr x wc warps per block, split_k: parts of K, summed in shared memory at the end
 // dist: how many steps of 64 values the touch runs ahead
-template <int nrg, int ncg, int wr, int wc, int split_k, int tmode, int dist>
+// packed: x are the weights of pp_mm_pack_kernel, rs is not used
+template <int nrg, int ncg, int wr, int wc, int split_k, int tmode, int dist, bool packed = false>
 __global__ void __launch_bounds__(32*wr*wc*split_k, 1) pp_mm_q8_kernel(
         const uint8_t * __restrict__ x, const uint8_t * __restrict__ y, float * __restrict__ dst,
         const int64_t rs, const int nk64, const int64_t ys, const int ncols, const int64_t ds) {
@@ -134,21 +167,32 @@ __global__ void __launch_bounds__(32*wr*wc*split_k, 1) pp_mm_q8_kernel(
     const int k_begin = nk64*part/split_k;
     const int k_end   = nk64*(part + 1)/split_k;
 
-    const uint8_t * xr = x + (int64_t) (row0 + li)*rs + (int64_t) k_begin*68;  // row of this lane
+    const int64_t rs8 = packed ? (int64_t) nk64*PP_PK_STEP : 8*rs;
+    const uint8_t * xg = x + (int64_t) (row0/8)*rs8;
+    const uint8_t * xr = packed ? xg + (int64_t) k_begin*512 + lane*16 : xg + li*rs + (int64_t) k_begin*68;  // row of this lane
+    const uint8_t * xs = xg + (int64_t) nk64*512 + (int64_t) k_begin*32 + li*4;
     const uint8_t * yb = y + (int64_t) (col0/8)*PP_Y_BYTES + (int64_t) k_begin*2*ys;
 
     pp_touch<tmode> t_x, t_y0, t_y1, t_y2;
     uint32_t acc = 0;
-    const int64_t rs8 = 8*rs;
 
     if (col0 < ncols) {
         for (int k = k_begin; k < k_end; ++k) {
             if constexpr (tmode > 0) {
                 // the warps of a block share the rows and the columns, each one touches its part of them
                 const int kn = k + dist < k_end ? dist : 0;
-                // rows: 68 bytes per step
-                const int nr = nrg*8/wc < 16 ? 16 : nrg*8/wc;
-                t_x(x + (int64_t) (row0 + ((wtile/wr)*nr + (lane & 15)) % (nrg*8))*rs + (int64_t) (k + kn)*68 + (lane >> 4)*32, acc);
+                if constexpr (packed) {
+                    // rows: 4 cache lines per group and step
+                    constexpr int n = (nrg*4 + wc - 1)/wc;
+                    const int l = (wtile/wr)*n + lane;
+                    if (lane < n) {
+                        t_x(xg + (int64_t) (l/4 % nrg)*rs8 + (int64_t) (k + kn)*512 + (l & 3)*128, acc);
+                    }
+                } else {
+                    // rows: 68 bytes per step
+                    const int nr = nrg*8/wc < 16 ? 16 : nrg*8/wc;
+                    t_x(x + (int64_t) (row0 + ((wtile/wr)*nr + (lane & 15)) % (nrg*8))*rs + (int64_t) (k + kn)*68 + (lane >> 4)*32, acc);
+                }
                 // columns: ncg units of 288 bytes for each of the two K blocks
                 const uint8_t * ty = yb + (int64_t) kn*2*ys + (wtile % wr ? ys : 0) + lane*32;
                 t_y0(ty, acc);
@@ -156,8 +200,9 @@ __global__ void __launch_bounds__(32*wr*wc*split_k, 1) pp_mm_q8_kernel(
                 t_y2(ty + (ncg*PP_Y_BYTES - 1024), acc);
             }
 
-            pp_mm_step(s, xr, yb, ys, lane, [&](const int r) { return r*rs8; });
-            xr += 68;
+            pp_mm_step<nrg, ncg, packed>(s, xr, yb, ys, lane, [&](const int r) { return r*rs8; }, xs);
+            xr += packed ? 512 : 68;
+            xs += 32;
             yb += 2*ys;
         }
     }
@@ -279,6 +324,14 @@ static inline int64_t pp_y_stride(const int64_t cols) {
 
 static inline size_t pp_y_size(const int64_t k, const int64_t cols) {
     return (size_t) (k/32)*pp_y_stride(cols);
+}
+
+static inline size_t pp_pk_size(const int64_t k, const int64_t rows) {
+    return (size_t) (rows/8)*(k/64)*PP_PK_STEP;
+}
+
+static inline void pp_mm_pack_launch(const uint8_t * x, uint8_t * xp, const int64_t rs, const int64_t k, const int64_t rows, cudaStream_t stream) {
+    pp_mm_pack_kernel<<<rows/8, dim3(32, 8), 0, stream>>>(x, xp, rs, k/64);
 }
 
 static inline void pp_quantize_launch(const float * x, const int64_t s1, uint8_t * y, const int64_t k, const int64_t cols, cudaStream_t stream) {

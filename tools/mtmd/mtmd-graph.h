@@ -45,6 +45,8 @@ struct mtmd_graph {
     float kq_scale; // TODO: maybe move this to hparams
     const mtmd_flash_attn_type flash_attn_type;
 
+    bool weights_held = false; // see mtmd_weights_hold()
+
     // TODO [QWEN_VIDEO]: improve this in the future
     int n_batch = 1;
 

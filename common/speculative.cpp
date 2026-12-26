@@ -233,6 +233,10 @@ struct common_speculative_impl {
     // (optional) decode the work held back for seq_id, see common_speculative_flush()
     virtual bool flush(llama_seq_id /*seq_id*/) { return true; }
 
+    // (optional) see common_speculative_settle() and common_speculative_n_kept()
+    virtual void settle() {}
+    virtual int32_t n_kept(llama_seq_id /*seq_id*/) const { return 0; }
+
     // (optional) one more line for common_speculative_print_stats()
     virtual std::string stats_extra() const { return ""; }
 };
@@ -2222,6 +2226,14 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     std::vector<uint8_t>                defer;     // [n_seq] scratch of process()
     std::vector<uint8_t>                merged;    // [n_seq] scratch of draft()
 
+    // TIGWELD_KEEP_LAST=1: the draft row of the last token stays in the draft memory after the draft, its token and h are the same in the next catch-up
+    // 2: the first draft graph also reads the h rows of the catch-up on the device
+    int keep_last = 0;
+    std::vector<llama_token> kept_tok;
+    std::vector<llama_pos>   kept_pos;   // [n_seq] -1 if none
+    std::vector<int32_t>     stash_skip; // [n_seq] 1 if the stash starts after the kept row
+    std::vector<int32_t>     stash_row0; // [n_seq] device row of the first h of the stash, also of pending_h after them. -1 if they are on the host
+
     ft_spec_adaptive ad;
     std::vector<float>              draft_q; // [n_seq] estimated joint acceptance of the kept drafts
     std::vector<std::vector<float>> draft_p; // [n_seq] top prob of each kept draft token
@@ -2337,6 +2349,15 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         stash_tok.assign(n_seq, {});
         stash_pos.assign(n_seq, {});
         stash_h.assign(n_seq, {});
+        stash_skip.assign(n_seq, 0);
+        stash_row0.assign(n_seq, -1);
+        kept_tok.assign(n_seq, LLAMA_TOKEN_NULL);
+        kept_pos.assign(n_seq, -1);
+        if (const char * env = getenv("TIGWELD_KEEP_LAST"); env && merge && dev_rows && common_context_can_seq_rm(ctx_dft) == COMMON_CONTEXT_SEQ_RM_TYPE_PART) {
+            // rows on the device and h on the host cannot be in one draft batch, so 2 needs a single sequence
+            keep_last = n_seq > 1 ? std::min(atoi(env), 1) : atoi(env);
+        }
+        SPC_TRC("- keep the draft row of the last token: %d\n", keep_last);
         defer.assign(n_seq, 0);
         merged.assign(n_seq, 0);
 
@@ -2360,16 +2381,46 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         stash_tok[seq_id].clear();
         stash_pos[seq_id].clear();
         stash_h[seq_id].clear();
+        stash_row0[seq_id] = -1;
+    }
+
+    // host copy of the rows that the stash left on the device. Must come before the next target decode, which overwrites them
+    bool fetch_rows(llama_seq_id seq_id) {
+        if (stash_row0[seq_id] < 0) {
+            return true;
+        }
+        const int32_t n = (int32_t) stash_tok[seq_id].size() + 1;
+        auto & h = stash_h[seq_id];
+        h.resize((size_t) n * n_embd);
+        const bool ok = llama_get_embeddings_nextn_rows(this->params.ctx_tgt, stash_row0[seq_id], n, h.data());
+        stash_row0[seq_id] = -1;
+        if (!ok) {
+            stash_clear(seq_id);
+            return false;
+        }
+        std::memcpy(pending_h[seq_id].data(), h.data() + (size_t) (n - 1) * n_embd, (size_t) n_embd * sizeof(float));
+        return true;
     }
 
     // copy the rows [beg, beg + n) of the last target decode into the stash of seq_id
     // the copy is on the host: the next target decode overwrites the device rows
-    bool stash_rows(llama_seq_id seq_id, const common_batch & batch_in, int32_t beg, int32_t n) {
+    // skip = 1: the draft memory has the first row, the stash starts after it
+    bool stash_rows(llama_seq_id seq_id, const common_batch & batch_in, int32_t beg, int32_t n, int32_t skip) {
         auto * ctx_tgt = this->params.ctx_tgt;
 
         const size_t row_bytes = (size_t) n_embd * sizeof(float);
 
         auto & h = stash_h[seq_id];
+        if (skip > 0) {
+            stash_tok[seq_id].clear();
+            stash_pos[seq_id].clear();
+            for (int32_t k = beg + 1; k < beg + n; ++k) {
+                stash_tok[seq_id].push_back(batch_in.tokens[k].id);
+                stash_pos[seq_id].push_back(batch_in.tokens[k].pos[0]);
+            }
+            stash_row0[seq_id] = beg;
+            return keep_last > 1 || fetch_rows(seq_id);
+        }
         h.resize((size_t) (n + 1) * n_embd);
         std::memcpy(h.data(), pending_h[seq_id].data(), row_bytes);
 
@@ -2415,6 +2466,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
     // decode the stash rows of seq_id below pos_end that the target still holds, drop the others
     bool flush_stash(llama_seq_id seq_id, llama_pos pos_end) {
+        if (!fetch_rows(seq_id)) {
+            return false;
+        }
         if (stash_tok[seq_id].empty()) {
             return true;
         }
@@ -2464,7 +2518,22 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
             return true;
         }
+        // set only if the target decode after the draft failed: the row must not stay for the next prompt
+        if (kept_pos[seq_id] >= 0) {
+            llama_memory_seq_rm(llama_get_memory(this->params.ctx_dft), seq_id, kept_pos[seq_id], -1);
+            kept_pos[seq_id] = -1;
+        }
         return flush_stash(seq_id, std::numeric_limits<llama_pos>::max());
+    }
+
+    void settle() override {
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+            fetch_rows(seq_id);
+        }
+    }
+
+    int32_t n_kept(llama_seq_id seq_id) const override {
+        return seq_id >= 0 && seq_id < (llama_seq_id) n_seq && kept_pos[seq_id] >= 0 ? 1 : 0;
     }
 
     std::string stats_extra() const override {
@@ -2564,6 +2633,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
                 const int32_t beg = i_batch_beg[seq_id];
                 const int32_t end = i_batch_end[seq_id];
+                stash_skip[seq_id] = 0;
                 if (beg < 0) {
                     continue;
                 }
@@ -2579,7 +2649,24 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     ok = t.seq_id == seq_id && t.seq_ids_extra.empty() && t.output && t.id != LLAMA_TOKEN_NULL;
                 }
 
-                defer[seq_id] = ok && stash_rows(seq_id, batch_in, beg, end - beg + 1);
+                // the first draft graph left the row of this token in the draft memory
+                if (kept_pos[seq_id] >= 0) {
+                    const auto & t = batch_in.tokens[beg];
+                    const bool same = t.id == kept_tok[seq_id] && t.pos[0] == kept_pos[seq_id];
+                    if (ok && same) {
+                        stash_skip[seq_id] = 1;
+                    } else {
+                        SPC_WRN("the kept draft row of seq_id %d at pos %d is not used\n", (int) seq_id, (int) kept_pos[seq_id]);
+                        llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, kept_pos[seq_id], -1);
+                    }
+                    kept_pos[seq_id] = -1;
+                }
+
+                defer[seq_id] = ok && stash_rows(seq_id, batch_in, beg, end - beg + 1, stash_skip[seq_id]);
+                if (stash_skip[seq_id] && !defer[seq_id]) {
+                    SPC_ERR("no h rows for the held-back rows of seq_id %d\n", (int) seq_id);
+                    return false;
+                }
             }
         }
 
@@ -2645,9 +2732,17 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     llama_set_nextn_layer_offset(ctx_dft, head);
                 }
 
-                const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
-                n_dec_graph += 1;
-                n_dec_row   += batch.size();
+                // the draft context takes tokens or embeddings, not both in one batch
+                int32_t rc = 0;
+                for (int32_t beg = 0, end = 0; beg < batch.size() && rc == 0; beg = end) {
+                    const bool is_tok = batch.tokens[beg].id != LLAMA_TOKEN_NULL;
+                    while (end < batch.size() && (batch.tokens[end].id != LLAMA_TOKEN_NULL) == is_tok) {
+                        end++;
+                    }
+                    rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get_sub_batch(beg, end - beg));
+                    n_dec_graph += 1;
+                    n_dec_row   += end - beg;
+                }
                 if (rc != 0) {
                     SPC_ERR("llama_process(ctx_dft) head=%d failed rc=%d (pos=%d)\n",
                             head, (int) rc, (int) batch_in.tokens[0].pos[0]);
@@ -2678,7 +2773,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             // the rows are in the stash, its last h row goes with the next token
             if (defer[seq_id]) {
                 verify_h_rows[seq_id] = n_rows;
-                std::memcpy(pending_h[seq_id].data(), stash_h[seq_id].data() + (size_t) n_rows * n_embd, row_bytes);
+                if (!stash_skip[seq_id]) {
+                    std::memcpy(pending_h[seq_id].data(), stash_h[seq_id].data() + (size_t) n_rows * n_embd, row_bytes);
+                }
                 continue;
             }
 
@@ -2798,14 +2895,28 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
             // the catch-up rows of the last verify come first, without output
             const int32_t n_keep = merge ? stash_keep(seq_id, dp.pos0) : 0;
+            // the h rows can come from the device if the stash ends at the new token
+            int32_t row0 = stash_row0[seq_id];
+            if (row0 >= 0 && n_keep != (int32_t) stash_tok[seq_id].size()) {
+                fetch_rows(seq_id);
+                row0 = -1;
+            }
             for (int32_t k = 0; k < n_keep; ++k) {
                 const int32_t idx = batch.add(stash_tok[seq_id][k], stash_pos[seq_id][k], seq_id, false);
-                batch.set_embd_state(idx, { stash_h[seq_id].data() + (size_t) k * n_embd, 1, (size_t) n_embd });
+                if (row0 >= 0) {
+                    batch.set_embd_state_row(idx, row0 + k);
+                } else {
+                    batch.set_embd_state(idx, { stash_h[seq_id].data() + (size_t) k * n_embd, 1, (size_t) n_embd });
+                }
             }
-            merged[seq_id] = n_keep > 0;
+            merged[seq_id] = n_keep > 0 || row0 >= 0;
 
             const int32_t idx = batch.add(dp.id_last, dp.pos0, seq_id, true);
-            batch.set_embd_state(idx, { pending_h[seq_id].data(), 1, (size_t) n_embd });
+            if (row0 >= 0) {
+                batch.set_embd_state_row(idx, row0 + n_keep);
+            } else {
+                batch.set_embd_state(idx, { pending_h[seq_id].data(), 1, (size_t) n_embd });
+            }
 
             i_last[seq_id] = idx;
 
@@ -2842,6 +2953,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
                     if (merged[seq_id]) {
                         stash_clear(seq_id);
+                    }
+                    if (keep_last > 0 && dparams[seq_id].drafting) {
+                        kept_tok[seq_id] = dparams[seq_id].id_last;
+                        kept_pos[seq_id] = dparams[seq_id].pos0;
                     }
                 }
             }
@@ -3033,11 +3148,15 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         const int32_t i_h = std::min<int32_t>(n_accepted, n_rows - 1);
 
         // held-back rows: keep the ones the target accepted, the h after them goes with the next token
-        if ((int32_t) stash_tok[seq_id].size() == n_rows) {
-            stash_tok[seq_id].resize(i_h + 1);
-            stash_pos[seq_id].resize(i_h + 1);
-            stash_h[seq_id].resize((size_t) (i_h + 2) * n_embd);
-            std::memcpy(pending_h[seq_id].data(), stash_h[seq_id].data() + (size_t) (i_h + 1) * n_embd, (size_t) n_embd * sizeof(float));
+        const int32_t skip = stash_skip[seq_id];
+        if ((int32_t) stash_tok[seq_id].size() + skip == n_rows) {
+            const int32_t n = i_h + 1 - skip;
+            stash_tok[seq_id].resize(n);
+            stash_pos[seq_id].resize(n);
+            if (stash_row0[seq_id] < 0) {
+                stash_h[seq_id].resize((size_t) (n + 1) * n_embd);
+                std::memcpy(pending_h[seq_id].data(), stash_h[seq_id].data() + (size_t) n * n_embd, (size_t) n_embd * sizeof(float));
+            }
             return;
         }
         if (dev_rows) {
@@ -3069,6 +3188,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         // the restored draft memory replaces the one the stash continued
         stash_clear(seq_id);
+        kept_pos[seq_id] = -1;
         draft_p[seq_id].clear();
         shadow[seq_id] = {};
 
@@ -4312,6 +4432,25 @@ void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, u
             impl_other->accept(seq_id, n_accepted, true);
         }
     }
+}
+
+void common_speculative_settle(common_speculative * spec) {
+    if (spec == nullptr) {
+        return;
+    }
+    for (auto & impl : spec->impls) {
+        impl->settle();
+    }
+}
+
+int32_t common_speculative_n_kept(const common_speculative * spec, llama_seq_id seq_id) {
+    int32_t res = 0;
+    if (spec != nullptr) {
+        for (const auto & impl : spec->impls) {
+            res = std::max(res, impl->n_kept(seq_id));
+        }
+    }
+    return res;
 }
 
 bool common_speculative_flush(common_speculative * spec, llama_seq_id seq_id) {

@@ -10,6 +10,9 @@ struct ggml_cuda_next_read {
     int          size = 0; // bytes
 };
 
+// host: what the kernel that is launched now can ask for, see ggml_cuda_next_read_set
+ggml_cuda_next_read & ggml_cuda_next_read_now();
+
 // thread rank of n threads asks for its part, an L2 line has 4 sectors of 32 bytes
 static __device__ __forceinline__ void ggml_cuda_ask_next(const ggml_cuda_next_read & next, const int rank, const int n) {
     for (int i = rank; i < next.size/32; i += n) {

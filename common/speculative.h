@@ -103,6 +103,12 @@ void common_speculative_accept(common_speculative * spec, llama_seq_id, uint16_t
 // position the target memory holds. call it before the draft memory of seq_id is saved, copied or shifted
 bool common_speculative_flush(common_speculative * spec, llama_seq_id seq_id);
 
+// call it before each decode of the target: it overwrites output rows on the device that may still be needed
+void common_speculative_settle(common_speculative * spec);
+
+// number of rows from the position of the last sampled token on that stay valid in the draft memory after common_speculative_draft()
+int32_t common_speculative_n_kept(const common_speculative * spec, llama_seq_id seq_id);
+
 // number of graphs and rows decoded in the draft context so far
 void common_speculative_get_n_decode(const common_speculative * spec, int64_t * n_graph, int64_t * n_row);
 

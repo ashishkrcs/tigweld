@@ -750,14 +750,23 @@ struct server_slot {
 
         const int64_t t_start = ggml_time_us();
 
-        int n_text = 0;
+        // the samplers only remember the last tokens
+        const auto & sampling = task->params.sampling;
+        const int n_last = std::max({ 32, sampling.n_prev, sampling.penalty_last_n, sampling.dry_penalty_last_n });
 
-        for (int i = 0; i < (int) prompt.tokens.size(); i++) {
+        int n_text = 0;
+        int i_first = (int) prompt.tokens.size();
+
+        while (i_first > 0 && n_text < n_last) {
+            i_first--;
+            n_text += prompt.tokens[i_first] != LLAMA_TOKEN_NULL;
+        }
+
+        for (int i = i_first; i < (int) prompt.tokens.size(); i++) {
             const llama_token id = prompt.tokens[i];
 
             if (id != LLAMA_TOKEN_NULL) {
                 common_sampler_accept(smpl.get(), id, false);
-                n_text++;
             }
         }
 
@@ -1211,11 +1220,15 @@ static int encode_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch,
     // TODO @ngxson : move this log line to debug when it become more stable
     SLT_TRC(slot, "encoding mtmd batch from idx = %zu, n_chunks = %d\n", idx, n_added);
 
+    const int64_t t_start = ggml_time_us();
+
     res = mtmd_batch_encode(mbatch.get());
     if (res != 0) {
         SLT_ERR(slot, "failed to encode mtmd batch for chunk idx = %zu, res = %d\n", idx, res);
         return -1;
     }
+
+    SLT_INF(slot, "%d media chunks at token %zu encoded in %.0f ms\n", n_added, idx, (ggml_time_us() - t_start) / 1000.0);
 
     return 0;
 }
@@ -1236,6 +1249,7 @@ static int process_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch
         if (mbatch) {
             float * embd = mtmd_batch_get_output_embd(mbatch.get(), chunk.get());
             if (embd) {
+                common_speculative_settle(slot.spec);
                 struct cb_data_t {
                     common_speculative * spec;
                     llama_context * ctx;
@@ -1255,6 +1269,8 @@ static int process_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch
 
                     return common_speculative_process(data->spec, batch) ? 0 : 1;
                 };
+
+                mtmd_release_device_memory(mctx);
 
                 llama_pos new_n_past; // unused for now
                 res = mtmd_helper_decode_image_chunk(
@@ -1449,6 +1465,9 @@ private:
 
     int32_t n_loop_guard = 0; // env: TIGWELD_LOOP_GUARD, ends a thinking that repeats itself, 1 = on, > 1 = on with this window
 
+    bool join_images = false; // env: TIGWELD_JOIN_IMAGES, the images of a prompt are in the same batch as the text around them
+
+    int32_t checkpoint_far_step = 0; // env: TIGWELD_CKPT_FAR, distance of the checkpoints that are made more than a batch before the end of a prompt
     int32_t checkpoint_keep_step = 0; // env: TIGWELD_CKPT_KEEP, distance of the old checkpoints that are kept, 0 = checkpoint_min_step
 
     int32_t checkpoint_system_step = 0; // env: TIGWELD_CKPT_SYSTEM, distance of the checkpoints inside the system prompt, 0 = none. Also turns on server_prompt_cache::share_start
@@ -1843,6 +1862,18 @@ private:
             n_loop_guard = guard ? atoi(guard) : 0;
             if (n_loop_guard > 0) {
                 SRV_WRN("TIGWELD_LOOP_GUARD = %d\n", n_loop_guard);
+            }
+
+            const char * join = getenv("TIGWELD_JOIN_IMAGES");
+            join_images = join && atoi(join) != 0;
+            if (join_images) {
+                SRV_WRN("%s", "TIGWELD_JOIN_IMAGES = 1\n");
+            }
+
+            const char * far_step = getenv("TIGWELD_CKPT_FAR");
+            checkpoint_far_step = far_step ? atoi(far_step) : 0;
+            if (checkpoint_far_step > 0) {
+                SRV_WRN("TIGWELD_CKPT_FAR = %d\n", checkpoint_far_step);
             }
 
             const char * keep_step = getenv("TIGWELD_CKPT_KEEP");
@@ -3162,7 +3193,10 @@ private:
             res->tokens      = std::move(slot.generated_tokens);
         }
         res->stats           = slot.stats;
-        res->prompt          = slot.task->tokens.detokenize(ctx_tgt, true);
+        // only the native format and the verbose output have the text of the prompt
+        if (slot.task->params.verbose || slot.task->params.res_type == TASK_RESPONSE_TYPE_NONE) {
+            res->prompt = slot.task->tokens.detokenize(ctx_tgt, true);
+        }
         res->response_fields = std::move(slot.task->params.response_fields);
 
         res->truncated             = slot.truncated;
@@ -4742,7 +4776,8 @@ private:
                     GGML_ASSERT(ckpt.load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
                 }
 
-                if (!llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, ckpt.pos_max + 1, -1)) {
+                const int32_t n_kept = use_ckpt_dft ? 0 : common_speculative_n_kept(spec.get(), slot.id);
+                if (!llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, ckpt.pos_max + 1 + n_kept, -1)) {
                     GGML_ABORT("failed to remove sequence %d\n", slot.id);
                 }
             }
@@ -5251,6 +5286,9 @@ private:
 
                     bool has_mtmd = false;
 
+                    // an image can share a batch with the text around it, then the loop below adds it
+                    const bool join_mtmd = join_images && input_tokens.has_mtmd && slot.task->type == SERVER_TASK_TYPE_COMPLETION;
+
                     // check if we should process the mtmd chunk
                     while (true) {
                         auto cur_token_idx = slot.prompt.n_tokens();
@@ -5259,6 +5297,10 @@ private:
                             input_tokens[cur_token_idx] != LLAMA_TOKEN_NULL || // encountered a text token
                             cur_token_idx == slot.n_tokens_split
                         ) {
+                            break;
+                        }
+
+                        if (join_mtmd && can_join_mtmd_chunk(slot, n_batch)) {
                             break;
                         }
 
@@ -5305,6 +5347,15 @@ private:
                         // get next token to process
                         llama_token cur_tok = input_tokens[slot.prompt.n_tokens()];
                         if (cur_tok == LLAMA_TOKEN_NULL) {
+                            const int res = join_mtmd ? join_mtmd_chunk(slot, n_batch, n_tokens_prev) : 0;
+                            if (res < 0) {
+                                send_error(slot, "failed to process mtmd chunk", ERROR_TYPE_SERVER);
+                                slot.release();
+                                return; // the slot is done, skip it entirely
+                            }
+                            if (res > 0) {
+                                continue;
+                            }
                             break; // end of text chunk
                         }
 
@@ -5351,7 +5402,11 @@ private:
                             const auto pos = slot.prompt.n_tokens();
                             const auto & checkpoints = slot.prompt.checkpoints;
 
-                            if (pos == last_user_pos || checkpoints.empty() || pos > checkpoints.back()->n_tokens + params_base.checkpoint_min_step ||
+                            // each batch of a long prompt costs the same time to start, so the checkpoints far from the end are rare
+                            const bool    is_far = slot.task->n_tokens() - pos > n_batch;
+                            const int32_t n_step = is_far ? std::max(params_base.checkpoint_min_step, checkpoint_far_step) : params_base.checkpoint_min_step;
+
+                            if (pos == last_user_pos || checkpoints.empty() || pos > checkpoints.back()->n_tokens + n_step ||
                                     (checkpoint_system_step > 0 && pos == slot.prompt.n_system)) {
                                 break;
                             }
@@ -5475,6 +5530,41 @@ private:
     // TODO @ngxson : maybe remove this once we use "mixed" batch everywhere
     bool use_mixed_batch() const {
         return !llama_get_memory(ctx_tgt) || !llama_get_causal_attn(ctx_tgt);
+    }
+
+    // the mtmd chunk that is next in the prompt fits in a batch and can be there with text
+    bool can_join_mtmd_chunk(const server_slot & slot, int32_t n_batch) const {
+        const auto & chunk = slot.task->tokens.find_chunk(slot.prompt.n_tokens());
+        return !mtmd_decode_use_non_causal(slot.mctx, chunk.get()) && (int32_t) mtmd_input_chunk_get_n_tokens(chunk.get()) <= n_batch;
+    }
+
+    // add the mtmd chunk that is next in the prompt to the batch if there is room for it
+    // returns the number of tokens, 0 if there is no room, -1 on error: the entries from n_tokens_prev on leave the batch then
+    int32_t join_mtmd_chunk(server_slot & slot, int32_t n_batch, int32_t n_tokens_prev) {
+        const auto   idx      = slot.prompt.n_tokens();
+        const auto & chunk    = slot.task->tokens.find_chunk(idx);
+        const int32_t n_chunk = mtmd_input_chunk_get_n_tokens(chunk.get());
+
+        if (!can_join_mtmd_chunk(slot, n_batch) || batch.size() + n_chunk > n_batch) {
+            return 0;
+        }
+
+        float * embd = slot.mbatch ? mtmd_batch_get_output_embd(slot.mbatch.get(), chunk.get()) : nullptr;
+        if (!embd) {
+            int32_t res = 0;
+            queue_tasks.yield_to_queue([&]() {
+                res = encode_mtmd_chunk(slot, slot.mbatch, idx);
+            });
+            embd = res == 0 ? mtmd_batch_get_output_embd(slot.mbatch.get(), chunk.get()) : nullptr;
+        }
+        if (!embd || !add_mtmd_chunk(slot, chunk.get(), embd, batch)) {
+            SLT_ERR(slot, "failed to process mtmd chunk, idx = %d\n", idx);
+            batch.truncate(n_tokens_prev);
+            return -1;
+        }
+        slot.prompt.tokens.push_back_placeholder(chunk.get());
+
+        return n_chunk;
     }
 
     // add the rest of the prompt to the batch, the mtmd chunks are added as embeddings next to the text tokens
@@ -5624,7 +5714,7 @@ private:
 
         // TODO @ngxson : dft model may have different n_embd than the tgt model, so we check & reject if that's the case
         // this case is not currently used by any models, but may need to be supported in the future
-        if (spec && batch.has_embd()) {
+        if (spec && model_dft && batch.has_embd()) {
             if (llama_model_n_embd_inp(model_dft) != llama_model_n_embd_inp(model_tgt)) {
                 SRV_ERR("%s", "unsupported batch.has_embd + spec case\n");
                 throw std::runtime_error("unsupported batch.has_embd + spec case");
@@ -5642,6 +5732,10 @@ private:
         {
             ft_spec_timer ft_t(ft, ft_spec_trace::TGT);
             queue_tasks.yield_to_queue([&]() {
+                if (mctx) {
+                    mtmd_release_device_memory(mctx);
+                }
+                common_speculative_settle(spec.get());
                 ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
                 if (ret == 0 && has_output) {
                     llama_synchronize(ctx_tgt);
@@ -6200,7 +6294,12 @@ void server_context::start_loop() {
     auto & params = impl->params_base;
     // TIGWELD_SPARE_IDLE_S=<n>: after n seconds without a request the experts give the spare device memory back to other programs
     if (const char * env = getenv("TIGWELD_SPARE_IDLE_S"); env != nullptr && atoi(env) > 0) {
-        impl->queue_tasks.on_idle((int64_t) atoi(env)*1000, [] { llama_release_spare_memory(); });
+        impl->queue_tasks.on_idle((int64_t) atoi(env)*1000, [this] {
+            llama_release_spare_memory();
+            if (impl->mctx) {
+                mtmd_release_device_memory(impl->mctx);
+            }
+        });
     }
     impl->queue_tasks.start_loop(params.sleep_idle_seconds * 1000);
 }

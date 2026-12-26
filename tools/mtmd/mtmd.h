@@ -367,6 +367,9 @@ MTMD_API int32_t mtmd_encode_chunk(mtmd_context * ctx,
 // llama_model_n_embd_inp(model) * mtmd_input_chunk_get_n_tokens(chunk) * sizeof(float)
 MTMD_API float * mtmd_get_output_embd(mtmd_context * ctx);
 
+// give back the device memory that is kept from one image to the next (TIGWELD_MMPROJ_HOLD), call it before the text model needs it
+MTMD_API void mtmd_release_device_memory(mtmd_context * ctx);
+
 
 // batch encoding API
 // chunks are not owned by the batch, they will not be freed by mtmd_batch_free()

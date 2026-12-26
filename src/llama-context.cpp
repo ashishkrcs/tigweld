@@ -3014,9 +3014,6 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         }
         // the training graphs use the compute buffer without this call
         cache->elastic_compute(arena.range.base != nullptr && !cparams.training ? &arena.range : nullptr, ubatch.n_tokens, sched_child);
-        if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && !sched_child && !cparams.training) {
-            cache->stream_begin(ubatch.n_tokens);
-        }
     }
 
     if (auto * split = ffn_split_tail()) {
@@ -3030,11 +3027,16 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         tail_checked = true;
     }
 
+    // before stream_begin: a copy of more than a few rows waits for all the uploads that are in the queue
     // a DFlash context leaves the list to the target, which reads the same tokens next
     if (draft_vocab && model.arch != LLM_ARCH_DFLASH && ubatch.token != nullptr && draft_vocab->has_new(ubatch.token, ubatch.n_tokens)) {
         // the graph before can still read the list, the other contexts have no graph now
         ggml_backend_sched_synchronize(sched.get());
         draft_vocab->see(ubatch.token, ubatch.n_tokens);
+    }
+
+    if (auto * cache = moe_cache_elastic(); cache != nullptr && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && !sched_child && !cparams.training) {
+        cache->stream_begin(ubatch.n_tokens);
     }
 
     // set the input data for the input tensors
@@ -6535,6 +6537,22 @@ bool llama_state_seq_unpark(llama_context * ctx, llama_seq_id seq_id, llama_park
 
 void llama_parked_rows_free(llama_parked_rows * rows) {
     delete rows;
+}
+
+uint32_t llama_parked_rows_n_tokens(const llama_parked_rows * rows) {
+    return rows->kv->n_cells;
+}
+
+void * llama_parked_rows_part(const llama_parked_rows * rows, size_t i, size_t * size) {
+    const auto & parts = rows->kv->parts;
+    *size = i < parts.size() ? parts[i].second : 0;
+    return i < parts.size() ? rows->kv->get_part(i) : nullptr;
+}
+
+llama_parked_rows * llama_parked_rows_init(llama_context * ctx, llama_seq_id seq_id, uint32_t n_tokens) {
+    const llama_kv_slots * slots = seq_id == 0 && ctx->get_cparams().n_seq_max == 1 ? ctx->get_kv_slots() : nullptr;
+    auto kv = slots == nullptr ? nullptr : slots->make_parked(n_tokens);
+    return kv ? new llama_parked_rows { std::move(kv) } : nullptr;
 }
 
 size_t llama_state_seq_save_file(llama_context * ctx, const char * filepath, llama_seq_id seq_id, const llama_token * tokens, size_t n_token_count) {

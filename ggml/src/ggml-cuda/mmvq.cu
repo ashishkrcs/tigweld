@@ -1864,17 +1864,21 @@ static void mul_mat_vec_q_few_launch(
     const dim3 block_nums((nrows + rows_per_block - 1)/rows_per_block, 1, 1);
     const dim3 block_dims(32, nwarps*nsets, 1);
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, 0, stream);
+    // the last blocks ask for the data of the next kernel, one per SM
+    const ggml_cuda_next_read next = ggml_cuda_next_read_now();
+    const int next_blocks = next.size > 0 ? std::min((int) block_nums.x, ggml_cuda_info().devices[ggml_cuda_get_device()].nsm) : 0;
+    ggml_cuda_next_read_now() = {};
     // the list is only used with one column
     if constexpr (ncols == 1) {
         if (list != nullptr) {
             ggml_cuda_kernel_launch(mul_mat_vec_q_few<type, ncols, lanes, nwarps, nsets, nr, true>, launch_params,
-                (const char *) vx, (const block_q8_1 *) vy, (float *) dst, list, nrows, rows_per_set, (uint32_t) row_size, (uint32_t) stride_col_y, (uint32_t) stride_col_dst, ggml_cuda_next_read(), 0);
+                (const char *) vx, (const block_q8_1 *) vy, (float *) dst, list, nrows, rows_per_set, (uint32_t) row_size, (uint32_t) stride_col_y, (uint32_t) stride_col_dst, next, next_blocks);
             return;
         }
     }
     GGML_ASSERT(list == nullptr);
     ggml_cuda_kernel_launch(mul_mat_vec_q_few<type, ncols, lanes, nwarps, nsets, nr, false>, launch_params,
-        (const char *) vx, (const block_q8_1 *) vy, (float *) dst, nullptr, nrows, rows_per_set, (uint32_t) row_size, (uint32_t) stride_col_y, (uint32_t) stride_col_dst, ggml_cuda_next_read(), 0);
+        (const char *) vx, (const block_q8_1 *) vy, (float *) dst, nullptr, nrows, rows_per_set, (uint32_t) row_size, (uint32_t) stride_col_y, (uint32_t) stride_col_dst, next, next_blocks);
 }
 
 template <ggml_type type, int ncols>

@@ -94,6 +94,13 @@ public:
         ggml_backend_buffer_ptr buf;         // host memory with the layout of the store
         uint32_t                n_cells = 0;
         uint32_t                n_mem   = 0; // the cells that have memory
+
+        std::vector<std::pair<size_t, size_t>> parts; // offset and size of the rows of all cells, K and V of each layer
+
+        bool (*range_use)(ggml_backend_buffer_t buffer, size_t offset, size_t size, bool use) = nullptr;
+
+        // the memory of a part, it has no address before. nullptr: not possible
+        void * get_part(size_t i) const;
     };
 
     // bytes of n cells in host memory
@@ -110,6 +117,9 @@ public:
 
     // the rows of all cells leave, the first n_keep cells are copied and stay. nullptr: no memory, nothing has changed
     std::unique_ptr<parked> park(uint32_t n_keep);
+
+    // memory for the rows of n cells, the caller fills the parts and then unpark brings them into the store. nullptr: no memory
+    std::unique_ptr<parked> make_parked(uint32_t n) const;
 
     // the rows come back, those in the store are lost. false: no address, the store is empty then
     bool unpark(parked & p);
@@ -172,6 +182,8 @@ private:
     uint32_t      n_back      = 0; // the cells that unpark has brought, for restore
 
     ggml_backend_buffer_t buf_host() const { return layers[0].host[0]->buffer; }
+
+    void set_parts(parked & p) const;
 
     // the offset of a tensor in the host memory
     static size_t host_offset(const ggml_tensor * t) { return (const char *) t->data - (const char *) ggml_backend_buffer_get_base(t->buffer); }

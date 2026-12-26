@@ -159,9 +159,10 @@ ggml_cgraph * mtmd_graph_qwen3vl::build() {
                 layer.ff_down_w, layer.ff_down_b,
                 hparams.ffn_op, il);
         };
-        if (mtmd_weights_on_host() && n_pos > 2048) {
+        // with all weights on the device there is also room for larger parts
+        const int64_t n_part = weights_held ? 4096 : 1024;
+        if (mtmd_weights_on_host() && n_pos > 2*n_part) {
             // in parts, each added to the residual in place: the wide tensors are the largest of the graph
-            const int64_t n_part = 1024;
             for (int64_t i = 0; i < n_pos; i += n_part) {
                 ggml_tensor * part = ffn(ggml_view_2d(ctx0, cur, n_embd, std::min<int64_t>(n_part, n_pos - i), cur->nb[1], i*cur->nb[1]));
                 inpL = ggml_acc_inplace(ctx0, inpL, part, inpL->nb[1], inpL->nb[2], inpL->nb[3], i*inpL->nb[1]);

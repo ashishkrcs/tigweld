@@ -30,14 +30,16 @@ static inline int64_t pp_moe_n_places(const int64_t n_slots, const int64_t n_dis
 
 // sorts the slots (token*n_used + k) by expert, every expert starts at a multiple of 8 places. The order inside of an expert is not fixed
 // cols: place -> slot, places: slot -> place
+// pool: the experts are the positions of a cache, too many for the shared memory. Their counters are in mem, 2*(n_experts + 1) values
+template <bool pool>
 __global__ void __launch_bounds__(PP_MOE_THREADS, 1) pp_moe_sort_kernel(
-        const int32_t * __restrict__ ids, int32_t * __restrict__ cols, int32_t * __restrict__ places, pp_moe_tile * __restrict__ tiles,
+        const int32_t * __restrict__ ids, int32_t * __restrict__ cols, int32_t * __restrict__ places, pp_moe_tile * __restrict__ tiles, int * mem,
         const int64_t s1, const int n_used, const int n_slots, const int n_experts, const int tile, const int n_tiles) {
     extern __shared__ int pp_moe_sh[];
     const int n   = n_experts + 1; // the last one takes the skipped slots
-    int *     cnt = pp_moe_sh;
-    int *     pos = pp_moe_sh + n;
-    uint32_t * sum = (uint32_t *) pp_moe_sh + 2*n; // 2 x [PP_MOE_THREADS]
+    int *     cnt = pool ? mem     : pp_moe_sh;
+    int *     pos = pool ? mem + n : pp_moe_sh + n;
+    uint32_t * sum = (uint32_t *) pp_moe_sh + (pool ? 0 : 2*n); // 2 x [PP_MOE_THREADS]
     const int me  = threadIdx.y*32 + threadIdx.x;
 
     for (int e = me; e < n; e += PP_MOE_THREADS) {
@@ -52,11 +54,13 @@ __global__ void __launch_bounds__(PP_MOE_THREADS, 1) pp_moe_sort_kernel(
     __syncthreads();
 
     // prefix sums over the experts of this thread, then over the threads. Low half: groups of 8 places, high half: tiles
+    // the order of the experts is free: in a pool the lanes of a warp read neighbours
     const int per = (n + PP_MOE_THREADS - 1)/PP_MOE_THREADS;
-    const int e0  = min(me*per, n);
-    const int e1  = min(e0 + per, n);
+    const int e0  = pool ? me : min(me*per, n);
+    const int e1  = pool ? n  : min(e0 + per, n);
+    const int es  = pool ? PP_MOE_THREADS : 1;
     uint32_t mine = 0;
-    for (int e = e0; e < e1; ++e) {
+    for (int e = e0; e < e1; e += es) {
         mine += (uint32_t) ((cnt[e] + 7) >> 3) + ((uint32_t) ((cnt[e] + tile - 1)/tile) << 16);
     }
     uint32_t v = mine;
@@ -76,8 +80,11 @@ __global__ void __launch_bounds__(PP_MOE_THREADS, 1) pp_moe_sort_kernel(
 
     int p = ((v - mine) & 0xFFFFu)*8;
     int t = (v - mine) >> 16;
-    for (int e = e0; e < e1; ++e) {
+    for (int e = e0; e < e1; e += es) {
         const int c = cnt[e];
+        if (pool && c == 0) {
+            continue;
+        }
         pos[e] = p;
         for (int i = 0; i < c; i += tile) {
             pp_moe_tile r;
@@ -520,11 +527,16 @@ static inline size_t pp_moe_s_size(const int64_t nk, const int64_t n_slots, cons
     return pp_moe_n_places(n_slots, n_distinct)/8*(nk/4);
 }
 
-// n_experts: the ids are below, n_tiles: pp_moe_n_tiles
+// n_experts: the ids are below, n_tiles: pp_moe_n_tiles, mem: see pp_moe_sort_kernel, nullptr: the counters are in the shared memory
 static inline void pp_moe_sort_launch(const int32_t * ids, const int64_t s1, int32_t * cols, int32_t * places, pp_moe_tile * tiles,
-        const int n_used, const int64_t n_slots, const int n_experts, const int tile, const int n_tiles, cudaStream_t stream) {
-    const size_t shmem = (2*(n_experts + 1) + 2*PP_MOE_THREADS)*sizeof(int);
-    pp_moe_sort_kernel<<<1, dim3(32, PP_MOE_THREADS/32), shmem, stream>>>(ids, cols, places, tiles, s1, n_used, n_slots, n_experts, tile, n_tiles);
+        const int n_used, const int64_t n_slots, const int n_experts, const int tile, const int n_tiles, cudaStream_t stream, int * mem = nullptr) {
+    const size_t shmem = ((mem ? 0 : 2*(n_experts + 1)) + 2*PP_MOE_THREADS)*sizeof(int);
+    const dim3   block(32, PP_MOE_THREADS/32);
+    if (mem) {
+        pp_moe_sort_kernel<true ><<<1, block, shmem, stream>>>(ids, cols, places, tiles, mem, s1, n_used, n_slots, n_experts, tile, n_tiles);
+    } else {
+        pp_moe_sort_kernel<false><<<1, block, shmem, stream>>>(ids, cols, places, tiles, mem, s1, n_used, n_slots, n_experts, tile, n_tiles);
+    }
 }
 
 // u != nullptr: the activations are silu(x)*u

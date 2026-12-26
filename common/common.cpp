@@ -2904,7 +2904,9 @@ bool common_prompt_batch_decode(
 struct common_pinned_pool {
     static constexpr size_t min_size   = 4*1024*1024;
     static constexpr size_t max_size   = 256*1024*1024;
-    static constexpr int    n_free_max = 3;
+
+    // TIGWELD_PIN_FREE=<n>: free blocks that stay pinned, a new one takes ~30 ms
+    int n_free_max = 3;
 
     // the device cannot swap this memory, so the sum has a limit: TIGWELD_PIN_STATE=<MiB>, 1: the default
     size_t total_max = 1024ull*1024*1024;
@@ -2928,6 +2930,9 @@ struct common_pinned_pool {
         }
         if (atoi(env) > 1) {
             total_max = (size_t) atoi(env)*1024*1024;
+        }
+        if (const char * env_free = getenv("TIGWELD_PIN_FREE")) {
+            n_free_max = std::max(0, atoi(env_free));
         }
         for (size_t i = 0; i < ggml_backend_dev_count() && buft == nullptr; ++i) {
             ggml_backend_dev_t dev = ggml_backend_dev_get(i);

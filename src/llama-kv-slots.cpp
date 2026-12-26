@@ -373,6 +373,7 @@ std::unique_ptr<llama_kv_slots::parked> llama_kv_slots::park(uint32_t n_keep) {
     res->n_cells = n_host;
     res->n_mem   = n_mem;
     n_mem        = 0;
+    set_parts(*res);
 
     if (n_keep > 0) {
         bool ok = set_mem(n_keep);
@@ -394,6 +395,47 @@ std::unique_ptr<llama_kv_slots::parked> llama_kv_slots::park(uint32_t n_keep) {
     }
     LLAMA_LOG_INFO("%s: %u cells (%.1f MiB) left the store in %.1f ms, %u cells stay\n", __func__, res->n_cells, size_cells(res->n_cells)/1024.0/1024.0, (ggml_time_us() - t0)/1000.0, n_keep);
     cut(n_keep);
+    return res;
+}
+
+void llama_kv_slots::set_parts(parked & p) const {
+    p.range_use = range_use;
+    p.parts.clear();
+    for (const auto & l : layers) {
+        for (const ggml_tensor * t : l.host) {
+            p.parts.push_back({ host_offset(t), p.n_cells*t->nb[1] });
+        }
+    }
+}
+
+void * llama_kv_slots::parked::get_part(size_t i) const {
+    const auto & [offs, size] = parts[i];
+    return range_use(buf.get(), offs, size, true) ? (char *) ggml_backend_buffer_get_base(buf.get()) + offs : nullptr;
+}
+
+std::unique_ptr<llama_kv_slots::parked> llama_kv_slots::make_parked(uint32_t n) const {
+    if (range_move == nullptr || n == 0 || n > n_size) {
+        return nullptr;
+    }
+    auto res = std::make_unique<parked>();
+    res->n_cells = n;
+    res->n_mem   = std::min(GGML_PAD(n, 4096), n_size);
+    if (ram_room() < size_cells(res->n_mem)) {
+        LLAMA_LOG_WARN("%s: not enough RAM for K and V of %u cells\n", __func__, res->n_mem);
+        return nullptr;
+    }
+    res->buf.reset(range_alloc(ggml_backend_buffer_get_size(buf_host())));
+    if (!res->buf) {
+        return nullptr;
+    }
+    for (const auto & l : layers) {
+        for (const ggml_tensor * t : l.host) {
+            if (!range_use(res->buf.get(), host_offset(t), res->n_mem*t->nb[1], true)) {
+                return nullptr;
+            }
+        }
+    }
+    set_parts(*res);
     return res;
 }
 

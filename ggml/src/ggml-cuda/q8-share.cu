@@ -586,6 +586,46 @@ static bool hc_mix_prepare(ggml_backend_cuda_context & ctx, const hc_mix_nodes &
     return true;
 }
 
+//
+// requests for the data of the next kernel, see next-read.cuh
+//
+
+// TIGWELD_ASK_NEXT=<KiB>
+static int next_read_bytes() {
+    static const int kib = [] {
+        const char * env = getenv("TIGWELD_ASK_NEXT");
+        return env != nullptr ? atoi(env) : 0;
+    }();
+    return 1024*std::max(0, std::min(kib, 4096));
+}
+
+// the start of the first matrix or recurrent state that the nodes from i on read
+static ggml_cuda_next_read next_read_from(const ggml_cgraph * cgraph, const int i) {
+    ggml_cuda_next_read next;
+    const int n_max = next_read_bytes();
+    for (int j = i; n_max > 0 && j < std::min(cgraph->n_nodes, i + 64); ++j) {
+        const ggml_tensor * node = cgraph->nodes[j];
+        const ggml_tensor * t = node->op == GGML_OP_MUL_MAT ? node->src[0] : node->op == GGML_OP_GATED_DELTA_NET ? node->src[5] : nullptr;
+        if (t != nullptr) {
+            if (t->data != nullptr && t->buffer != nullptr && !ggml_backend_buffer_is_host(t->buffer)) {
+                next.data = (const char *) t->data;
+                next.size = (int) std::min(ggml_nbytes(t), (size_t) n_max);
+            }
+            break;
+        }
+    }
+    return next;
+}
+
+ggml_cuda_next_read & ggml_cuda_next_read_now() {
+    static thread_local ggml_cuda_next_read next;
+    return next;
+}
+
+void ggml_cuda_next_read_set(const ggml_cgraph * cgraph, const int i) {
+    ggml_cuda_next_read_now() = cgraph->nodes[i]->op == GGML_OP_MUL_MAT ? next_read_from(cgraph, i + 1) : ggml_cuda_next_read();
+}
+
 static int hc_mix_try(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i) {
     hc_mix_nodes  m;
     hc_mix_args   a;
@@ -594,6 +634,8 @@ static int hc_mix_try(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgrap
     if (!hc_mix_enabled() || !hc_mix_match(cgraph, i, m) || !hc_mix_prepare(ctx, m, a, scratch_norm, scratch_mixed)) {
         return 0;
     }
+    a.next    = next_read_from(cgraph, m.end + 1);
+    a.next_at = 1;
 
     const int nsm = ggml_cuda_info().devices[ctx.device].nsm;
     const ggml_cuda_kernel_launch_params params = ggml_cuda_kernel_launch_params(dim3(nsm), dim3(HC_MIX_THREADS), 0, ctx.stream());
@@ -707,6 +749,9 @@ static int hc_mix_host_try(ggml_backend_cuda_context & ctx, const ggml_cgraph * 
             (a.mixed_q8 != nullptr && ggml_cuda_tensors_overlap(scratch_mixed, m.norm))) {
         return 0;
     }
+
+    a.next    = next_read_from(cgraph, m.end + 1);
+    a.next_at = 1;
 
     hc_mix_host_args h = {};
     h.part = (const float *) part->data;
@@ -1505,6 +1550,7 @@ int ggml_cuda_try_fuse_gdn_block(ggml_backend_cuda_context * cuda_ctx, ggml_cgra
     a.qk_scale   = m.qk_scale;
     a.attn_scale = 1.0f / sqrtf((float) GDN_BLOCK_DIM);
     a.out_eps    = m.out_eps;
+    a.next       = next_read_from(cgraph, m.end + 1);
 
     const auto launch = [&](auto n_tokens, auto n_warps) {
         constexpr int n  = decltype(n_tokens)::value;
