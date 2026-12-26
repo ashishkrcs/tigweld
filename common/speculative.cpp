@@ -1703,6 +1703,115 @@ public:
     }
 };
 
+static float ft_env_float(const char * name, float def) {
+    const char * e = getenv(name);
+    return e ? (float) atof(e) : def;
+}
+
+// TIGWELD_SPEC_ADAPTIVE=1: pick the draft length of each step from a cost model
+// a draft token pays when P(it and all drafts before it are accepted) * t_tok > t_verify, the verify cost of one more row
+// P comes from the top prob of the draft head, scaled per prob bin by the acceptance seen in the last steps
+// only the top prob of the draft distribution is used, never the prob of a sampled draft token: so the choice to verify
+// position m does not depend on the token drafted at m, and sampling with temp > 0 keeps the target distribution
+struct ft_spec_adaptive {
+    static constexpr int N_BIN = 10;
+
+    bool  on       = false;
+    float t_tok    = 30.0f; // ms, value of one token: the time of a step without drafts
+    float t_verify = 10.0f; // ms, target verify cost of one more draft row
+    float t_draft  = 2.4f;  // ms, one more draft graph
+    float decay    = 0.99f; // the counts lose this factor per step, so the scale follows the content
+    float prior    = 2.0f;  // weight of the unscaled prob, in tokens
+
+    // per bin: observed drafts (n accepted, sum of their probs) and all drafts made (count, sum of their probs)
+    float n_acc[N_BIN] = {};
+    float p_obs[N_BIN] = {};
+    float n_all[N_BIN] = {};
+    float p_all[N_BIN] = {};
+
+    void init() {
+        const char * e = getenv("TIGWELD_SPEC_ADAPTIVE");
+        on = e && atoi(e) != 0;
+        if (!on) {
+            return;
+        }
+        t_tok    = ft_env_float("TIGWELD_SPEC_ADAPTIVE_T_TOK",    t_tok);
+        t_verify = ft_env_float("TIGWELD_SPEC_ADAPTIVE_T_VERIFY", t_verify);
+        t_draft  = ft_env_float("TIGWELD_SPEC_ADAPTIVE_T_DRAFT",  t_draft);
+        decay    = ft_env_float("TIGWELD_SPEC_ADAPTIVE_DECAY",    decay);
+        prior    = std::max(1e-3f, ft_env_float("TIGWELD_SPEC_ADAPTIVE_PRIOR", prior));
+    }
+
+    static int bin(float p) {
+        static const float edges[N_BIN - 1] = { 0.3f, 0.5f, 0.6f, 0.7f, 0.8f, 0.88f, 0.94f, 0.97f, 0.99f };
+        int b = 0;
+        while (b < N_BIN - 1 && p >= edges[b]) {
+            ++b;
+        }
+        return b;
+    }
+
+    // estimated acceptance of a draft token with top prob p
+    float cal(float p) const {
+        const int b = bin(p);
+        return std::min(1.0f, p * (prior + n_acc[b]) / (prior + p_obs[b]));
+    }
+
+    void observe(float p, bool accepted) {
+        const int b = bin(p);
+        n_acc[b] += accepted ? 1.0f : 0.0f;
+        p_obs[b] += p;
+    }
+
+    void made(float p) {
+        const int b = bin(p);
+        n_all[b] += 1.0f;
+        p_all[b] += p;
+    }
+
+    void decay_step() {
+        for (int b = 0; b < N_BIN; ++b) {
+            n_acc[b] *= decay;
+            p_obs[b] *= decay;
+            n_all[b] *= decay;
+            p_all[b] *= decay;
+        }
+    }
+
+    // keep a draft token when its joint acceptance q pays for its verify row
+    bool keep(float q) const {
+        return q*t_tok >= t_verify;
+    }
+
+    // run one more draft graph when the token it makes is expected to pay for the graph: the next prob follows
+    // the recent draft probs, and the token is kept only when it pays for its verify row
+    bool more(float q) const {
+        float w = 0.0f;
+        float g = 0.0f;
+        for (int b = 0; b < N_BIN; ++b) {
+            if (n_all[b] <= 0.0f) {
+                continue;
+            }
+            g += n_all[b]*std::max(0.0f, q*cal(p_all[b]/n_all[b])*t_tok - t_verify);
+            w += n_all[b];
+        }
+        if (w < 1.0f) {
+            // no history yet: assume the mean acceptance of a draft token
+            g = std::max(0.0f, q*0.65f*t_tok - t_verify);
+            w = 1.0f;
+        }
+        return g/w >= t_draft;
+    }
+
+    std::string str() const {
+        std::string res = "adaptive acc/prob per bin:";
+        for (int b = 0; b < N_BIN; ++b) {
+            res += string_format(" %.2f(%.0f)", p_obs[b] > 0.0f ? n_acc[b]/p_obs[b] : 0.0f, n_all[b]);
+        }
+        return res;
+    }
+};
+
 // DFlash2: walks the lattice of the selector over the top-k candidates of the block
 struct common_speculative_impl_draft_dflash2 final : public common_speculative_impl_draft_dflash {
     int32_t selector_top_k = 0;
@@ -1711,12 +1820,18 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
     std::vector<std::mt19937> dflash2_rng;
     std::vector<int64_t>      dflash2_seed;
 
+    // TIGWELD_SPEC_ADAPTIVE: the draft ends where the next token is not expected to pay for its verify row
+    ft_spec_adaptive ad;
+    std::vector<std::vector<float>> draft_p; // the top probs of the last draft
+
     common_speculative_impl_draft_dflash2(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl_draft_dflash(params, n_seq, COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2)
     {
         selector_top_k = llama_model_dflash_selector_top_k(llama_get_model(this->params.ctx_dft));
         dflash2_rng.resize(n_seq);
         dflash2_seed.assign(n_seq, -1);
+        draft_p.resize(n_seq);
+        ad.init();
 
         // DFlash2 reads its selector lattice from h_nextn and never consumes raw logits
         init({
@@ -1805,6 +1920,12 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             std::vector<float>   probs;
             std::vector<int32_t> sorted_idx;
 
+            float joint = 1.0f; // the estimated acceptance of all tokens so far
+            draft_p[seq_id].clear();
+            if (ad.on) {
+                ad.decay_step();
+            }
+
             int32_t predecessor = 0;
             for (int32_t i = 1; i < n_block_tokens; ++i) {
                 const float * row = lattice + (size_t) (beg + i) * n_embd_dec;
@@ -1813,7 +1934,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
 
                 predecessor = (int32_t) std::distance(scores,
                         std::max_element(scores, scores + top_k));
-                if (params.p_min > 0.0f || sample) {
+                if (params.p_min > 0.0f || sample || ad.on) {
                     // softmax(scores / temp) at the argmax, i.e. 1 / sum(exp((s_k - s_max) / temp))
                     probs.resize(top_k);
                     float sum = 0.0f;
@@ -1823,6 +1944,15 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                     }
                     if (1.0f / sum < params.p_min) {
                         break;
+                    }
+                    if (ad.on) {
+                        // before the draw: a choice that depends on the drawn token would change the output distribution
+                        ad.made(1.0f / sum);
+                        joint *= ad.cal(1.0f / sum);
+                        if (!ad.keep(joint)) {
+                            break;
+                        }
+                        draft_p[seq_id].push_back(1.0f / sum);
                     }
                     for (int32_t k = 0; k < top_k; ++k) {
                         probs[k] /= sum;
@@ -1862,6 +1992,20 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                 }
             }
         }
+    }
+
+    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
+        auto & p = draft_p[seq_id];
+        if (ad.on && !is_other) {
+            for (size_t i = 0; i < p.size() && i <= n_accepted; ++i) {
+                ad.observe(p[i], i < n_accepted);
+            }
+        }
+        p.clear();
+    }
+
+    std::string stats_extra() const override {
+        return ad.on ? ad.str() : "";
     }
 };
 
@@ -1995,115 +2139,6 @@ public:
                 result.clear();
             }
         }
-    }
-};
-
-static float ft_env_float(const char * name, float def) {
-    const char * e = getenv(name);
-    return e ? (float) atof(e) : def;
-}
-
-// TIGWELD_SPEC_ADAPTIVE=1: pick the draft length of each step from a cost model
-// a draft token pays when P(it and all drafts before it are accepted) * t_tok > t_verify, the verify cost of one more row
-// P comes from the top prob of the draft head, scaled per prob bin by the acceptance seen in the last steps
-// only the top prob of the draft distribution is used, never the prob of a sampled draft token: so the choice to verify
-// position m does not depend on the token drafted at m, and sampling with temp > 0 keeps the target distribution
-struct ft_spec_adaptive {
-    static constexpr int N_BIN = 10;
-
-    bool  on       = false;
-    float t_tok    = 30.0f; // ms, value of one token: the time of a step without drafts
-    float t_verify = 10.0f; // ms, target verify cost of one more draft row
-    float t_draft  = 2.4f;  // ms, one more draft graph
-    float decay    = 0.99f; // the counts lose this factor per step, so the scale follows the content
-    float prior    = 2.0f;  // weight of the unscaled prob, in tokens
-
-    // per bin: observed drafts (n accepted, sum of their probs) and all drafts made (count, sum of their probs)
-    float n_acc[N_BIN] = {};
-    float p_obs[N_BIN] = {};
-    float n_all[N_BIN] = {};
-    float p_all[N_BIN] = {};
-
-    void init() {
-        const char * e = getenv("TIGWELD_SPEC_ADAPTIVE");
-        on = e && atoi(e) != 0;
-        if (!on) {
-            return;
-        }
-        t_tok    = ft_env_float("TIGWELD_SPEC_ADAPTIVE_T_TOK",    t_tok);
-        t_verify = ft_env_float("TIGWELD_SPEC_ADAPTIVE_T_VERIFY", t_verify);
-        t_draft  = ft_env_float("TIGWELD_SPEC_ADAPTIVE_T_DRAFT",  t_draft);
-        decay    = ft_env_float("TIGWELD_SPEC_ADAPTIVE_DECAY",    decay);
-        prior    = std::max(1e-3f, ft_env_float("TIGWELD_SPEC_ADAPTIVE_PRIOR", prior));
-    }
-
-    static int bin(float p) {
-        static const float edges[N_BIN - 1] = { 0.3f, 0.5f, 0.6f, 0.7f, 0.8f, 0.88f, 0.94f, 0.97f, 0.99f };
-        int b = 0;
-        while (b < N_BIN - 1 && p >= edges[b]) {
-            ++b;
-        }
-        return b;
-    }
-
-    // estimated acceptance of a draft token with top prob p
-    float cal(float p) const {
-        const int b = bin(p);
-        return std::min(1.0f, p * (prior + n_acc[b]) / (prior + p_obs[b]));
-    }
-
-    void observe(float p, bool accepted) {
-        const int b = bin(p);
-        n_acc[b] += accepted ? 1.0f : 0.0f;
-        p_obs[b] += p;
-    }
-
-    void made(float p) {
-        const int b = bin(p);
-        n_all[b] += 1.0f;
-        p_all[b] += p;
-    }
-
-    void decay_step() {
-        for (int b = 0; b < N_BIN; ++b) {
-            n_acc[b] *= decay;
-            p_obs[b] *= decay;
-            n_all[b] *= decay;
-            p_all[b] *= decay;
-        }
-    }
-
-    // keep a draft token when its joint acceptance q pays for its verify row
-    bool keep(float q) const {
-        return q*t_tok >= t_verify;
-    }
-
-    // run one more draft graph when the token it makes is expected to pay for the graph: the next prob follows
-    // the recent draft probs, and the token is kept only when it pays for its verify row
-    bool more(float q) const {
-        float w = 0.0f;
-        float g = 0.0f;
-        for (int b = 0; b < N_BIN; ++b) {
-            if (n_all[b] <= 0.0f) {
-                continue;
-            }
-            g += n_all[b]*std::max(0.0f, q*cal(p_all[b]/n_all[b])*t_tok - t_verify);
-            w += n_all[b];
-        }
-        if (w < 1.0f) {
-            // no history yet: assume the mean acceptance of a draft token
-            g = std::max(0.0f, q*0.65f*t_tok - t_verify);
-            w = 1.0f;
-        }
-        return g/w >= t_draft;
-    }
-
-    std::string str() const {
-        std::string res = "adaptive acc/prob per bin:";
-        for (int b = 0; b < N_BIN; ++b) {
-            res += string_format(" %.2f(%.0f)", p_obs[b] > 0.0f ? n_acc[b]/p_obs[b] : 0.0f, n_all[b]);
-        }
-        return res;
     }
 };
 
