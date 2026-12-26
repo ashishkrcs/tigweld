@@ -3520,6 +3520,7 @@ private:
                     cur.id_task == id_task ||
                     it == slot.prompt.checkpoints.begin() ||
                     (checkpoint_system_step > 0 && cur.n_tokens <= slot.prompt.n_system) ||
+                    (checkpoint_system_step > 0 && cur.n_tokens <= slot.prompt.last_user_pos && next > slot.prompt.last_user_pos) ||
                     cur.n_tokens + params_base.checkpoint_min_step >= n_tokens_new ||
                     cur.n_tokens + std::max(params_base.checkpoint_min_step, checkpoint_keep_step) <= next;
 
