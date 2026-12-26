@@ -1803,27 +1803,32 @@ struct ft_spec_adaptive {
         }
     }
 
+    // cost of the verify row of a draft token with n drafts before it
+    float cost(size_t n) const {
+        return n + 1 < curve.size() ? curve[n + 1] - curve[n] : t_verify;
+    }
+
     // keep a draft token when its joint acceptance q pays for its verify row, n: the drafts before it
     bool keep(float q, size_t n) const {
-        const float cost = n + 1 < curve.size() ? curve[n + 1] - curve[n] : t_verify;
-        return q*t_tok >= margin*cost;
+        return q*t_tok >= margin*cost(n);
     }
 
     // run one more draft graph when the token it makes is expected to pay for the graph: the next prob follows
     // the recent draft probs, and the token is kept only when it pays for its verify row
-    bool more(float q) const {
+    bool more(float q, size_t n) const {
+        const float c = cost(n);
         float w = 0.0f;
         float g = 0.0f;
         for (int b = 0; b < N_BIN; ++b) {
             if (n_all[b] <= 0.0f) {
                 continue;
             }
-            g += n_all[b]*std::max(0.0f, q*cal(p_all[b]/n_all[b])*t_tok - t_verify);
+            g += n_all[b]*std::max(0.0f, q*cal(p_all[b]/n_all[b])*t_tok - c);
             w += n_all[b];
         }
         if (w < 1.0f) {
             // no history yet: assume the mean acceptance of a draft token
-            g = std::max(0.0f, q*0.65f*t_tok - t_verify);
+            g = std::max(0.0f, q*0.65f*t_tok - c);
             w = 1.0f;
         }
         return g/w >= t_draft;
@@ -3094,7 +3099,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 }
 
                 // stop when the next draft graph is not expected to pay, or when dp.n_max would cut its token
-                if (ad.on && ((dp.n_max > 0 && dp.n_max <= (int) result.size()) || !ad.more(draft_q[seq_id]))) {
+                if (ad.on && ((dp.n_max > 0 && dp.n_max <= (int) result.size()) || !ad.more(draft_q[seq_id], result.size()))) {
                     drafting[seq_id] = false;
                     n_drafting--;
                     continue;
@@ -3149,6 +3154,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 }
                 dp.result->clear();
             }
+            if (ad.on && dp.result->empty()) {
+                ad.step(0, 0); // accept() does not see this step
+            }
         }
     }
 
@@ -3172,6 +3180,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     }
                     SPC_WRN("%s\n", line.c_str());
                 }
+                ad.step(dpv.size(), n_accepted);
             }
             dpv.clear();
         }
