@@ -15,7 +15,8 @@ struct ggml_backend_cuda_ring {
     struct entry {
         int chain;
         int slot;
-        int next; // the one that uses the slot after it
+        int next;  // the one that uses the slot after it
+        int after; // the one after it in the chain
         std::vector<const ggml_tensor *> weights;
         std::vector<const void *>        src;
     };
@@ -69,6 +70,11 @@ void ggml_cuda_weight_ring_begin(const ggml_tensor * node, cudaStream_t stream) 
     const int slot = r.entries[w->entry].slot;
     if (r.slots[slot].loaded != w->entry) {
         r.load(w->entry);
+        // the start of a chain: nothing has loaded the one after it, too
+        const int after = r.entries[w->entry].after;
+        if (r.entries[after].slot != slot && r.slots[r.entries[after].slot].loaded != after) {
+            r.load(after);
+        }
     }
     CUDA_CHECK(cudaStreamWaitEvent(stream, r.slots[slot].copied, 0));
     r.current = w->entry;
@@ -116,13 +122,21 @@ static void ring_add(ggml_backend_cuda_ring * r, int chain, int slot, ggml_tenso
     const int id = (int) r->entries.size();
     int first = id;
     int prev  = -1;
+    int start = id; // of the chain
+    int last  = id;
     for (int i = 0; i < id; ++i) {
-        if (r->entries[i].chain == chain && r->entries[i].slot == slot) {
+        if (r->entries[i].chain != chain) {
+            continue;
+        }
+        start = std::min(start, i);
+        last  = i;
+        if (r->entries[i].slot == slot) {
             first = std::min(first, i);
             prev  = i;
         }
     }
-    r->entries.push_back({ chain, slot, first, {}, {} });
+    r->entries.push_back({ chain, slot, first, start, {}, {} });
+    r->entries[last].after = last == id ? start : id;
     r->entries.back().weights.assign(weights, weights + n_weights);
     r->entries.back().src    .assign(src,     src     + n_weights);
     if (prev >= 0) {
