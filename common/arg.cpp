@@ -236,6 +236,12 @@ static void parse_tensor_buffer_overrides(const std::string & value, std::vector
         if (buft) {
             buft_list[ggml_backend_buft_name(buft)] = buft;
         }
+        // host memory that the device reads
+        auto * mapped_fn = (ggml_backend_buffer_type_t (*)(ggml_backend_dev_t)) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "ggml_backend_dev_mapped_buffer_type");
+        if (mapped_fn) {
+            buft = mapped_fn(dev);
+            buft_list[ggml_backend_buft_name(buft)] = buft;
+        }
     }
 
     for (const auto & override : string_split<std::string>(value, ',')) {

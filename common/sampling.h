@@ -4,6 +4,7 @@
 
 #include "common.h"
 
+#include <random>
 #include <string>
 #include <vector>
 
@@ -90,6 +91,16 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sample
 
 // as above, but verifies by rejection sampling; draft_q holds the draft's candidates per token
 std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, const std::vector<std::vector<llama_token_data>> & draft_q, bool grammar_first = false);
+
+// block verification of a draft (https://arxiv.org/abs/2403.10444): same output distribution as rejection sampling per token, accepts more
+// p[i], q[i]: distributions of the target and the draft after the first i draft tokens. p can end at the first draft token with p = 0,
+// and it has no entry after the last token if nothing can follow that one: then id is LLAMA_TOKEN_NULL when all tokens are accepted
+struct common_block_verify_result {
+    size_t      n_accepted;
+    llama_token id; // the token after the accepted ones
+};
+
+common_block_verify_result common_block_verify(const std::vector<std::vector<llama_token_data>> & p, const std::vector<std::vector<llama_token_data>> & q, const llama_tokens & draft, std::mt19937 & rng);
 
 // assume idxs == [ 0, 1, 2, ..., draft.size() ]
 std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sampler * gsmpl, struct llama_context * ctx, const llama_tokens & draft, bool grammar_first = false);

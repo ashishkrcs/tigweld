@@ -836,12 +836,161 @@ static float prob_of(const llama_token_data * data, size_t n, llama_token id) {
     return 0.0f;
 }
 
+common_block_verify_result common_block_verify(const std::vector<std::vector<llama_token_data>> & p, const std::vector<std::vector<llama_token_data>> & q, const llama_tokens & draft, std::mt19937 & rng) {
+    GGML_ASSERT(q.size() >= draft.size() && p.size() > 0 && p.size() <= draft.size() + 1);
+
+    std::uniform_real_distribution<double> uni(0.0, 1.0);
+
+    // max(0, w*p - q)
+    const auto residual = [&](size_t i, double w, auto && f) {
+        for (const auto & e : p[i]) {
+            const double r = w*e.p - (i < draft.size() ? prob_of(q[i].data(), q[i].size(), e.id) : 0.0f);
+            if (r > 0.0) {
+                f(e.id, r);
+            }
+        }
+    };
+
+    size_t n_acc = 0;
+    double w_acc = 1.0;
+    double w     = 1.0; // probability that at least i tokens are accepted
+    for (size_t i = 1; i <= draft.size() && i <= p.size(); ++i) {
+        const double p_x = prob_of(p[i - 1].data(), p[i - 1].size(), draft[i - 1]);
+        const double q_x = prob_of(q[i - 1].data(), q[i - 1].size(), draft[i - 1]);
+        w = q_x > 0.0 ? std::min(1.0, w*p_x/q_x) : 0.0;
+        if (w <= 0.0) {
+            break;
+        }
+        double h = w;
+        if (i < draft.size()) {
+            GGML_ASSERT(i < p.size());
+            double sum = 0.0;
+            residual(i, w, [&](llama_token, double r) { sum += r; });
+            const double den = sum + 1.0 - w;
+            h = den > 0.0 ? sum/den : 1.0;
+        }
+        if (uni(rng) < h) {
+            n_acc = i;
+            w_acc = w;
+        }
+    }
+
+    common_block_verify_result res = { n_acc, LLAMA_TOKEN_NULL };
+    if (n_acc < p.size()) {
+        const bool all = n_acc == draft.size();
+        double sum = 0.0;
+        if (all) {
+            for (const auto & e : p[n_acc]) {
+                sum += e.p;
+            }
+        } else {
+            residual(n_acc, w_acc, [&](llama_token, double r) { sum += r; });
+        }
+        double u = uni(rng)*sum;
+        const auto pick = [&](llama_token id, double r) {
+            if (r > 0.0 && (res.id == LLAMA_TOKEN_NULL || u > 0.0)) {
+                res.id = id;
+            }
+            u -= r;
+        };
+        if (all || sum <= 0.0) {
+            // p == q up to rounding has no residual
+            for (const auto & e : p[n_acc]) {
+                pick(e.id, e.p);
+            }
+        } else {
+            residual(n_acc, w_acc, pick);
+        }
+    }
+    return res;
+}
+
+// TIGWELD_BLOCK_VERIFY=1: not with a grammar, a copy of it for each draft costs too much
+static bool use_block_verify(const struct common_sampler * gsmpl) {
+    static const bool enabled = [] {
+        const char * env = getenv("TIGWELD_BLOCK_VERIFY");
+        return env != nullptr && atoi(env) > 0;
+    }();
+    return enabled && gsmpl->grmr == nullptr;
+}
+
+static std::vector<llama_token> sample_and_accept_block(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, llama_tokens draft, const std::vector<std::vector<llama_token_data>> & draft_q) {
+    const llama_vocab * vocab = llama_model_get_vocab(llama_get_model(ctx));
+
+    // nothing follows an EOG
+    bool has_eog = false;
+    for (size_t i = 0; i + 1 < draft.size(); ++i) {
+        if (llama_vocab_is_eog(vocab, draft[i])) {
+            draft.resize(i + 1);
+            has_eog = true;
+        }
+    }
+
+    // the target distribution at each position, if all drafts before it are accepted
+    std::vector<std::vector<llama_token_data>> p;
+    common_sampler_ptr tmp(common_sampler_clone(gsmpl));
+    for (size_t i = 0; i < draft.size() + (has_eog ? 0 : 1); ++i) {
+        if (i > 0) {
+            if (prob_of(p.back().data(), p.back().size(), draft[i - 1]) <= 0.0f) {
+                break;
+            }
+            common_sampler_accept(tmp.get(), draft[i - 1], true);
+        }
+        common_sampler_sample(tmp.get(), ctx, idxs[i]);
+        const auto * cur_p = common_sampler_get_candidates(tmp.get(), true);
+        p.emplace_back(cur_p->data, cur_p->data + cur_p->size);
+    }
+
+    const auto res = common_block_verify(p, draft_q, draft, gsmpl->rng);
+
+    // TIGWELD_BLOCK_LOG=<file>: a line for each block: the drafts, and the two distributions at each position
+    static FILE * log = getenv("TIGWELD_BLOCK_LOG") ? fopen(getenv("TIGWELD_BLOCK_LOG"), "w") : nullptr;
+    if (log != nullptr) {
+        const auto list = [&](const std::vector<llama_token_data> & v) {
+            fprintf(log, "[");
+            for (size_t j = 0; j < v.size(); ++j) {
+                fprintf(log, "%s[%d,%.5g]", j ? "," : "", v[j].id, v[j].p);
+            }
+            fprintf(log, "]");
+        };
+        fprintf(log, "{\"t\":%lld,\"n\":%zu,\"d\":[", (long long) ggml_time_us(), res.n_accepted);
+        for (size_t i = 0; i < draft.size(); ++i) {
+            fprintf(log, "%s%d", i ? "," : "", draft[i]);
+        }
+        fprintf(log, "],\"q\":[");
+        for (size_t i = 0; i < draft.size(); ++i) {
+            fprintf(log, i ? "," : "");
+            list(draft_q[i]);
+        }
+        fprintf(log, "],\"p\":[");
+        for (size_t i = 0; i < p.size(); ++i) {
+            fprintf(log, i ? "," : "");
+            list(p[i]);
+        }
+        fprintf(log, "]}\n");
+        fflush(log);
+    }
+
+    std::vector<llama_token> result(draft.begin(), draft.begin() + res.n_accepted);
+    if (res.id != LLAMA_TOKEN_NULL) {
+        result.push_back(res.id);
+    }
+    for (const llama_token id : result) {
+        common_sampler_accept(gsmpl, id, true);
+    }
+    return result;
+}
+
 // Accept a drafted token with probability min(1, p/q), else draw from norm(max(0, p - q)).
 // Preserves the target distribution exactly, and accepts more often than matching does when the
 // draft samples instead of taking its argmax.
 std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, const std::vector<std::vector<llama_token_data>> & draft_q, bool grammar_first) {
     GGML_ASSERT(idxs.size()    == draft.size() + 1 && "idxs.size() must be draft.size() + 1");
     GGML_ASSERT(draft_q.size() == draft.size() && "draft_q must have one entry per draft token");
+
+    if (use_block_verify(gsmpl) && !draft.empty()) {
+        return sample_and_accept_block(gsmpl, ctx, idxs, draft, draft_q);
+    }
 
     std::vector<llama_token> result;
     result.reserve(idxs.size());
