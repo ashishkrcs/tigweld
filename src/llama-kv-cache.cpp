@@ -2043,7 +2043,7 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
 bool llama_kv_cache::can_use_mask_lens(const llama_ubatch & ubatch, bool reserve) const {
     static const bool enabled = getenv("TIGWELD_MASK_LENS") && atoi(getenv("TIGWELD_MASK_LENS")) > 0;
 
-    if (!enabled || n_stream != 1 || swa_type != LLAMA_SWA_TYPE_NONE || hparams.use_alibi || ubatch.is_pos_2d() || ubatch.n_seqs_unq != 1 ||
+    if (!enabled || n_stream != 1 || swa_type != LLAMA_SWA_TYPE_NONE || hparams.use_alibi || hparams.indexer_top_k > 0 || ubatch.is_pos_2d() || ubatch.n_seqs_unq != 1 ||
             layers.empty() || layers[0].k->type != GGML_TYPE_Q4_0 || layers[0].v->type != GGML_TYPE_Q4_0) {
         return false;
     }
