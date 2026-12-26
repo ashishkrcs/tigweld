@@ -1790,6 +1790,35 @@ static void test_server_queue_deferred_order(testing & t) {
     t.assert_true("the task of the released slot first, the others in order", order == std::vector<int>({ 3, 0, 1, 2, 4 }));
 }
 
+static void test_server_queue_wait(testing & t) {
+    server_queue queue;
+
+    int n_updates = 0;
+    int n_waits   = 0;
+
+    queue.on_new_task([&](server_task &&, bool) {
+        return true;
+    });
+
+    queue.on_update_slots([&]() {
+        if (++n_updates == 2) {
+            queue.terminate();
+        }
+    });
+
+    // no task arrives, but at the second call the slots have work again
+    queue.on_wait([&]() {
+        // the callback can use the queue
+        queue.pop_deferred_tasks(0);
+        return ++n_waits == 2;
+    });
+
+    queue.start_loop();
+
+    t.assert_equal("calls while the queue is empty", 2, n_waits);
+    t.assert_equal("updates", 2, n_updates);
+}
+
 //
 // server_decision_escape_special_tokens
 //
@@ -2608,6 +2637,7 @@ int main(int argc, char ** argv) {
     t.test("server_pipe",                     test_server_pipe);
     t.test("server_response_terminate",       test_server_response_terminate);
     t.test("server_queue_deferred_order",     test_server_queue_deferred_order);
+    t.test("server_queue_wait",               test_server_queue_wait);
     t.test("decision_escape",                 test_decision_escape);
     t.test("rerank_template",                 test_rerank_template);
     t.test("decision_class_scores",           test_decision_class_scores);

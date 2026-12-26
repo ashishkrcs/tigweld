@@ -273,7 +273,8 @@ struct server_prompt_cache {
 
     // restore the result of find_better into the slot `id_slot`
     // n_ctx_slot: longer prompts are not loaded from the disk
-    bool load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, int32_t n_ctx_slot);
+    // keep: the state stays in the cache too
+    bool load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, int32_t n_ctx_slot, bool keep = false);
 
     void update();
 

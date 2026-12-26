@@ -631,13 +631,25 @@ struct server_slot {
         return true;
     }
 
-    bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens, const std::vector<common_adapter_lora_info> & lora_new) {
-        bool res = prompt_cache.load(prompt, tokens, lora_new, ctx_tgt, ctx_dft, id, n_ctx);
+    // keep: see server_prompt_cache::load
+    bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens, const std::vector<common_adapter_lora_info> & lora_new, bool keep = false) {
+        bool res = prompt_cache.load(prompt, tokens, lora_new, ctx_tgt, ctx_dft, id, n_ctx, keep);
         if (!res) {
             SLT_WRN(*this, "%s", "failed to load prompt from cache\n");
         }
 
         return res;
+    }
+
+    // the drafts of a paused request are made again when it goes on
+    void draft_clear() {
+        if (can_speculate()) {
+            spec_draft.clear();
+            spec_draft_q.clear();
+            spec_i_batch.clear();
+            spec_ckpt.clear();
+            spec_is_replay = false;
+        }
     }
 
     void prompt_clear() {
@@ -1366,6 +1378,12 @@ public:
 
     // env: TIGWELD_KEEP_SPLITS, the next prompt of a chat keeps the tokens that the model wrote
     bool keep_splits = false;
+
+    // env: TIGWELD_BACKGROUND=min[-max], a request for so many tokens without tools and without a cache key is not part of a chat, 0 = off
+    // a chat takes the slot from it, and it goes on when no chat has used the slot for some seconds
+    int32_t background_min = 0;
+    int32_t background_max = INT32_MAX;
+
     server_token_splits token_splits;
     server_token_splits::vocab_fns splits_fns;
 
@@ -1469,6 +1487,19 @@ private:
 
     std::unique_ptr<server_prompt_cache> prompt_cache;
 
+    // see background_min
+    std::deque<server_task>              background_tasks; // not started yet
+    std::unique_ptr<server_slot>         background;       // a paused request, without its prompt
+    std::unique_ptr<server_prompt_cache> background_cache; // the state of its prompt
+    std::vector<uint8_t>                 background_spec;  // and of the drafter
+
+    int64_t background_quiet_us  = 0; // env: TIGWELD_BACKGROUND_QUIET_S
+    int64_t background_silent_us = 0; // env: TIGWELD_BACKGROUND_SILENT_S
+    int64_t t_background_next    = 0; // nothing starts or goes on before this time, except a late one, see has_background_work()
+    int64_t t_background_start   = 0; // the last time that one started or went on
+    int64_t t_background_pause   = 0;
+    int64_t t_background_token   = 0; // its last token, or the last time that there was no room for the chat
+
     server_metrics metrics;
 
     // queued prompt stats - llama_decode() is async, so the timing is only valid after a sync
@@ -1505,6 +1536,11 @@ private:
     }
 
     void destroy() {
+        // its state can use the memory of the contexts
+        background.reset();
+        background_cache.reset();
+        background_tasks.clear();
+
         flush_prompt_cache();
 
         spec.reset();
@@ -2007,19 +2043,7 @@ private:
         for (int i = 0; i < params_base.n_parallel; i++) {
             server_slot & slot = slots[i];
 
-            slot.id      = i;
-            slot.ctx_tgt = ctx_tgt;
-            slot.ctx_dft = ctx_dft;
-            slot.mem.init(ctx_tgt, ctx_dft);
-            slot.spec    = spec.get();
-            slot.n_ctx   = n_ctx_slot();
-
-            slot.mctx                   = mctx;
-            slot.prompt.tokens.has_mtmd = mctx != nullptr;
-
-            if (n_loop_guard > 1) {
-                slot.loop_guard.set_window(n_loop_guard);
-            }
+            init_slot(slot, i);
 
             if (has_cap_tts()) {
                 slot.tts.ctx.init(ctx_tgt, mctx);
@@ -2030,20 +2054,6 @@ private:
             }
 
             SLT_TRC(slot, "new slot, n_ctx = %d\n", slot.n_ctx);
-
-            slot.callback_on_release = [this](int id_slot) {
-                n_slot_release++;
-                queue_tasks.pop_deferred_tasks(id_slot);
-            };
-
-            slot.callback_on_reset = [this](const server_slot & slot) {
-                // flush the generated token stats before reset()
-                if (slot.stats.n_gen > 0) {
-                    metrics_on_prediction(slot);
-                }
-            };
-
-            slot.reset();
         }
 
         {
@@ -2153,6 +2163,31 @@ private:
         }
         SRV_TRC("%s", "for more info see https://github.com/ggml-org/llama.cpp/pull/16391\n");
 
+        {
+            const char * env = getenv("TIGWELD_BACKGROUND");
+            if (env) {
+                sscanf(env, "%d-%d", &background_min, &background_max);
+            }
+
+            // the state of eagle3 cannot be saved at any point
+            const auto & types = params_base.speculative.types;
+            const bool can_pause = params_base.n_parallel == 1 && prompt_cache && !has_cap_tts() &&
+                std::find(types.begin(), types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3) == types.end();
+            if (background_min > 0 && !can_pause) {
+                SRV_WRN("%s", "TIGWELD_BACKGROUND needs a single slot, the prompt cache, no audio output and no draft-eagle3, it is ignored\n");
+                background_min = 0;
+            }
+            if (background_min > 0) {
+                const char * quiet  = getenv("TIGWELD_BACKGROUND_QUIET_S");
+                const char * silent = getenv("TIGWELD_BACKGROUND_SILENT_S");
+                background_quiet_us  = 1000*1000*(int64_t) (quiet  ? atoi(quiet)  : 3);
+                background_silent_us = 1000*1000*(int64_t) (silent ? atoi(silent) : 600);
+                background_cache     = std::make_unique<server_prompt_cache>(-1, 0);
+                SRV_WRN("TIGWELD_BACKGROUND = %d-%d, TIGWELD_BACKGROUND_QUIET_S = %d, TIGWELD_BACKGROUND_SILENT_S = %d\n",
+                        background_min, background_max, (int) (background_quiet_us/1000/1000), (int) (background_silent_us/1000/1000));
+            }
+        }
+
         if (params_base.n_ctx_checkpoints > 0) {
             SRV_TRC("context checkpoints enabled, max = %d, min spacing = %d\n",
                     params_base.n_ctx_checkpoints, params_base.checkpoint_min_step);
@@ -2179,6 +2214,40 @@ private:
         return true;
     }
 
+    void init_slot(server_slot & slot, int id) {
+        slot.id      = id;
+        slot.ctx_tgt = ctx_tgt;
+        slot.ctx_dft = ctx_dft;
+        slot.mem.init(ctx_tgt, ctx_dft);
+        slot.spec    = spec.get();
+        slot.n_ctx   = n_ctx_slot();
+
+        slot.mctx                   = mctx;
+        slot.prompt.tokens.has_mtmd = mctx != nullptr;
+
+        if (n_loop_guard > 1) {
+            slot.loop_guard.set_window(n_loop_guard);
+        }
+
+        slot.callback_on_release = [this](int id_slot) {
+            n_slot_release++;
+            queue_tasks.pop_deferred_tasks(id_slot);
+        };
+
+        slot.callback_on_reset = [this](const server_slot & slot) {
+            // flush the generated token stats before reset()
+            if (slot.stats.n_gen > 0) {
+                metrics_on_prediction(slot);
+            }
+
+            if (!slot.task->background) {
+                t_background_next = ggml_time_us() + background_quiet_us;
+            }
+        };
+
+        slot.reset();
+    }
+
     // unlike load_model(), this is only called once during initialization
     bool init() {
         GGML_ASSERT(ctx_tgt   != nullptr);
@@ -2196,6 +2265,11 @@ private:
         queue_tasks.on_sleeping_state([this](bool sleeping) {
             handle_sleeping_state(sleeping);
         });
+        if (background_min > 0) {
+            queue_tasks.on_wait([this]() {
+                return has_background_work();
+            });
+        }
 
         metrics.init();
 
@@ -2478,6 +2552,13 @@ private:
         // with the next checkpoint
         const size_t size = get_grow_size(slot, n_tokens) + (checkpoints.empty() ? 0 : checkpoints.back()->size());
 
+        // a paused request gives its RAM first, its tokens can be computed again
+        if (background && server_ram_room() < size && !(background_cache->states.empty() && background->preempt_checkpoints.empty())) {
+            SLT_WRN(*background, "%s", "not enough RAM, the state of the paused request is dropped\n");
+            background_cache->states.clear();
+            background->preempt_checkpoints.clear();
+        }
+
         if (server_ram_room() < size && !(prompt_cache && prompt_cache->make_ram_room(size, nullptr, true))) {
             // the first one is at the end of the system prompt, the last one is the most useful
             while (checkpoints.size() > 2 && server_ram_room() < size) {
@@ -2511,7 +2592,7 @@ private:
 
     // K and V of a long prompt go to the prompt cache without a copy, see llama_state_seq_park
     // the first n_keep tokens stay in the slot if there is a checkpoint for them. false: nothing has changed
-    bool park_prompt(server_slot & slot, const server_prompt_cache_state * keep, int32_t n_keep) {
+    bool park_prompt(server_slot & slot, server_prompt_cache & cache, const server_prompt_cache_state * keep, int32_t n_keep) {
         static const bool on = getenv("TIGWELD_PARK") == nullptr || atoi(getenv("TIGWELD_PARK")) != 0;
 
         const size_t size_rows_tgt = on ? llama_state_seq_park_size(ctx_tgt, slot.id, -1) : 0;
@@ -2534,9 +2615,9 @@ private:
         const size_t size_dft = ctx_dft ? llama_state_seq_get_size_ext(ctx_dft, slot.id, flags) : 0;
         const size_t size_copy = n_stay == 0 ? 0 : llama_state_seq_park_size(ctx_tgt, slot.id, n_stay) + (ctx_dft ? llama_state_seq_park_size(ctx_dft, slot.id, n_stay) : 0);
 
-        auto * cur = prompt_cache->alloc(slot.prompt, size_tgt, size_dft, keep, size_copy);
+        auto * cur = cache.alloc(slot.prompt, size_tgt, size_dft, keep, size_copy);
         if (cur == nullptr) {
-            return n_stay > 0 && park_prompt(slot, keep, 0);
+            return n_stay > 0 && park_prompt(slot, cache, keep, 0);
         }
         auto & data = cur->data;
 
@@ -2555,8 +2636,8 @@ private:
         }
         if (!ok) {
             SLT_WRN(slot, "%s", "K and V of this prompt cannot leave the context\n");
-            prompt_cache->states.pop_back();
-            return n_stay > 0 && park_prompt(slot, keep, 0);
+            cache.states.pop_back();
+            return n_stay > 0 && park_prompt(slot, cache, keep, 0);
         }
         data.size_rows = size_rows_tgt + size_rows_dft;
 
@@ -2588,7 +2669,7 @@ private:
         const bool better = prompt_cache->has_better(slot.prompt, task.tokens, lora, slot.n_ctx);
         const int32_t n_keep = better || lora_should_clear_cache(slot.prompt.lora, lora) ? 0 : slot.prompt.tokens.get_common_prefix(task.tokens);
 
-        const bool parked = slot.prompt.n_tokens() > 0 && park_prompt(slot, keep, n_keep);
+        const bool parked = slot.prompt.n_tokens() > 0 && park_prompt(slot, *prompt_cache, keep, n_keep);
         if (!parked) {
             slot.prompt_save(*prompt_cache, keep);
         }
@@ -2613,6 +2694,146 @@ private:
         prompt_cache->update();
 
         SRV_TRC("prompt cache update took %.2f ms\n", (ggml_time_us() - t_start) / 1000.0);
+    }
+
+    // the prompt of an idle slot goes to the prompt cache, the slot is empty then
+    // false: there is no room for this chat, nothing has changed
+    bool store_prompt(server_slot & slot) {
+        const auto & tokens = slot.prompt.tokens;
+
+        if (!tokens.empty() && !park_prompt(slot, *prompt_cache, nullptr, 0) && !slot.prompt_save(*prompt_cache)) {
+            const bool is_chat = !slot.task_prev || !slot.task_prev->background;
+            const auto & states = prompt_cache->states;
+            if (is_chat && std::none_of(states.begin(), states.end(), [&](const auto & state) { return state.prompt.tokens.get_common_prefix(tokens) == tokens.size(); })) {
+                return false;
+            }
+        }
+
+        slot.prompt_clear();
+        prompt_cache->update();
+
+        return true;
+    }
+
+    // a request that is not part of a chat can use the slot now
+    bool has_background_work() const {
+        if ((!background && background_tasks.empty()) || slots[0].is_processing()) {
+            return false;
+        }
+
+        const int64_t t_now = ggml_time_us();
+
+        // after the first token, some clients give up when the next one does not come for too long
+        // without its state, a short turn is not enough to compute all of its tokens again
+        const bool is_late = background && background->stats.n_gen > 0 && !background_cache->states.empty() && t_now - t_background_token >= background_silent_us;
+
+        return is_late || t_now >= t_background_next;
+    }
+
+    // start the next request that is not part of a chat, or go on with the paused one
+    void start_background() {
+        auto & slot = slots[0];
+
+        if (!store_prompt(slot)) {
+            SLT_WRN(slot, "%s", "no room to save the chat, the request that waits for it stays paused\n");
+            t_background_token = ggml_time_us();
+            t_background_next  = t_background_token + 60*1000*1000;
+            return;
+        }
+
+        t_background_start = ggml_time_us();
+
+        if (!background) {
+            server_task task = std::move(background_tasks.front());
+            background_tasks.pop_front();
+
+            // it can start like the chat, but the chat comes back
+            if (!slot.prompt_load(*prompt_cache, task.tokens, get_task_lora(task), true)) {
+                slot.prompt_clear();
+            }
+
+            if (!launch_slot_with_task(slot, std::move(task))) {
+                SRV_ERR("%s", "failed to launch slot with a background task\n");
+            }
+            return;
+        }
+
+        const auto & tokens = background->preempt_tokens;
+
+        if (!slot.prompt_load(*background_cache, server_tokens(tokens, mctx != nullptr), background->lora)) {
+            slot.prompt_clear();
+        }
+        background_cache->states.clear();
+
+        std::swap(background->prompt, slot.prompt);
+        std::swap(*background, slot);
+        background.reset();
+        init_prompt_info(slot, *slot.task);
+
+        const int64_t t_pause = ggml_time_us() - t_background_pause;
+        slot.stats.skip_time(t_pause);
+        slot.t_print_last += t_pause;
+
+        SLT_INF(slot, "goes on after a pause of %.1f s, %d of %zu tokens are there\n", t_pause / 1e6, slot.prompt.n_tokens(), slot.preempt_tokens.size());
+
+        if (slot.prompt.n_tokens() == (int32_t) slot.preempt_tokens.size()) {
+            common_speculative_set_state(spec.get(), slot.id, background_spec);
+            resume_slot(slot);
+        }
+    }
+
+    // a chat needs the slot, its request goes on later, see start_background()
+    // nothing happens if the slot is not at a point where it can be paused
+    void pause_background(server_slot & slot) {
+        // the tokens before the invocation were computed without the adapter
+        if (lora_all_alora(slot.lora)) {
+            return;
+        }
+
+        if (slot.state == SLOT_STATE_GENERATING || slot.state == SLOT_STATE_PROCESSING_PROMPT) {
+            slot.preempt_tokens      = slot.prompt.tokens.get_text_tokens();
+            slot.preempt_checkpoints = slot.prompt.checkpoints;
+            slot.preempt_state       = slot.state;
+            slot.state               = SLOT_STATE_PREEMPTED;
+        } else if (slot.state != SLOT_STATE_PREEMPTED) {
+            return;
+        }
+
+        slot.i_batch = -1;
+        slot.draft_clear();
+
+        // the draft memory must hold the whole sequence before it is saved
+        common_speculative_flush(spec.get(), slot.id);
+        background_spec.clear();
+        common_speculative_get_state(spec.get(), slot.id, background_spec);
+
+        SLT_INF(slot, "paused at %d tokens, a chat needs the slot\n", slot.prompt.n_tokens());
+
+        // without this copy the tokens are computed again
+        if (slot.prompt.n_tokens() > 0 && !park_prompt(slot, *background_cache, nullptr, 0)) {
+            slot.prompt_save(*background_cache);
+        }
+        slot.prompt_clear();
+
+        background = std::make_unique<server_slot>();
+        init_slot(*background, slot.id);
+        std::swap(*background, slot);
+
+        t_background_pause = ggml_time_us();
+        if (background->stats.t_gen_last > t_background_start) {
+            t_background_token = background->stats.t_gen_last;
+        }
+    }
+
+    // a paused request has all of its tokens again, it goes on where it was
+    void resume_slot(server_slot & slot) {
+        slot.state = slot.preempt_state;
+        slot.preempt_tokens.clear();
+        slot.prompt.checkpoints = std::move(slot.preempt_checkpoints);
+
+        if (slot.state == SLOT_STATE_GENERATING && slot.can_speculate()) {
+            common_speculative_begin(spec.get(), slot.id, slot.prompt.tokens.get_text_tokens());
+        }
     }
 
     // return true if at least one slot has been cleared
@@ -2663,6 +2884,20 @@ private:
     // per-request lora if given, otherwise the global config
     std::vector<common_adapter_lora_info> get_task_lora(const server_task & task) const {
         return task.params.lora.empty() ? params_base.lora_adapters : construct_lora_list(task.params.lora);
+    }
+
+    // what the prompt cache has to know about the prompt of this task
+    static void init_prompt_info(server_slot & slot, const server_task & task) {
+        slot.prompt.lora = slot.lora;
+
+        slot.prompt.n_system = -1;
+        slot.prompt.last_user_pos = task.params.message_spans.last_user_message_pos();
+        for (const auto & span : task.params.message_spans.spans) {
+            if (span.role == COMMON_CHAT_ROLE_USER) {
+                slot.prompt.n_system = (int32_t) span.pos;
+                break;
+            }
+        }
     }
 
     bool launch_slot_with_task(server_slot & slot, server_task && task) {
@@ -2728,16 +2963,7 @@ private:
             }
         }
 
-        slot.prompt.lora = slot.lora;
-
-        slot.prompt.n_system = -1;
-        slot.prompt.last_user_pos = task.params.message_spans.last_user_message_pos();
-        for (const auto & span : task.params.message_spans.spans) {
-            if (span.role == COMMON_CHAT_ROLE_USER) {
-                slot.prompt.n_system = (int32_t) span.pos;
-                break;
-            }
-        }
+        init_prompt_info(slot, task);
 
         if (!task.tokens.validate(ctx_tgt)) {
             send_error(task, "Prompt contains invalid tokens", ERROR_TYPE_INVALID_REQUEST);
@@ -3827,6 +4053,16 @@ private:
 
                     const int id_task = task.id;
 
+                    if (task.background) {
+                        // it starts in update_slots()
+                        background_tasks.push_back(std::move(task));
+                        break;
+                    }
+
+                    if (slots[0].is_processing() && slots[0].task->background) {
+                        pause_background(slots[0]);
+                    }
+
                     const auto plan = slot_sched.select(get_slot_infos(), task, get_task_lora(task), prompt_cache.get());
 
                     server_slot * slot = plan.id_slot == -1 ? nullptr : get_slot_by_id(plan.id_slot);
@@ -3901,6 +4137,17 @@ private:
                             slot.release();
                             break;
                         }
+                    }
+
+                    background_tasks.erase(std::remove_if(background_tasks.begin(), background_tasks.end(), [&](const auto & t) {
+                        return t.id == task.id_target;
+                    }), background_tasks.end());
+
+                    if (background && background->task->id == task.id_target) {
+                        SLT_INF(*background, "%s", "cancelled while it was paused\n");
+                        background->callback_on_reset(*background);
+                        background.reset();
+                        background_cache->states.clear();
                     }
                 } break;
             case SERVER_TASK_TYPE_CONTROL:
@@ -3988,7 +4235,7 @@ private:
                     auto res = std::make_unique<server_task_result_metrics>();
                     res->id                  = task.id;
                     res->n_processing_slots  = n_processing_slots;
-                    res->n_tasks_deferred    = queue_tasks.queue_tasks_deferred_size();
+                    res->n_tasks_deferred    = queue_tasks.queue_tasks_deferred_size() + background_tasks.size() + (background ? 1 : 0);
                     res->metrics             = metrics;
 
                     if (prompt_cache && prompt_cache->disk) {
@@ -4371,6 +4618,10 @@ private:
         }
 #endif
 
+        if (has_background_work()) {
+            start_background();
+        }
+
         // check if all slots are idle
         // a realtime slot waiting for audio has no work, the next audio control task wakes the loop
         {
@@ -4595,13 +4846,7 @@ private:
         iterate(slots, [&](server_slot & slot) {
             if (slot.state == SLOT_STATE_PREEMPTED && slot.prompt.n_tokens() == (int32_t) slot.preempt_tokens.size()) {
                 SLT_INF(slot, "recomputed %d tokens, resuming the request\n", slot.prompt.n_tokens());
-                slot.state = slot.preempt_state;
-                slot.preempt_tokens.clear();
-                slot.prompt.checkpoints = std::move(slot.preempt_checkpoints);
-
-                if (slot.state == SLOT_STATE_GENERATING && slot.can_speculate()) {
-                    common_speculative_begin(spec.get(), slot.id, slot.prompt.tokens.get_text_tokens());
-                }
+                resume_slot(slot);
 
                 // to prevent starvation, requests that waited while a request was paused can start again
                 queue_tasks.pop_deferred_tasks(slot.id);
@@ -5644,14 +5889,8 @@ private:
 
         victim->prompt.tokens.keep_first(victim->prompt.n_tokens() - n_removed);
 
-        // the drafts were in the entries removed above, they are made again after resuming
-        if (victim->can_speculate()) {
-            victim->spec_draft.clear();
-            victim->spec_draft_q.clear();
-            victim->spec_i_batch.clear();
-            victim->spec_ckpt.clear();
-            victim->spec_is_replay = false;
-        }
+        // the drafts were in the entries removed above
+        victim->draft_clear();
 
         if (victim->state != SLOT_STATE_PREEMPTED) {
             victim->preempt_tokens = victim->prompt.tokens.get_text_tokens();
@@ -6410,6 +6649,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
     }
 
     int32_t sse_ping_interval = params.sse_ping_interval;
+    bool is_background = false;
 
     try {
         std::vector<server_task> tasks;
@@ -6471,8 +6711,19 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
 
             task.apply_chat_session(chat_session);
 
+            // memory updates and summaries of an agent
+            task.background = ctx_server.background_min > 0
+                && type == SERVER_TASK_TYPE_COMPLETION
+                && task.params.n_predict >= ctx_server.background_min
+                && task.params.n_predict <= ctx_server.background_max
+                && !task.params.sampling.backend_sampling
+                && task.tokens.n_media() == 0
+                && json_value(data, "tools", json::array()).empty()
+                && json_value(data, "prompt_cache_key", std::string()).empty();
+
             task.id_slot = json_value(data, "id_slot", -1);
             sse_ping_interval = task.params.sse_ping_interval;
+            is_background = task.background;
 
             // OAI-compat
             task.params.res_type          = res_type;
@@ -6572,7 +6823,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
         }
         res->status = 200;
         res->content_type = "text/event-stream";
-        res->set_next([res_this = res.get(), res_type, sse_ping_interval](std::string & output) -> bool {
+        res->set_next([res_this = res.get(), res_type, sse_ping_interval, is_background](std::string & output) -> bool {
             static auto format_error = [](task_response_type res_type, const json & res_json) {
                 if (res_type == TASK_RESPONSE_TYPE_ANTHROPIC) {
                     return format_anthropic_sse({
@@ -6637,6 +6888,14 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                     // some clients may time out (e.g. undici) will time out if no data is received for a while, so we need to send a ping to keep the connection alive
                     SRV_DBG("%s", "sending SSE ping\n");
                     output = ":\n\n";
+
+                    // a paused request is silent for longer, and some clients do not count comments
+                    if (is_background && res_type == TASK_RESPONSE_TYPE_OAI_RESP) {
+                        const json delta = rd.states.at(0).get_oai_resp_empty_delta();
+                        if (!delta.is_null()) {
+                            output = format_oai_resp_sse(delta);
+                        }
+                    }
                     return true;
                 }
 

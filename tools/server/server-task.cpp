@@ -157,6 +157,25 @@ task_result_state::task_result_state(common_chat_session session)
     , oai_resp_message_id("msg_" + random_string()) {
 }
 
+json task_result_state::get_oai_resp_empty_delta() const {
+    if (!thinking_block_started && !text_block_started) {
+        return nullptr;
+    }
+
+    const std::string type = text_block_started ? "response.output_text.delta" : "response.reasoning_text.delta";
+
+    return json {
+        {"event", type},
+        {"data", json {
+            {"type",          type},
+            {"item_id",       text_block_started ? oai_resp_message_id : oai_resp_reasoning_id},
+            {"output_index",  text_block_started && !chat_msg.reasoning_content.empty() ? 1 : 0},
+            {"content_index", 0},
+            {"delta",         ""},
+        }},
+    };
+}
+
 common_chat_msg task_result_state::update_chat_msg(
         const common_chat_input & added,
         bool is_partial,
