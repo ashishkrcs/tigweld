@@ -216,7 +216,17 @@ static __device__ __forceinline__ float wide_reduce(const float * v, const int l
     }
 }
 
-static constexpr int WIDE_ROWS = 64; // rows per block
+static constexpr int WIDE_ROWS = 64; // most rows per block
+
+// first row and number of rows of a block. In units of nu rows, the first blocks have one unit more
+static __device__ __forceinline__ int wide_block_rows(const int nrows, const int nu, int & row0) {
+    const int n    = (nrows + nu - 1)/nu;
+    const int base = n/(int) gridDim.x;
+    const int more = n%(int) gridDim.x;
+    const int ib   = blockIdx.x;
+    row0 = nu*(ib*base + min(ib, more));
+    return nu*(base + (ib < more ? 1 : 0));
+}
 
 // 16 lanes share 512 values of a row, the two halves of a warp have different rows, the warps of a block share nwarps*512 values
 // nchunks: chunks of 512 values in a row, nr: rows that a lane reads at a time
@@ -238,7 +248,11 @@ static __global__ void mul_mat_vec_q_wide(
     const int l    = lane%16;
     const int half = lane/16;
     const int id   = 32*warp + lane;
-    const int row0 = blockIdx.x*WIDE_ROWS;
+    int row0;
+    const int nr_block = wide_block_rows(nrows, 2*nr, row0);
+
+    y   += blockIdx.y*ncols*stride_col_y;
+    dst += blockIdx.y*ncols*stride_col_dst;
 
     if constexpr (T::nt > 0) {
         const uint32_t * src = (const uint32_t *) T::grid();
@@ -246,7 +260,7 @@ static __global__ void mul_mat_vec_q_wide(
             grid[i] = src[i];
         }
     }
-    for (int i = lane; i < WIDE_ROWS*ncols; i += 32) {
+    for (int i = lane; i < nr_block*ncols; i += 32) {
         part[warp][i] = 0.0f;
     }
     __syncthreads();
@@ -266,7 +280,7 @@ static __global__ void mul_mat_vec_q_wide(
             du[j] = wide_half(&yj->ds);
         }
 
-        for (int r = 0; r < WIDE_ROWS; r += 2*nr) {
+        for (int r = 0; r < nr_block; r += 2*nr) {
             float v[nv];
 #pragma unroll
             for (int k = 0; k < nr; ++k) {
@@ -313,7 +327,7 @@ static __global__ void mul_mat_vec_q_wide(
     }
 
     __syncthreads();
-    for (int i = id; i < WIDE_ROWS*ncols; i += 32*nwarps) {
+    for (int i = id; i < nr_block*ncols; i += 32*nwarps) {
         float s = 0.0f;
 #pragma unroll
         for (int w = 0; w < nwarps; ++w) {
@@ -366,9 +380,13 @@ static __global__ void mul_mat_vec_q_wide_k(
     const int l    = lane%16;
     const int half = lane/16;
     const int id   = 32*warp + lane;
-    const int row0 = blockIdx.x*WIDE_ROWS;
+    int row0;
+    const int nr_block = wide_block_rows(nrows, 2*nr, row0);
 
-    for (int i = lane; i < WIDE_ROWS*ncols; i += 32) {
+    y   += blockIdx.y*ncols*stride_col_y;
+    dst += blockIdx.y*ncols*stride_col_dst;
+
+    for (int i = lane; i < nr_block*ncols; i += 32) {
         part[warp][i] = 0.0f;
     }
 
@@ -393,7 +411,7 @@ static __global__ void mul_mat_vec_q_wide_k(
             }
         }
 
-        for (int r = 0; r < WIDE_ROWS; r += 2*nr) {
+        for (int r = 0; r < nr_block; r += 2*nr) {
             float v[nv];
 #pragma unroll
             for (int k = 0; k < nr; ++k) {
@@ -430,7 +448,7 @@ static __global__ void mul_mat_vec_q_wide_k(
     }
 
     __syncthreads();
-    for (int i = id; i < WIDE_ROWS*ncols; i += 32*nwarps) {
+    for (int i = id; i < nr_block*ncols; i += 32*nwarps) {
         float s = 0.0f;
 #pragma unroll
         for (int w = 0; w < nwarps; ++w) {
@@ -469,6 +487,16 @@ static int wide_cols_max(const ggml_type type) {
     }
 }
 
+// Two blocks run at a time on each SM. With the same work for all of them no SM waits at the end.
+static int wide_blocks(const int64_t nrows, const int npass) {
+    static const bool even = [] {
+        const char * env = getenv("TIGWELD_MMVQ_EVEN");
+        return env == nullptr || atoi(env) != 0;
+    }();
+    const int64_t n = even ? 2*ggml_cuda_info().devices[ggml_cuda_get_device()].nsm/npass : 1;
+    return n*((nrows + n*WIDE_ROWS - 1)/(n*WIDE_ROWS));
+}
+
 bool ggml_cuda_mul_mat_vec_q_wide_supported(
         const ggml_type type, const void * x, const int64_t ncols_x, const int64_t nrows, const int64_t ncols) {
     static const bool enabled = [] {
@@ -489,7 +517,9 @@ bool ggml_cuda_mul_mat_vec_q_wide_try(
     if (!ggml_cuda_mul_mat_vec_q_wide_supported(type, x, ncols_x, nrows, ncols)) {
         return false;
     }
-    if (ncols > wide_cols(type)) {
+    // an even number of columns is split between two rows of blocks in one launch: few rows of blocks do not fill the device
+    const int npass = ncols > wide_cols(type) && ncols % 2 == 0 ? 2 : 1;
+    if (ncols/npass > wide_cols(type)) {
         const int64_t n = (ncols + 1)/2;
         return ggml_cuda_mul_mat_vec_q_wide_try(type, x, y, dst, ncols_x, nrows, n, row_size, stride_col_y, stride_col_dst, stream) &&
                ggml_cuda_mul_mat_vec_q_wide_try(type, x, (const block_q8_1 *) y + n*stride_col_y, dst + n*stride_col_dst, ncols_x, nrows, ncols - n,
@@ -498,14 +528,14 @@ bool ggml_cuda_mul_mat_vec_q_wide_try(
     const bool k_quant = type == GGML_TYPE_Q2_K || type == GGML_TYPE_Q3_K;
     const int nchunks = ncols_x/512;
     // the warps of a block wait for the one with the most chunks. The K quants need more registers per lane, two blocks of 13 warps do not have them
-    const int more   = k_quant || ncols >= 4 ? 7 : 13;
+    const int more   = k_quant || ncols/npass >= 4 ? 7 : 13;
     const int nwarps = 8*((nchunks + 7)/8) < more*((nchunks + more - 1)/more) ? 8 : more;
 
     const auto launch = [&](auto t, auto nc, auto nw) {
         constexpr int n  = decltype(nc)::value;
         constexpr int nr = n == 1 ? 8 : n == 2 ? 4 : 2;
         const ggml_cuda_kernel_launch_params params = ggml_cuda_kernel_launch_params(
-            dim3((nrows + WIDE_ROWS - 1)/WIDE_ROWS, 1, 1), dim3(32, decltype(nw)::value, 1), 0, stream);
+            dim3(wide_blocks(nrows, npass), npass, 1), dim3(32, decltype(nw)::value, 1), 0, stream);
         constexpr ggml_type tt = decltype(t)::value;
         const auto run = [&](auto kernel) {
             ggml_cuda_kernel_launch(kernel, params,
@@ -524,7 +554,7 @@ bool ggml_cuda_mul_mat_vec_q_wide_try(
         return nwarps == 8 ? launch(t, nc, std::integral_constant<int, 8>{}) : launch(t, nc, std::integral_constant<int, more>{});
     };
     const auto launch_nc = [&](auto t) {
-        switch (ncols) {
+        switch (ncols/npass) {
             case 1:  return launch_nw(t, std::integral_constant<int, 1>{});
             case 2:  return launch_nw(t, std::integral_constant<int, 2>{});
             case 3:  return launch_nw(t, std::integral_constant<int, 3>{});
