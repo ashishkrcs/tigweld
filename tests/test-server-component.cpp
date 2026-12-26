@@ -276,11 +276,14 @@ static void test_server_prompt_cache_disk(testing & t) {
         t.assert_equal("scan", (size_t) 1, disk.get_entries().size());
 
         const auto & entry = disk.get_entries().front();
-        t.assert_equal("n_tokens", n_tok, entry.tokens.size());
-        t.assert_equal("tokens in the index", n_tok, entry.tokens.get_common_prefix(tokens));
+        t.assert_equal("n_tokens", n_tok, entry.prompt.tokens.size());
+        t.assert_equal("tokens in the index", n_tok, entry.prompt.tokens.get_common_prefix(tokens));
+        t.assert_equal("checkpoints in the index", (size_t) 1, entry.prompt.checkpoints.size());
+        t.assert_equal("checkpoint position in the index", (int64_t) n_tok / 2, entry.prompt.checkpoints.front()->n_tokens);
+        t.assert_true("no checkpoint data in the index", entry.prompt.checkpoints.front()->empty());
 
         const auto other = make_cache_state(n_tok + 50, 2, 10);
-        t.assert_equal("lookup", n_tok - 1, other.prompt.tokens.get_common_prefix(entry.tokens));
+        t.assert_equal("lookup", n_tok - 1, other.prompt.tokens.get_common_prefix(entry.prompt.tokens));
 
         const size_t n_max = 100000;
 
@@ -310,7 +313,7 @@ static void test_server_prompt_cache_disk(testing & t) {
         longer.prompt.tokens.push_back(3);
         t.assert_true("save longer", disk.save(longer));
         t.assert_equal("prefix removed", (size_t) 2, disk.get_entries().size());
-        t.assert_equal("longer is the newest", n_tok + 1, disk.get_entries().back().tokens.size());
+        t.assert_equal("longer is the newest", n_tok + 1, disk.get_entries().back().prompt.tokens.size());
     }
 
     {
@@ -321,7 +324,7 @@ static void test_server_prompt_cache_disk(testing & t) {
         // another model sees the files but cannot use them
         server_prompt_cache_disk disk(dir.string(), "fedcba9876543210", 0, false);
         t.assert_equal("other compat, files", (size_t) 2, disk.get_entries().size());
-        t.assert_equal("other compat, n_tokens", (size_t) 0, disk.get_entries().front().tokens.size());
+        t.assert_equal("other compat, n_tokens", (size_t) 0, disk.get_entries().front().prompt.tokens.size());
         t.assert_true("other compat, size", disk.size() > 2000);
         t.assert_true("file name", string_starts_with(disk.get_entries().front().name, "0123456789abcdef-") && string_ends_with(disk.get_entries().front().name, ".cache"));
     }
@@ -960,6 +963,287 @@ static void test_server_prompt_cache_keep(testing & t) {
         t.assert_true("the long chat is saved", cache.alloc(prompt, 3*mib, 0, keep) != nullptr);
         t.assert_true("only the long chat is left", content(cache) == llama_tokens({ 1000 }));
         t.assert_true("nothing is needed", cache.find_keep(prompt, server_tokens(other, false), {}) == nullptr);
+    }
+}
+
+// many chats start with the same tokens, the memory can only go back to a checkpoint
+static void test_server_prompt_share_start(testing & t) {
+    namespace fs = std::filesystem;
+
+    const size_t mib = 1024*1024;
+
+    const size_t n_same = 3500; // tokens that all chats have in common
+    const llama_token chat_a = 100000, chat_b = 200000, chat_c = 300000;
+
+    auto make_tokens = [&](llama_token chat, size_t n_tokens) {
+        llama_tokens res(n_tokens);
+        for (size_t i = 0; i < n_tokens; i++) {
+            res[i] = (i < n_same ? 0 : chat) + (llama_token) i;
+        }
+        return res;
+    };
+    auto make_prompt = [&](const llama_tokens & tokens, const std::vector<int64_t> & checkpoints) {
+        server_prompt res;
+        res.tokens   = server_tokens(tokens, false);
+        res.n_system = 3000;
+        for (const int64_t n : checkpoints) {
+            auto ckpt = std::make_shared<common_prompt_checkpoint>();
+            ckpt->update_pos(n, 0, (llama_pos) n - 1);
+            ckpt->id_task  = 1;
+            ckpt->data_tgt = { 1 };
+            res.checkpoints.push_back(std::move(ckpt));
+        }
+        return res;
+    };
+    auto make_state = [&](const llama_tokens & tokens, size_t size) {
+        server_prompt_cache_state res;
+        res.prompt = make_prompt(tokens, { 2000, 3000, (int64_t) tokens.size() - 4 });
+        res.data.main.assign(size, 1);
+        return res;
+    };
+    auto positions = [](const server_prompt & prompt) {
+        std::vector<int64_t> res;
+        for (const auto & ckpt : prompt.checkpoints) {
+            res.push_back(ckpt->n_tokens);
+        }
+        return res;
+    };
+    // sizes of the chats in the cache, oldest first
+    auto content = [](const auto & list) {
+        std::vector<size_t> res;
+        for (const auto & entry : list) {
+            res.push_back(entry.prompt.tokens.size());
+        }
+        return res;
+    };
+    using sizes = std::vector<size_t>;
+
+    {
+        auto prompt = make_prompt(make_tokens(chat_a, 6000), { 400, 800, 3000, 4000, 5000, 5400, 5500, 5600 });
+        prompt.last_user_pos = 5000;
+        t.assert_equal("spare, without the switch", (int64_t) 800, (*prompt.get_spare_checkpoint(false))->n_tokens);
+
+        std::vector<int64_t> order;
+        while (!prompt.checkpoints.empty()) {
+            const auto it = prompt.get_spare_checkpoint(true);
+            order.push_back((*it)->n_tokens);
+            prompt.checkpoints.erase(it);
+        }
+        // the end of the system prompt, the last user message and the newest one stay as long as there is another one
+        t.assert_true("spare, order", order == std::vector<int64_t>({ 5500, 5400, 400, 4000, 800, 5000, 5600, 3000 }));
+    }
+
+    // the new prompt is another chat with the same start
+    const server_tokens next_c(make_tokens(chat_c, 5000), false);
+
+    const server_prompt empty;
+
+    {
+        // only the start of a long chat is needed
+        server_prompt_cache cache(100, 0);
+        cache.states.push_back(make_state(make_tokens(chat_a, 20000), 100));
+
+        t.assert_true("without the switch the chat keeps too little", !cache.has_better(empty, next_c, {}, 100000));
+
+        cache.share_start = true;
+        auto best = cache.find_better(empty, next_c, {});
+        t.assert_true("the start is found", best.it == cache.states.cbegin());
+        t.assert_equal("common prefix", (int) n_same, best.lcp);
+        t.assert_equal("reuse, any position", (int) n_same, best.n_reuse);
+
+        cache.exact = true;
+        best = cache.find_better(empty, next_c, {});
+        t.assert_true("the start is found, exact", best.it == cache.states.cbegin());
+        // the last token of a checkpoint is always processed again
+        t.assert_equal("reuse, up to a checkpoint", 2999, best.n_reuse);
+
+        // the slot has nearly as much
+        t.assert_true("small gain", !cache.has_better(make_prompt(make_tokens(chat_b, 5000), { 2800 }), next_c, {}, 100000));
+        t.assert_true("large gain", cache.has_better(make_prompt(make_tokens(chat_b, 5000), { 2000 }), next_c, {}, 100000));
+    }
+
+    {
+        // the chat goes on without its last tokens, the slot has a short chat with the same start
+        const auto slot = make_prompt(make_tokens(chat_b, n_same + 50), { 2000, 3000 });
+        auto next_a = make_tokens(chat_a, 19500);
+        next_a.push_back(1);
+
+        server_prompt_cache cache(100, 0);
+        cache.states.push_back(make_state(make_tokens(chat_a, 20000), 100));
+        cache.states.back().prompt = make_prompt(make_tokens(chat_a, 20000), { 2000, 3000, 19000 });
+
+        t.assert_true("without the switch the short chat hides the long one", !cache.has_better(slot, server_tokens(next_a, false), {}, 100000));
+        cache.share_start = true;
+        cache.exact       = true;
+        t.assert_true("the long chat is found", cache.has_better(slot, server_tokens(next_a, false), {}, 100000));
+    }
+
+    {
+        // the state of the slot is always worth more than the start of another chat
+        const auto slot = make_state(make_tokens(chat_b, 15000), 3*mib);
+
+        server_prompt_cache cache(4, 0);
+        cache.share_start = true;
+        cache.exact       = true;
+        cache.states.push_back(make_state(make_tokens(chat_a, 20000), 3*mib));
+        cache.states.back().prompt.checkpoints.push_back(make_prompt(make_tokens(chat_a, 3500), { 3400 }).checkpoints.front());
+
+        t.assert_true("the start is not kept without a disk", cache.has_better(slot.prompt, next_c, {}, 100000) && cache.find_keep(slot.prompt, next_c, {}) == nullptr);
+
+        const fs::path dir = fs::temp_directory_path() / ("test-server-share-start-" + std::to_string(std::random_device{}()));
+        fs::create_directories(dir);
+        cache.disk = std::make_unique<server_prompt_cache_disk>(dir.string(), "0123456789abcdef", 0, false);
+        cache.disk->share_start = true;
+        cache.disk->exact       = true;
+
+        const auto * keep = cache.find_keep(slot.prompt, next_c, {});
+        t.assert_true("the start is kept with a disk", keep == &cache.states.front());
+
+        auto * state = cache.alloc(slot.prompt, 3*mib, 0, keep);
+        t.assert_true("both are kept for a moment", state != nullptr && content(cache.states) == sizes({ 20000, 15000 }));
+        t.assert_true("nothing is written before the new prompt has its start", cache.disk->get_entries().empty());
+
+        cache.update();
+        t.assert_true("the oldest one leaves the RAM", content(cache.states) == sizes({ 15000 }));
+        t.assert_true("and is on the disk", content(cache.disk->get_entries()) == sizes({ 20000 }));
+
+        // the slot has the long chat, a short one that is a part of it is needed now
+        cache.states.clear();
+        cache.states.push_back(make_state(make_tokens(chat_b, 5000), mib));
+        auto next_b = make_tokens(chat_b, 5000);
+        next_b.push_back(1);
+        const auto longer = make_prompt(make_tokens(chat_b, 15000), { 2000, 3000 });
+        keep = cache.find_keep(longer, server_tokens(next_b, false), {});
+        t.assert_true("the short chat is needed", keep == &cache.states.front());
+        t.assert_true("a part of the long chat is not removed while it is needed", cache.alloc(longer, mib, 0, keep) != nullptr && content(cache.states) == sizes({ 5000, 15000 }));
+
+        // the files keep the order of the states
+        fs::last_write_time(dir / cache.disk->get_entries().front().name, fs::file_time_type::clock::now() - std::chrono::hours(1));
+        cache.states.clear();
+        cache.states.push_back(make_state(make_tokens(chat_a, 7000), 100));
+        cache.states.push_back(make_state(make_tokens(chat_b, 8000), 100));
+        cache.states.push_back(make_state(make_tokens(chat_c, 9000), 100));
+        cache.flush_to_disk();
+        t.assert_true("flush, all states stay in the RAM", content(cache.states) == sizes({ 7000, 8000, 9000 }));
+        server_prompt_cache_disk disk(dir.string(), "0123456789abcdef", 0, false);
+        t.assert_true("flush, order", content(disk.get_entries()) == sizes({ 20000, 7000, 8000, 9000 }));
+
+        fs::remove_all(dir);
+    }
+
+    {
+        const fs::path dir = fs::temp_directory_path() / ("test-server-share-start-" + std::to_string(std::random_device{}()));
+        fs::create_directories(dir);
+
+        server_prompt_cache_state loaded;
+        {
+            server_prompt_cache_disk disk(dir.string(), "0123456789abcdef", 0, false);
+            t.assert_true("disk, save a", disk.save(make_state(make_tokens(chat_a, 20000), 5000)));
+            t.assert_true("disk, without the switch the chat keeps too little", !disk.load(next_c, 0, 100000, loaded));
+        }
+
+        // the positions come from the file
+        server_prompt_cache_disk disk(dir.string(), "0123456789abcdef", 0, false);
+        disk.share_start = true;
+        disk.exact       = true;
+        disk.min_tokens  = 1024;
+        t.assert_true("disk, positions", positions(disk.get_entries().front().prompt) == std::vector<int64_t>({ 2000, 3000, 19996 }));
+        t.assert_true("disk, the slot has nearly as much", !disk.has_better(next_c, 2000, 100000, 0.9f));
+        t.assert_true("disk, the start is enough", disk.has_better(next_c, 1900, 100000, 0.9f));
+        t.assert_true("disk, load a", disk.load(next_c, 1900, 100000, loaded, 0.9f));
+        t.assert_equal("disk, a is loaded", (size_t) 20000, loaded.prompt.tokens.size());
+
+        t.assert_true("disk, save b", disk.save(make_state(make_tokens(chat_b, 6000), 1000)));
+        t.assert_true("disk, load the smaller file", disk.load(next_c, 0, 100000, loaded));
+        t.assert_equal("disk, b is loaded", (size_t) 6000, loaded.prompt.tokens.size());
+
+        const server_tokens next_a(make_tokens(chat_a, 25000), false);
+        t.assert_true("disk, the chat that goes on", disk.load(next_a, 0, 100000, loaded) && loaded.prompt.tokens.size() == 20000);
+
+        // no checkpoint in the common part
+        fs::remove_all(dir);
+        fs::create_directories(dir);
+        auto state = make_state(make_tokens(chat_a, 20000), 1000);
+        state.prompt = make_prompt(make_tokens(chat_a, 20000), { 4000, 19996 });
+        t.assert_true("disk, save without a checkpoint in the start", disk.save(state));
+        t.assert_true("disk, nothing to gain", !disk.has_better(next_c, 0, 100000, -1.0f));
+
+        // a long system prompt: one checkpoint for each 8192 tokens and the last one
+        state.prompt = make_prompt(make_tokens(chat_b, 40000), { 4096, 8192, 12288, 16384, 20480, 24576, 28672, 35000, 39996 });
+        state.prompt.n_system      = 30000;
+        state.prompt.last_user_pos = 36000;
+        for (const auto & ckpt : state.prompt.checkpoints) {
+            // only the last one is of the last task
+            const_cast<common_prompt_checkpoint &>(*ckpt).id_task = ckpt->n_tokens < 39000 ? 1 : 2;
+        }
+        t.assert_true("disk, save with a long system prompt", disk.save(state));
+        t.assert_true("disk, checkpoints of the system prompt", positions(disk.get_entries().back().prompt) == std::vector<int64_t>({ 8192, 16384, 24576, 28672, 35000, 39996 }));
+        disk.share_start = false;
+        state.prompt.tokens.push_back(1);
+        t.assert_true("disk, save without the switch", disk.save(state));
+        t.assert_true("disk, checkpoints without the switch", positions(disk.get_entries().back().prompt) == std::vector<int64_t>({ 28672, 35000, 39996 }));
+        disk.share_start = true;
+
+        // the other functions see all states of save_later()
+        fs::remove_all(dir);
+        fs::create_directories(dir);
+        std::list<server_prompt_cache_state> later;
+        later.push_back(make_state(make_tokens(chat_a, 9000), 20*mib));
+        later.push_back(make_state(make_tokens(chat_b, 8000), 20*mib));
+        disk.save_later(std::move(later));
+        t.assert_true("disk, load right after save_later", disk.load(server_tokens(make_tokens(chat_b, 10000), false), 0, 100000, loaded) && loaded.prompt.tokens.size() == 8000);
+        t.assert_true("disk, order of save_later", content(disk.get_entries()) == sizes({ 9000, 8000 }));
+
+        later.clear();
+        later.push_back(make_state(make_tokens(chat_c, 7000), 20*mib));
+        disk.save_later(std::move(later));
+        later.clear();
+        later.push_back(make_state(make_tokens(chat_c, 7500), 20*mib));
+        disk.save_later(std::move(later));
+        t.assert_true("disk, two calls of save_later", content(disk.get_entries()) == sizes({ 9000, 8000, 7500 }));
+        t.assert_equal("disk, files", (uint64_t) 3, (uint64_t) disk.get_stats().n_files);
+
+        fs::remove_all(dir);
+    }
+
+    {
+        // which states are saved when another prompt takes the slot
+        server_slot_sched sched;
+        sched.slot_prompt_similarity = 0.1f;
+        sched.skip_compacted         = true;
+
+        server_prompt_cache cache(100, 0);
+
+        const auto old = make_tokens(chat_a, 10000);
+        const auto prompt = make_prompt(old, {});
+
+        // the new prompt has the first n_keep tokens of the old one, then its last n_tail tokens
+        auto is_saved = [&](size_t n_keep, size_t n_tail) {
+            server_slot_info info;
+            info.id     = 0;
+            info.prompt = &prompt;
+            info.n_ctx  = 100000;
+
+            llama_tokens tokens(old.begin(), old.begin() + n_keep);
+            tokens.insert(tokens.end(), 300, 7);
+            tokens.insert(tokens.end(), old.end() - n_tail, old.end());
+
+            server_task task(SERVER_TASK_TYPE_COMPLETION);
+            task.tokens = server_tokens(tokens, false);
+
+            const auto plan = sched.select({ info }, task, {}, &cache);
+            t.assert_equal("save, slot", 0, plan.id_slot);
+            return plan.update_cache;
+        };
+
+        t.assert_true("save, less than half stays",              is_saved(4000, 0));
+        t.assert_true("save, a shorter form of the chat",       !is_saved(4000, 500));
+        t.assert_true("save, a long end without the switch",    !is_saved(8000, 0));
+        cache.share_start = true;
+        t.assert_true("save, a long end",                        is_saved(8000, 0));
+        t.assert_true("save, a short end",                      !is_saved(9000, 0));
+        t.assert_true("save, a part in the middle is left out", !is_saved(6000, 500));
+        t.assert_true("save, the chat goes on",                 !is_saved(10000, 0));
     }
 }
 
@@ -2312,6 +2596,7 @@ int main(int argc, char ** argv) {
     t.test("server_tokens",                   test_server_tokens);
     t.test("server_slot_sched",               test_server_slot_sched);
     t.test("server_prompt_cache_keep",        test_server_prompt_cache_keep);
+    t.test("server_prompt_share_start",       test_server_prompt_share_start);
     t.test("server_loop_guard",               test_server_loop_guard);
     t.test("server_prompt_cache_disk",        test_server_prompt_cache_disk);
     t.test("utf8",                            test_utf8);

@@ -581,6 +581,9 @@ struct server_slot {
     // the batch of the prompt ends at this point: a waiting slot copies the state from here, -1 if none
     int32_t n_tokens_split = -1;
 
+    // an earlier prompt had the same tokens up to here, the next one probably has too: a checkpoint is made here, -1 if none
+    int32_t n_tokens_fork = -1;
+
     // some cells of the sequence may belong to another slot too, they must not be shifted
     // set on both slots by copy_prefix_to(), stays until the sequence is removed
     bool shares_cells = false;
@@ -697,6 +700,7 @@ struct server_slot {
         id_task_donor  = -1;
         n_tokens_donor = 0;
         n_tokens_split = -1;
+        n_tokens_fork  = -1;
 
         if (can_speculate()) {
             spec_draft.clear();
@@ -1447,6 +1451,8 @@ private:
 
     int32_t checkpoint_keep_step = 0; // env: TIGWELD_CKPT_KEEP, distance of the old checkpoints that are kept, 0 = checkpoint_min_step
 
+    int32_t checkpoint_system_step = 0; // env: TIGWELD_CKPT_SYSTEM, distance of the checkpoints inside the system prompt, 0 = none. Also turns on server_prompt_cache::share_start
+
     int slots_debug = 0;  // env: LLAMA_SERVER_SLOTS_DEBUG
     int slots_n_diff = 0; // env: LLAMA_SERVER_SLOTS_N_DIFF
 
@@ -1484,9 +1490,9 @@ private:
         }
 
         for (auto & slot : slots) {
-            if (!slot.is_processing()) {
-                slot.prompt_save(*prompt_cache);
-            }
+            // an unfinished answer stays in the prompt, same as after a cancel
+            slot.release();
+            slot.prompt_save(*prompt_cache);
         }
 
         prompt_cache->flush_to_disk();
@@ -1845,6 +1851,12 @@ private:
                 SRV_WRN("TIGWELD_CKPT_KEEP = %d\n", checkpoint_keep_step);
             }
 
+            const char * system_step = getenv("TIGWELD_CKPT_SYSTEM");
+            checkpoint_system_step = system_step ? atoi(system_step) : 0;
+            if (checkpoint_system_step > 0) {
+                SRV_WRN("TIGWELD_CKPT_SYSTEM = %d\n", checkpoint_system_step);
+            }
+
             const char * keep = getenv("TIGWELD_KEEP_SPLITS");
             keep_splits = keep && atoi(keep) != 0;
             if (keep_splits) {
@@ -2093,6 +2105,8 @@ private:
             SRV_TRC("%s", "use `--cache-ram 0` to disable the prompt cache\n");
 
             prompt_cache = std::make_unique<server_prompt_cache>(params_base.cache_ram_mib, n_ctx);
+            prompt_cache->share_start = checkpoint_system_step > 0;
+            prompt_cache->exact       = checkpoint_system_step > 0 && (share_prompt_exact || n_swa > 0);
 
             if (!params_base.cache_disk_path.empty()) {
                 const size_t limit_size = 1024ull*1024ull*(params_base.cache_disk_max_size_mib < 0 ? 0 : params_base.cache_disk_max_size_mib);
@@ -2103,12 +2117,14 @@ private:
                 const auto id_dft = ctx_dft ? std::optional<uint64_t>(llama_state_seq_compat_id(ctx_dft)) : std::nullopt;
                 prompt_cache->disk = std::make_unique<server_prompt_cache_disk>(
                         params_base.cache_disk_path, server_prompt_cache_disk_compat(params_base, id_tgt, id_dft), limit_size, mctx != nullptr);
-                prompt_cache->disk->min_tokens = params_base.cache_disk_min_tokens;
-                prompt_cache->disk->lora       = params_base.lora_adapters;
+                prompt_cache->disk->min_tokens  = params_base.cache_disk_min_tokens;
+                prompt_cache->disk->share_start = prompt_cache->share_start;
+                prompt_cache->disk->exact       = prompt_cache->exact;
+                prompt_cache->disk->lora        = params_base.lora_adapters;
 
                 if (keep_splits) {
                     for (const auto & entry : prompt_cache->disk->get_entries()) {
-                        token_splits.learn_chat(entry.tokens, splits_fns);
+                        token_splits.learn_chat(entry.prompt.tokens, splits_fns);
                     }
                 }
             }
@@ -2449,7 +2465,7 @@ private:
         if (server_ram_room() < size && !(prompt_cache && prompt_cache->make_ram_room(size, nullptr, true))) {
             // the first one is at the end of the system prompt, the last one is the most useful
             while (checkpoints.size() > 2 && server_ram_room() < size) {
-                const auto it = std::next(checkpoints.begin());
+                const auto it = slot.prompt.get_spare_checkpoint(checkpoint_system_step > 0);
                 SLT_WRN(slot, "not enough RAM, erasing the context checkpoint at %" PRId64 " tokens (%.0f MiB)\n", (*it)->n_tokens, (*it)->size() / (1024.0 * 1024.0));
                 checkpoints.erase(it);
             }
@@ -3452,6 +3468,7 @@ private:
                 const bool keep =
                     cur.id_task == id_task ||
                     it == slot.prompt.checkpoints.begin() ||
+                    (checkpoint_system_step > 0 && cur.n_tokens <= slot.prompt.n_system) ||
                     cur.n_tokens + params_base.checkpoint_min_step >= n_tokens_new ||
                     cur.n_tokens + std::max(params_base.checkpoint_min_step, checkpoint_keep_step) <= next;
 
@@ -3469,8 +3486,7 @@ private:
 
         while (slot.prompt.checkpoints.size() >= (size_t) params_base.n_ctx_checkpoints) {
             // make room for the new checkpoint, if needed
-            // the first one is at the end of the system prompt, a chat that the client shortened needs it
-            const auto it = slot.prompt.checkpoints.size() > 1 ? std::next(slot.prompt.checkpoints.begin()) : slot.prompt.checkpoints.begin();
+            const auto it = slot.prompt.get_spare_checkpoint(checkpoint_system_step > 0);
             const auto & cur = **it;
 
             SLT_WRN(slot, "erasing old context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
@@ -5110,6 +5126,11 @@ private:
                                 n_past   = reuse.n_past;
                             }
 
+                            // a split costs a batch, so not for a few tokens
+                            slot.n_tokens_fork = checkpoint_system_step > 0 && n_past + 256 <= n_prefix && n_prefix <= slot.prompt.n_system ? n_prefix : -1;
+
+                            SLT_INF(slot, "prompt with %d tokens: the first %d are known, %d are reused\n", slot.task->n_tokens(), n_prefix, n_past);
+
                             {
                                 // erase any checkpoints with pos_max > pos_next, or that cover tokens not shared with the new prompt
                                 for (auto it = slot.prompt.checkpoints.begin(); it != slot.prompt.checkpoints.end();) {
@@ -5321,12 +5342,17 @@ private:
                         slot.set_batch_decision(batch, slot.prompt.n_tokens());
                         slot.prompt.tokens.push_back(cur_tok);
 
+                        if (do_checkpoint && slot.prompt.n_tokens() == slot.n_tokens_fork) {
+                            break;
+                        }
+
                         // break at the last user message, or at user messages at least min step past the last checkpoint
                         if (do_checkpoint && spans.is_user_start(slot.prompt.n_tokens())) {
                             const auto pos = slot.prompt.n_tokens();
                             const auto & checkpoints = slot.prompt.checkpoints;
 
-                            if (pos == last_user_pos || checkpoints.empty() || pos > checkpoints.back()->n_tokens + params_base.checkpoint_min_step) {
+                            if (pos == last_user_pos || checkpoints.empty() || pos > checkpoints.back()->n_tokens + params_base.checkpoint_min_step ||
+                                    (checkpoint_system_step > 0 && pos == slot.prompt.n_system)) {
                                 break;
                             }
                         }
@@ -5378,6 +5404,12 @@ private:
                     const bool is_user_start = spans.is_user_start(n_tokens_start);
                     const bool is_last_user_message = n_tokens_start == last_user_pos;
 
+                    // other chats can share the system prompt or a part of it
+                    const int64_t n_from_last = n_tokens_start - (slot.prompt.checkpoints.empty() ? 0 : slot.prompt.checkpoints.back()->n_tokens);
+                    const bool is_system_step = checkpoint_system_step > 0 && n_from_last > 0 && n_tokens_start <= slot.prompt.n_system &&
+                        (n_tokens_start == slot.n_tokens_fork || n_tokens_start == slot.prompt.n_system ||
+                         n_from_last >= std::max(checkpoint_system_step, slot.prompt.n_system/12));
+
                     // entire prompt has been processed
                     if (slot.prompt.n_tokens() == slot.task->n_tokens()) {
                         slot.state = SLOT_STATE_DONE_PROMPT;
@@ -5399,7 +5431,7 @@ private:
                     } else {
                         // skip ordinary mid-prompt checkpoints, unless the batch starts a user
                         // message or we are near the end of the prompt
-                        if (!is_user_start && !near_prompt_end) {
+                        if (!is_user_start && !near_prompt_end && !is_system_step) {
                             do_checkpoint = false;
                         }
                     }
@@ -5419,7 +5451,7 @@ private:
                     // no need to create checkpoints that are too close together, unless it's the last user message
                     do_checkpoint = do_checkpoint && (
                             slot.prompt.checkpoints.empty() ||
-                            is_last_user_message || near_prompt_end ||
+                            is_last_user_message || near_prompt_end || is_system_step ||
                             n_tokens_start > slot.prompt.checkpoints.back()->n_tokens + params_base.checkpoint_min_step);
                     SLT_DBG(slot, "main/do_checkpoint = %s, pos_min = %d, pos_max = %d\n", do_checkpoint ? "yes" : "no", pos_min, pos_max);
 
