@@ -78,7 +78,9 @@ void launch_fattn_mask_to_KV_max(const ggml_cuda_kernel_launch_params & params, 
 
 DECL_FATTN_MASK(1);
 DECL_FATTN_MASK(2);
+DECL_FATTN_MASK(3);
 DECL_FATTN_MASK(4);
+DECL_FATTN_MASK(5);
 DECL_FATTN_MASK(8);
 DECL_FATTN_MASK(16);
 DECL_FATTN_MASK(32);
@@ -541,7 +543,7 @@ static int ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(const int cc, const ggml_
     bool use_gqa_opt = mask && mask->ne[2] == 1 && max_bias == 0.0f && n_kv % FATTN_KQ_STRIDE == 0 &&
         !(ggml_flash_attn_ext_bias_is_indexed(dst) && GGML_CUDA_CC_IS_RDNA3(cc));
     for (const ggml_tensor * t : {Q, K, V, mask}) {
-        if (t == nullptr || ggml_is_quantized(t->type)) {
+        if (t == nullptr || ggml_is_quantized(t->type) || t->type == GGML_TYPE_I32) {
             continue;
         }
         for (size_t i = 1; i < GGML_MAX_DIMS; ++i) {
@@ -755,6 +757,9 @@ extern DECL_FATTN_MMA_F16_CASE(128, 128, 2,  8, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0);
 extern DECL_FATTN_MMA_F16_CASE(128, 128, 4,  8, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0);
 extern DECL_FATTN_MMA_F16_CASE(128, 128, 1, 16, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0);
 extern DECL_FATTN_MMA_F16_CASE(128, 128, 2, 16, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0);
+extern DECL_FATTN_MMA_F16_CASE(128, 128, 3, 16, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0);
+extern DECL_FATTN_MMA_F16_CASE(128, 128, 4, 16, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0);
+extern DECL_FATTN_MMA_F16_CASE(128, 128, 5, 16, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0);
 
 // TIGWELD_FATTN_Q4=1: the MMA kernel reads Q4_0 K/V in place, else it converts all of the K/V cells to FP16 first
 static bool ggml_cuda_flash_attn_ext_mma_q4_supported(const int device, const ggml_tensor * dst) {
@@ -766,7 +771,7 @@ static bool ggml_cuda_flash_attn_ext_mma_q4_supported(const int device, const gg
     const ggml_tensor * K    = dst->src[1];
     const ggml_tensor * V    = dst->src[2];
     const ggml_tensor * mask = dst->src[3];
-    return K->type == GGML_TYPE_Q4_0 && V->type == GGML_TYPE_Q4_0 && K->ne[0] == 128 && V->ne[0] == 128 && K->data != V->data &&
+    return K->type == GGML_TYPE_Q4_0 && V->type == GGML_TYPE_Q4_0 && K->ne[0] == 128 && V->ne[0] == 128 && (K->data != V->data || K->data == nullptr) &&
         mask && mask->ne[2] == 1 && dst->src[5] == nullptr && !ggml_flash_attn_ext_has_bias(dst) &&
         ggml_get_op_params_f32(dst, 1) == 0.0f && ggml_get_op_params_f32(dst, 2) == 0.0f &&
         K->ne[1] % FATTN_KQ_STRIDE == 0 && ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(cc, dst) == 8;
@@ -776,6 +781,26 @@ static void ggml_cuda_flash_attn_ext_mma_q4(ggml_backend_cuda_context & ctx, ggm
     constexpr ggml_type type = GGML_TYPE_Q4_0;
     const int64_t n_tokens  = dst->src[0]->ne[1];
     const int64_t gqa_ratio = dst->src[0]->ne[2]/dst->src[1]->ne[2];
+
+    // TIGWELD_FATTN_Q4=2: also tiles of 3 to 5 tokens and 16 heads
+    static const int  mode = atoi(getenv("TIGWELD_FATTN_Q4"));
+
+    if (mode > 1 && gqa_ratio > 8) {
+        // a tile costs its columns and the load of the K/V cells
+        int best = 1;
+        for (int w = 2; w <= 5; ++w) {
+            const auto cost = [&](const int w) { return (n_tokens + w - 1)/w*(w + 1); };
+            best = cost(w) <= cost(best) ? w : best;
+        }
+        // 11 to 15: always tiles of 1 to 5 tokens
+        switch (mode > 10 ? mode - 10 : best) {
+            case 1: ggml_cuda_flash_attn_ext_mma_f16_case<128, 128, 1, 16, type, type>(ctx, dst); return;
+            case 2: ggml_cuda_flash_attn_ext_mma_f16_case<128, 128, 2, 16, type, type>(ctx, dst); return;
+            case 3: ggml_cuda_flash_attn_ext_mma_f16_case<128, 128, 3, 16, type, type>(ctx, dst); return;
+            case 4: ggml_cuda_flash_attn_ext_mma_f16_case<128, 128, 4, 16, type, type>(ctx, dst); return;
+            case 5: ggml_cuda_flash_attn_ext_mma_f16_case<128, 128, 5, 16, type, type>(ctx, dst); return;
+        }
+    }
 
     // each tile reads all K/V cells of a head, so take the shape with the fewest tiles
     if (gqa_ratio > 8 && n_tokens <= 1) {
@@ -983,7 +1008,7 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     //     or if the KV cache is not padded,
     bool gqa_opt_applies = gqa_ratio >= 2 && mask && mask->ne[2] == 1 && max_bias == 0.0f && n_kv % FATTN_KQ_STRIDE == 0;
     for (const ggml_tensor * t : {Q, K, V, mask}) {
-        if (t == nullptr || ggml_is_quantized(t->type)) {
+        if (t == nullptr || ggml_is_quantized(t->type) || t->type == GGML_TYPE_I32) {
             continue;
         }
         for (size_t i = 1; i < GGML_MAX_DIMS; ++i) {
@@ -1273,8 +1298,18 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
     return f16_extra.end - (uintptr_t) dst->data;
 }
 
+// only the Q4_0 kernel takes the number of visible cells per query instead of a mask
+static bool ggml_cuda_flash_attn_ext_mask_lens(const ggml_tensor * dst) {
+    return dst->src[3] && dst->src[3]->type == GGML_TYPE_I32;
+}
+
 void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ggml_cuda_set_device(ctx.device);
+    if (ggml_cuda_flash_attn_ext_mask_lens(dst)) {
+        GGML_ASSERT(ggml_cuda_flash_attn_ext_mma_q4_supported(ctx.device, dst));
+        ggml_cuda_flash_attn_ext_mma_q4(ctx, dst);
+        return;
+    }
     if (ggml_cuda_pp_flash_attn_supported(ctx.device, dst)) {
         ggml_cuda_pp_flash_attn(ctx, dst);
         return;
@@ -1303,6 +1338,9 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
 }
 
 bool ggml_cuda_flash_attn_ext_supported(int device, const ggml_tensor * dst) {
+    if (ggml_cuda_flash_attn_ext_mask_lens(dst)) {
+        return ggml_cuda_flash_attn_ext_mma_q4_supported(device, dst);
+    }
     return ggml_cuda_get_best_fattn_kernel(device, dst) != BEST_FATTN_KERNEL_NONE ||
         ggml_cuda_pp_flash_attn_supported(device, dst) || ggml_cuda_flash_attn_ext_nv4_supported(device, dst);
 }

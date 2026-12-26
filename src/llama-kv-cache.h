@@ -246,6 +246,10 @@ public:
     // padded length of the longest cell list of the slices; 0 if kv_rows are not used (multiple streams)
     uint32_t get_n_kv_rows(const llama_ubatch & ubatch) const;
 
+    // each token of the ubatch sees exactly the first cells, up to its own: a length per token can replace the KQ mask
+    // TIGWELD_MASK_LENS=1, only for Q4_0 K and V. The ubatch has to be in the cells. With reserve the cells are not checked
+    bool can_use_mask_lens(const llama_ubatch & ubatch, bool reserve) const;
+
     // get views of the current state of the cache
     ggml_tensor * get_k(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const;
     ggml_tensor * get_v(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const;
@@ -495,6 +499,9 @@ public:
     uint32_t get_n_kv() const;
     uint32_t get_n_kv_rows() const;
 
+    // see llama_kv_cache::can_use_mask_lens
+    bool can_use_mask_lens(const llama_ubatch & ubatch) const;
+
     // where the graph of the current ubatch finds the rows of K and V
     llama_kv_slots::mode get_slots_mode() const { return slots_mode; }
     ggml_tensor * build_slot_rows(ggml_context * ctx, ggml_tensor * rows, ggml_tensor * cells, uint32_t n_top, int32_t il) const {
@@ -577,6 +584,8 @@ private:
 
     // see llama_kv_cache::get_n_kv_rows
     uint32_t n_kv_rows = 0;
+
+    bool mask_lens = false;
 
     llama_kv_slots::mode slots_mode = llama_kv_slots::MODE_ROWS;
 };

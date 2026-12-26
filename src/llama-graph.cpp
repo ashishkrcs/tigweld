@@ -70,6 +70,10 @@ static bool can_reuse_kq_mask(
     return res;
 }
 
+static bool use_mask_lens(const llama_kv_cache_context * mctx, const llama_ubatch & ubatch, const llama_cparams & cparams) {
+    return cparams.flash_attn && cparams.causal_attn && mctx->can_use_mask_lens(ubatch);
+}
+
 static bool can_reuse_attn_mask(
         const llm_attn_mask & attn_mask,
         const llama_kv_cache_context * mctx,
@@ -88,6 +92,13 @@ static bool can_reuse_attn_mask(
     }
 
     if (!use_rows) {
+        const bool lens = use_mask_lens(mctx, ubatch, cparams);
+        if (lens != (attn_mask.raw->type == GGML_TYPE_I32)) {
+            return false;
+        }
+        if (lens) {
+            return attn_mask.n_kv == mctx->get_n_kv() && attn_mask.raw->ne[1] == n_tokens;
+        }
         return can_reuse_kq_mask(attn_mask.raw, mctx, ubatch, cparams);
     }
 
@@ -116,6 +127,12 @@ static llm_attn_mask build_attn_inp_attn_mask(
 
     if (n_kv_rows == 0) {
         attn_mask.rows = nullptr;
+        if (use_mask_lens(mctx, ubatch, cparams)) {
+            attn_mask.raw = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 1, ubatch.n_tokens);
+            ggml_set_input(attn_mask.raw);
+            ggml_set_name(attn_mask.raw, "attn_inp_mask_lens");
+            return attn_mask;
+        }
         attn_mask.raw = build_attn_inp_kq_mask(ctx, mctx, ubatch, cparams);
     } else {
         const uint32_t n_slices = llama_kv_cache::get_n_kv_slices(ubatch);

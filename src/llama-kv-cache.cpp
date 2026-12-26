@@ -2040,6 +2040,32 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
     }
 }
 
+bool llama_kv_cache::can_use_mask_lens(const llama_ubatch & ubatch, bool reserve) const {
+    static const bool enabled = getenv("TIGWELD_MASK_LENS") && atoi(getenv("TIGWELD_MASK_LENS")) > 0;
+
+    if (!enabled || n_stream != 1 || swa_type != LLAMA_SWA_TYPE_NONE || hparams.use_alibi || ubatch.is_pos_2d() || ubatch.n_seqs_unq != 1 ||
+            layers.empty() || layers[0].k->type != GGML_TYPE_Q4_0 || layers[0].v->type != GGML_TYPE_Q4_0) {
+        return false;
+    }
+    if (reserve) {
+        return true;
+    }
+
+    const llama_seq_id seq_id = ubatch.seq_id[0][0];
+    const auto & cells = v_cells[0];
+
+    const uint32_t n = cells.used_max_p1();
+    llama_pos prev = -1;
+    for (uint32_t i = 0; i < n; ++i) {
+        if (cells.is_empty(i) || cells.pos_get(i) <= prev || !cells.seq_has(i, seq_id)) {
+            return false;
+        }
+        prev = cells.pos_get(i);
+    }
+
+    return true;
+}
+
 void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const {
     // fill the cell rows of each slice
     if (attn_mask.rows && attn_mask.rows->buffer) {
@@ -2053,6 +2079,31 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
         int32_t * data = (int32_t *) attn_mask.rows->data;
 
         cells.get_seq_cells(get_kv_rows_slices(*ubatch, n_slices, n_swa, swa_type), data, n_rows);
+    }
+
+    if (attn_mask.raw && attn_mask.raw->buffer && attn_mask.raw->type == GGML_TYPE_I32) {
+        GGML_ASSERT(ggml_backend_buffer_is_host(attn_mask.raw->buffer));
+        GGML_ASSERT(causal_attn && !attn_mask.block_uniform && attn_mask.raw->ne[1] == ubatch->n_tokens);
+
+        const auto & cells = v_cells[0];
+        int32_t * data = (int32_t *) attn_mask.raw->data;
+
+        // the positions grow with the cells, see can_use_mask_lens
+        for (uint32_t i = 0; i < ubatch->n_tokens; ++i) {
+            uint32_t lo = 0;
+            uint32_t hi = cells.used_max_p1();
+            while (lo < hi) {
+                const uint32_t mid = (lo + hi)/2;
+                if (cells.pos_get(mid) <= ubatch->pos[i]) {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            data[i] = lo;
+        }
+
+        return;
     }
 
     // the mask is left unallocated when the graph only stores K/V without attending
@@ -3358,6 +3409,7 @@ bool llama_kv_cache_context::apply() {
     kv->apply_ubatch(sinfos[i_cur], ubatches[i_cur]);
     n_kv      = kv->get_n_kv(sinfos[i_cur]);
     n_kv_rows = kv->get_n_kv_rows(ubatches[i_cur]);
+    mask_lens = kv->can_use_mask_lens(ubatches[i_cur], false);
     if (kv->get_slots()) {
         if (!kv->slots_prepare(sinfos[i_cur], n_kv)) {
             return false;
@@ -3390,6 +3442,10 @@ uint32_t llama_kv_cache_context::get_n_kv() const {
 
 uint32_t llama_kv_cache_context::get_n_kv_rows() const {
     return n_kv_rows;
+}
+
+bool llama_kv_cache_context::can_use_mask_lens(const llama_ubatch & ubatch) const {
+    return ubatches.empty() ? kv->can_use_mask_lens(ubatch, true) : mask_lens;
 }
 
 ggml_type llama_kv_cache_context::type_k() const {

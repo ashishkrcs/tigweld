@@ -2294,6 +2294,8 @@ extern "C" {
     //   n_head % ne32      == 0
     //   ne3    % ne33      == 0
     //
+    // mask can also be I32 [1, n_batch]: query i attends to the first mask[i] K/V rows (only in the CUDA kernel for Q4_0 K/V)
+    //
     GGML_API struct ggml_tensor * ggml_flash_attn_ext(
             struct ggml_context * ctx,
             struct ggml_tensor  * q,
