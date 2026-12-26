@@ -221,6 +221,71 @@ static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma(
     const float * y_df = (const float *) y;
     const half2 * y_ds = (const half2 *) y;
 
+#if __CUDA_ARCH__ < GGML_CUDA_CC_AMPERE
+    // Turing converts int -> float at 16 values per clock and SM, a quarter of its FP32 rate.
+    // The int8 sums start at the bits of 1.5*2^23: read as float they are 1.5*2^23 + sum, exact for |sum| < 2^22.
+    constexpr int   bias_i = 0x4B400000;
+    constexpr float bias_f = 12582912.0f;
+
+    const int i0 = (threadIdx.y/ntx)*rows_per_warp;
+
+#pragma unroll
+    for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += QI8_0) {
+        const int k0 = k00 + k01;
+
+        tile_A A[ntx];
+        float dA[ntx][tile_C::ne/2];
+        float nA[ntx][tile_C::ne/2];
+
+#pragma unroll
+        for (int n = 0; n < ntx; ++n) {
+            load_ldmatrix(A[n], x_qs + (i0 + n*tile_A::I)*sram_stride + k0, sram_stride);
+
+#pragma unroll
+            for (int l = 0; l < tile_C::ne/2; ++l) {
+                const int i = i0 + n*tile_A::I + tile_C::get_i(2*l);
+
+                dA[n][l] = x_df[i*sram_stride + k0/QI8_0];
+                nA[n][l] = __fmul_rn(dA[n][l], -bias_f);
+            }
+        }
+
+#pragma unroll
+        for (int j0 = 0; j0 < J; j0 += ntx*tile_C::J) {
+            tile_B B;
+            float dB[tile_C::ne/2];
+
+            load_generic(B, y_qs + j0*MMQ_TILE_Y_K + k01, MMQ_TILE_Y_K); // faster than load_ldmatrix
+
+#pragma unroll
+            for (int l = 0; l < tile_C::ne/2; ++l) {
+                const int j = j0 + tile_C::get_j(l);
+
+                if (ds_layout == MMQ_Q8_1_DS_LAYOUT_D4) {
+                    dB[l] =             y_df[j*MMQ_TILE_Y_K + k01/QI8_1];
+                } else {
+                    dB[l] = __low2float(y_ds[j*MMQ_TILE_Y_K + k01/QI8_1]);
+                }
+            }
+
+#pragma unroll
+            for (int n = 0; n < ntx; ++n) {
+                tile_C C;
+#pragma unroll
+                for (int l = 0; l < tile_C::ne; ++l) {
+                    C.x[l] = bias_i;
+                }
+                mma(C, A[n], B);
+
+#pragma unroll
+                for (int l = 0; l < tile_C::ne; ++l) {
+                    const float sum_A = __fmaf_rn(__int_as_float(C.x[l]), dA[n][l/2], nA[n][l/2]);
+                    sum[(j0/tile_C::J + n)*tile_C::ne + l] = __fmaf_rn(sum_A, dB[l%2], sum[(j0/tile_C::J + n)*tile_C::ne + l]);
+                }
+            }
+        }
+    }
+#else
     tile_A A[ntx][MMQ_TILE_NE_K/QI8_0];
     float dA[ntx][tile_C::ne/2][MMQ_TILE_NE_K/QI8_0];
 
@@ -280,6 +345,7 @@ static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma(
             }
         }
     }
+#endif // __CUDA_ARCH__ < GGML_CUDA_CC_AMPERE
 #endif // defined(AMD_MFMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
 }
 
