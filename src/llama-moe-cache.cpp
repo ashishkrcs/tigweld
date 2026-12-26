@@ -2358,7 +2358,7 @@ struct llama_moe_cache::impl {
             pool.stride = stride_of(i0, i1);
             for (size_t i = i0; i < i1; ++i) {
                 for (int32_t il : layouts[i].g->layers) {
-                    if (il < n_layer_main || i0 >= best_n1) {
+                    if (il < n_layer_main || i0 >= best_n1 || (by_layout && el.draft)) {
                         pool.layers.push_back(il);
                         n_tensors += layouts[i].g->ref.size();
                     }
@@ -2464,7 +2464,11 @@ struct llama_moe_cache::impl {
             stages.hold = atoi(env_hold);
         }
         store->set_side([](void * data) { ((impl *) data)->host_sum_side(); }, this);
-        store->count(groups[0].layers[0], nullptr, 0, 0);
+        for (const group & g : groups) {
+            for (int32_t il : g.layers) {
+                store->count(il, nullptr, 0, 0);
+            }
+        }
 
         const int64_t t_start = ggml_time_us();
         stages.waiting.resize(groups.size());

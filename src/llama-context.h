@@ -365,6 +365,9 @@ private:
     // the cache that the graphs of this context read, for a draft context it can be that of the parent
     llama_moe_cache * moe_cache_graph() const;
 
+    // the store with the experts of the model, a draft context uses the one of the parent
+    llama_moe_store * moe_store_graph() const;
+
     // the MoE cache that keeps experts in the free cells of kv_caches_lent(), nullptr if none
     llama_moe_cache * moe_cache_lent() const;
     std::vector<llama_kv_cache *> kv_caches_lent() const;

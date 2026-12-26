@@ -42,7 +42,7 @@ struct llama_moe_store {
     // the first thread of each op calls side(data) before it computes
     void set_side(void (*side)(void * data), void * data);
 
-    // the selected experts of n_tokens tokens. After the first call the ops do not count their experts any more
+    // the selected experts of n_tokens tokens. After the first call for a layer its ops do not count their experts any more
     void count(int32_t il, const int32_t * ids, size_t n_ids, int64_t n_tokens);
 
     // the uses per token of each expert

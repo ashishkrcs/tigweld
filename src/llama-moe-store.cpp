@@ -87,6 +87,7 @@ struct llama_moe_store::impl {
         uint8_t * mem         = nullptr;
         std::vector<expert> experts;
         double    time        = 0.0; // in half-lives
+        bool      counted     = false; // count() is in use
 
         uint8_t * up_of  (int32_t e) const { return mem + e*size_expert + up.skew(); }
         uint8_t * down_of(int32_t e) const { return mem + e*size_expert + up.size_read(); }
@@ -126,7 +127,6 @@ struct llama_moe_store::impl {
     int32_t     n_twice    = 0; // experts that are here and on the device
     int32_t     max_twice  = 256;
     bool        locked     = false;
-    bool        counted    = false; // count() is in use
     double      half_life  = 1024.0;
     std::string path_heat;
 
@@ -241,6 +241,8 @@ struct llama_moe_store::impl {
                 LLAMA_LOG_WARN("%s: no addresses for layer %zu\n", __func__, il);
                 return false;
             }
+            // experts are about as large as a huge page and start anywhere in it: a huge page also takes the memory of experts that are not loaded
+            madvise(p, l.experts.size()*l.size_expert, MADV_NOHUGEPAGE);
             l.mem  = (uint8_t *) p;
             total += l.experts.size()*l.size_expert;
             layer_of[il] = (int32_t) layers.size();
@@ -610,7 +612,7 @@ struct llama_moe_store::impl {
     // an op starts: its experts stay in memory until done()
     void use(layer & l, const int32_t * experts, const int32_t * n_rows, int n, int n_tokens) {
         std::lock_guard<std::mutex> lock(mtx);
-        if (!counted) {
+        if (!l.counted) {
             const double scale = add_time(l, n_tokens);
             for (int i = 0; i < n; ++i) {
                 add_uses(l, l.experts[experts[i]], n_rows[i]*scale);
@@ -654,7 +656,7 @@ struct llama_moe_store::impl {
 
     void count(layer & l, const int32_t * ids, size_t n_ids, int64_t n_tokens) {
         std::lock_guard<std::mutex> lock(mtx);
-        counted = true;
+        l.counted = true;
         n_uses.assign(l.experts.size(), 0);
         for (size_t i = 0; i < n_ids; ++i) {
             n_uses[ids[i]]++;
@@ -730,16 +732,23 @@ struct llama_moe_store::impl {
         if (f == nullptr) {
             return false;
         }
+        // the file can have more layers than the model or fewer: a draft layer is not always loaded
         uint32_t head[3] = {};
-        bool ok = fread(head, sizeof(head), 1, f) == 1 && head[0] == heat_magic && head[1] == layers.size() && head[2] == layers[0].experts.size();
+        bool ok = fread(head, sizeof(head), 1, f) == 1 && head[0] == heat_magic && head[2] == layers[0].experts.size();
         std::vector<float> uses(ok ? head[2] : 0);
-        for (size_t i = 0; ok && i < layers.size(); ++i) {
+        size_t n_found = 0;
+        for (size_t i = 0; ok && i < head[1]; ++i) {
             int32_t il = -1;
-            ok = fread(&il, sizeof(il), 1, f) == 1 && il == layers[i].il && fread(uses.data(), sizeof(float), uses.size(), f) == uses.size();
-            for (size_t e = 0; ok && e < uses.size(); ++e) {
-                layers[i].experts[e].key = std::log2(std::max(uses[e], 1e-30f));
+            ok = fread(&il, sizeof(il), 1, f) == 1 && fread(uses.data(), sizeof(float), uses.size(), f) == uses.size();
+            if (!ok || il < 0 || il >= (int32_t) layer_of.size() || layer_of[il] < 0) {
+                continue;
             }
+            for (size_t e = 0; e < uses.size(); ++e) {
+                layers[layer_of[il]].experts[e].key = std::log2(std::max(uses[e], 1e-30f));
+            }
+            n_found++;
         }
+        ok = ok && n_found > 0;
         fclose(f);
         if (!ok) {
             LLAMA_LOG_WARN("%s: %s does not fit the model, it is not used\n", __func__, path_heat.c_str());

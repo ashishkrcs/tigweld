@@ -1158,6 +1158,13 @@ llama_moe_cache * llama_context::moe_cache_graph() const {
     return moe_cache.get();
 }
 
+llama_moe_store * llama_context::moe_store_graph() const {
+    if (moe_store == nullptr && ctx_parent != nullptr && &ctx_parent->model == &model) {
+        return ctx_parent->moe_store.get();
+    }
+    return moe_store.get();
+}
+
 llama_ffn_split * llama_context::ffn_split_tail() const {
     llama_ffn_split * res = sched_child ? ctx_parent->model.ffn_split.get() : model.ffn_split.get();
     return res != nullptr && res->has_tail() ? res : nullptr;
@@ -4398,7 +4405,7 @@ llm_graph_params llama_context::graph_params(
         /*.mctx        =*/ mctx,
         /*.cross       =*/ &cross,
         /*.moe_cache   =*/ moe_cache_graph(),
-        /*.moe_store   =*/ moe_store.get(),
+        /*.moe_store   =*/ moe_store_graph(),
         /*.draft_vocab =*/ draft_vocab.get(),
         /*.layer_inp_dev =*/ layer_inp_dev,
         /*.layer_inp_src =*/ supports_embd_row() ? cparams.ctx_other->get_layer_inp_dev() : nullptr,

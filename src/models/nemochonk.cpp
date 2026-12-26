@@ -102,7 +102,7 @@ void llama_model_nemochonk::load_arch_tensors(llama_model_loader & ml) {
         auto & l = layers[i];
         const bool draft = i >= n_layer;
         const int flags = draft ? nf.mtp : 0;
-        const int flags_exps = !draft && llama_moe_store::enabled() ? TENSOR_READ_LAZY | TENSOR_LAZY_ANY_SIZE : 0;
+        const int flags_exps = llama_moe_store::enabled() ? TENSOR_READ_LAZY | TENSOR_LAZY_ANY_SIZE : 0;
 
         l.attn_norm     = create_tensor(tn(LLM_TENSOR_ATTN_NORM,     "weight", i), {n_embd}, flags);
         if (draft) {
@@ -222,8 +222,8 @@ llama_model_nemochonk::graph::graph(const llm_graph_params & params) :
     }
     auto * inp = build_inp_mem_hybrid();
     auto * ids = build_inp_out_ids();
-    auto * x = draft ? build_mtp(inp) : build_trunk(inp);
-    if (crop_before_nextn(ids)) {
+    auto * x = draft ? build_mtp(inp, ids) : build_trunk(inp);
+    if (crop_before_nextn(ids) && x->ne[1] == n_tokens) {
         x = ggml_get_rows(ctx0, x, ids);
     }
     res->t_h_nextn = x;
@@ -232,7 +232,7 @@ llama_model_nemochonk::graph::graph(const llm_graph_params & params) :
     }
     cb(x, "result_norm", -1);
     res->t_embd = x;
-    res->t_logits = build_lora_mm(model.output, x);
+    res->t_logits = draft ? build_draft_head(model.output, x) : build_lora_mm(model.output, x);
     cb(res->t_logits, "result_output", -1);
 }
 
@@ -296,7 +296,7 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
     return read(model.hc_head_read, model.output_norm, -1);
 }
 
-ggml_tensor * llama_model_nemochonk::graph::build_mtp(llm_graph_input_mem_hybrid * inp) {
+ggml_tensor * llama_model_nemochonk::graph::build_mtp(llm_graph_input_mem_hybrid * inp, ggml_tensor * ids) {
     const int il = hparams.n_layer();
     const auto & l = model.layers[il];
     ggml_build_forward_expand(gf, inp->get_recr()->s_copy);
@@ -316,7 +316,16 @@ ggml_tensor * llama_model_nemochonk::graph::build_mtp(llm_graph_input_mem_hybrid
     h = build_norm(h, l.nextn.hnorm, nullptr, LLM_NORM_RMS, il);
     auto * x = build_lora_mm(l.nextn.eh_proj, ggml_concat(ctx0, e, h, 0));
     auto * cur = build_norm(x, l.attn_norm, nullptr, LLM_NORM_RMS, il);
-    auto * residual = ggml_add(ctx0, x, build_mqa(inp, cur, il));
+    cur = build_mqa(inp, cur, il);
+
+    // TIGWELD_SPEC_MERGE=1 (common/speculative.cpp): the K/V and the keys of the indexer are written, only the output rows go on
+    static const bool crop = getenv("TIGWELD_SPEC_MERGE") != nullptr && atoi(getenv("TIGWELD_SPEC_MERGE")) != 0;
+    if (crop && n_outputs < n_tokens && crop_before_nextn(ids)) {
+        cur = ggml_get_rows(ctx0, cur, ids);
+        x   = ggml_get_rows(ctx0, x,   ids);
+    }
+
+    auto * residual = ggml_add(ctx0, x, cur);
     cur = build_norm(residual, l.ffn_norm, nullptr, LLM_NORM_RMS, il);
     auto * routed = l.ffn_pre_exp_norm ? build_norm(x, l.ffn_pre_exp_norm, nullptr, LLM_NORM_RMS, il) : cur;
     cur = ggml_add(ctx0, residual, build_moe([&] { return cur; }, routed, il));
