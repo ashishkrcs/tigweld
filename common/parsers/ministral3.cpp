@@ -51,14 +51,26 @@ common_chat_params common_chat_params_init_ministral_3(const common_chat_templat
     data.supports_thinking  = true;
     data.thinking_start_tag = "[THINK]";
     data.thinking_end_tags  = {"[/THINK]", "[TOOL_CALLS]"};
-    data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs, /* messages_override = */ adjusted_messages);
-    data.generation_prompt = common_chat_template_generation_prompt_impl(tmpl, inputs, /* messages_override = */ adjusted_messages);
+    // some templates tell the model the schema
+    std::optional<json> additional_context;
+    if (has_response_format) {
+        additional_context = json{ { "json_schema", inputs.json_schema } };
+    }
+
+    data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs, /* messages_override = */ adjusted_messages, std::nullopt, additional_context);
+    data.generation_prompt = common_chat_template_generation_prompt_impl(tmpl, inputs, /* messages_override = */ adjusted_messages, std::nullopt, additional_context);
     data.format            = COMMON_CHAT_FORMAT_PEG_NATIVE;
     data.preserved_tokens  = {
         "[THINK]",
         "[/THINK]",
         "[TOOL_CALLS]",
         "[ARGS]",
+    };
+
+    data.message_delimiters = {
+        { COMMON_CHAT_ROLE_SYSTEM, "[SYSTEM_PROMPT]" },
+        { COMMON_CHAT_ROLE_USER,   "[INST]"          },
+        { COMMON_CHAT_ROLE_TOOL,   "[TOOL_RESULTS]"  },
     };
 
     if (inputs.has_continuation()) {
