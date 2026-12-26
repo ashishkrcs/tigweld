@@ -72,7 +72,9 @@ llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
 
     ggml_tensor * inp_pos = build_inp_pos();
     auto * inp_attn = build_attn_inp_kv_iswa();
-    ggml_tensor * inp_out_ids = build_inp_out_ids();
+    // a batch without outputs needs only K and V of the last layer
+    const bool no_outputs = n_outputs == 0 && !cparams.embeddings;
+    ggml_tensor * inp_out_ids = no_outputs ? nullptr : build_inp_out_ids();
 
     const float kq_scale = 1.0f / sqrtf(float(n_embd_head));
 
@@ -105,6 +107,11 @@ llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
 
             Kcur = build_rope(Kcur, inp_pos, il);
             cb(Kcur, "Kcur_rope", il);
+
+            if (il == n_layer - 1 && no_outputs) {
+                build_attn(inp_attn, NULL, NULL, nullptr, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
+                return;
+            }
 
             // SDPA. wo is deferred; the gate goes between attn_out and o_proj.
             cur = build_attn(inp_attn,

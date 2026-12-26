@@ -3928,6 +3928,7 @@ ggml_tensor * llm_graph_context::build_attn(
 }
 
 // the iswa build_attn with the KQ mask and kv_rows given by the caller, which has to keep them in sync
+// without q_cur it only stores K and V
 static ggml_tensor * build_attn_iswa_impl(
         const llm_graph_context & gctx,
         llm_graph_input_attn_kv_iswa * inp,
@@ -3956,7 +3957,9 @@ static ggml_tensor * build_attn_iswa_impl(
     auto * v_rot = is_swa ? inp->self_v_rot_swa[il] : inp->self_v_rot[il];
 
     if (k_rot) {
-        q_cur = llama_mul_mat_hadamard(ctx0, q_cur, k_rot);
+        if (q_cur) {
+            q_cur = llama_mul_mat_hadamard(ctx0, q_cur, k_rot);
+        }
         if (k_cur) {
             k_cur = llama_mul_mat_hadamard(ctx0, k_cur, k_rot);
         }
@@ -3974,7 +3977,9 @@ static ggml_tensor * build_attn_iswa_impl(
 
     // these nodes are added to the graph together so that they are not reordered
     // by doing so, the number of splits in the graph is reduced
-    ggml_build_forward_expand(gf, q_cur);
+    if (q_cur) {
+        ggml_build_forward_expand(gf, q_cur);
+    }
 
     if (k_cur) {
         ggml_build_forward_expand(gf, k_cur);
@@ -4003,6 +4008,10 @@ static ggml_tensor * build_attn_iswa_impl(
         const auto & v_idxs = is_swa ? inp->get_v_idxs_swa() : inp->get_v_idxs();
 
         ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il));
+    }
+
+    if (q_cur == nullptr) {
+        return nullptr;
     }
 
     ggml_tensor * q = q_cur;
