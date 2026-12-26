@@ -12,6 +12,7 @@
 #include "mmq-few.cuh"
 #include "mmvf.cuh"
 #include "mmvq.cuh"
+#include "moe-relu-op.cuh"
 #include "moe-weighted-reduction.cuh"
 #include "norm.cuh"
 #include "pp.cuh"
@@ -1078,6 +1079,114 @@ static bool ggml_cuda_match_moe_weighted_reduction(
     match.dst          = cgraph->nodes[output_idx];
     match.node_count   = node_count;
     return true;
+}
+
+// TIGWELD_MOE_RELU=1: the experts of a MoE layer without a gate as two kernels, up, relu(c*tanh(x/c))^2 or relu(x)^2, down and the weighted sum
+static int ggml_cuda_try_fuse_moe_relu(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const int i) {
+    static const bool enabled = [] {
+        const char * env = getenv("TIGWELD_MOE_RELU");
+        return env != nullptr && atoi(env) != 0;
+    }();
+    const ggml_tensor * up = cgraph->nodes[i];
+    if (!enabled || up->op != GGML_OP_MUL_MAT_ID) {
+        return 0;
+    }
+    ggml_op ops[31];
+    int n = 0;
+    const auto next = [&](const ggml_op op) -> const ggml_tensor * {
+        const ggml_tensor * prev = cgraph->nodes[i + n];
+        if (i + n + 1 >= cgraph->n_nodes) {
+            return nullptr;
+        }
+        const ggml_tensor * node = cgraph->nodes[i + n + 1];
+        if (node->op != op || (op == GGML_OP_MUL_MAT_ID ? node->src[1] : node->src[0]) != prev) {
+            return nullptr;
+        }
+        ops[++n] = op;
+        return node;
+    };
+    ops[0] = GGML_OP_MUL_MAT_ID;
+
+    float clamp = 0.0f;
+    if (const ggml_tensor * scale = next(GGML_OP_SCALE)) {
+        const ggml_tensor * tanh  = next(GGML_OP_UNARY);
+        const ggml_tensor * back  = tanh != nullptr && ggml_get_unary_op(tanh) == GGML_UNARY_OP_TANH ? next(GGML_OP_SCALE) : nullptr;
+        if (back == nullptr || ggml_get_op_params_f32(scale, 1) != 0.0f || ggml_get_op_params_f32(back, 1) != 0.0f) {
+            return 0;
+        }
+        clamp = ggml_get_op_params_f32(back, 0);
+        if (!(clamp > 0.0f) || ggml_get_op_params_f32(scale, 0) != 1.0f/clamp) {
+            return 0;
+        }
+    }
+    const ggml_tensor * relu = next(GGML_OP_UNARY);
+    if (relu == nullptr || ggml_get_unary_op(relu) != GGML_UNARY_OP_RELU || next(GGML_OP_SQR) == nullptr) {
+        return 0;
+    }
+    const ggml_tensor * down = next(GGML_OP_MUL_MAT_ID);
+    if (down == nullptr || i + n + 1 >= cgraph->n_nodes) {
+        return 0;
+    }
+    ggml_cuda_moe_weighted_reduction_match sum;
+    if (!ggml_cuda_match_moe_weighted_reduction(cgraph, i + n + 1, sum) || sum.experts != down || sum.expert_scale != nullptr) {
+        return 0;
+    }
+    if (n + 1 + sum.node_count > 31) {
+        return 0;
+    }
+    for (int k = 0; k < sum.node_count; ++k) {
+        ops[n + 1 + k] = cgraph->nodes[i + n + 1 + k]->op;
+    }
+    n += 1 + sum.node_count;
+    const int out = i + n - 1;
+    if (!ggml_can_fuse_subgraph(cgraph, i, n, ops, &out, 1)) {
+        return 0;
+    }
+
+    const ggml_tensor * m_up   = up->src[0];
+    const ggml_tensor * m_down = down->src[0];
+    const ggml_tensor * x      = up->src[1];
+    const ggml_tensor * ids    = up->src[2];
+    const ggml_tensor * dst    = sum.dst;
+    const bool same_ids = down->src[2] == ids || (down->src[2]->data == ids->data && ggml_are_same_shape(down->src[2], ids) && ggml_are_same_stride(down->src[2], ids));
+    if (!same_ids || ggml_get_src_scale(up, 0) || ggml_get_src_scale(down, 0) || up->type != GGML_TYPE_F32 || down->type != GGML_TYPE_F32 ||
+            x->type != GGML_TYPE_F32 || x->nb[0] != sizeof(float) || x->ne[1] != 1 || x->ne[3] != 1 ||
+            ids->type != GGML_TYPE_I32 || ids->nb[0] != sizeof(int32_t) || ids->ne[2] != 1 || ids->ne[3] != 1 || dst->type != GGML_TYPE_F32) {
+        return 0;
+    }
+    const auto dense_rows = [](const ggml_tensor * m) {
+        return m->nb[0] == ggml_type_size(m->type) && m->nb[1] == ggml_row_size(m->type, m->ne[0]) && m->nb[2] >= m->ne[1]*m->nb[1] && m->ne[3] == 1;
+    };
+    const int64_t n_slots  = ids->ne[0];
+    const int64_t n_tokens = ids->ne[1];
+    if (!dense_rows(m_up) || !dense_rows(m_down) || m_down->ne[0] != m_up->ne[1] || m_down->ne[1] != m_up->ne[0] ||
+            !ggml_cuda_moe_relu_supported(m_up->type, m_down->type, m_up->ne[0], m_up->ne[1], n_slots, n_tokens)) {
+        return 0;
+    }
+
+    ggml_cuda_moe_relu_params p;
+    p.type_up     = m_up->type;
+    p.type_down   = m_down->type;
+    p.up          = m_up->data;
+    p.down        = m_down->data;
+    p.x           = (const float *) x->data;
+    p.ids         = (const int *) ids->data;
+    p.w           = (const float *) sum.weights->data;
+    p.dst         = (float *) dst->data;
+    p.stride_up   = m_up->nb[2];
+    p.stride_down = m_down->nb[2];
+    p.stride_x    = x->nb[2]/sizeof(float);
+    p.stride_ids  = ids->nb[1]/sizeof(int32_t);
+    p.stride_w    = n_slots; // the weights are contiguous
+    p.stride_dst  = dst->nb[1]/sizeof(float);
+    p.n_slots     = n_slots;
+    p.n_tokens    = n_tokens;
+    p.clamp       = clamp;
+    // the last kernel reads only the scratch and the weights, so dst may have the memory of an input
+    ggml_cuda_pool_alloc<char> scratch(cuda_ctx->pool(), ggml_cuda_moe_relu_scratch(n_slots, n_tokens));
+    ggml_cuda_moe_relu_launch(p, scratch.get(), cuda_ctx->stream());
+    CUDA_CHECK(cudaGetLastError());
+    return n - 1;
 }
 
 
@@ -2197,6 +2306,12 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
             fusion.shared_dst = shared;
             ggml_cuda_mul_mat_vec_q(*cuda_ctx, up->src[0], up->src[1], up->src[2], routed, &fusion);
             return 5;
+        }
+    }
+
+    if (node->op == GGML_OP_MUL_MAT_ID) {
+        if (int n = ggml_cuda_try_fuse_moe_relu(cuda_ctx, cgraph, i)) {
+            return n;
         }
     }
 
