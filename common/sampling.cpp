@@ -905,36 +905,41 @@ common_block_verify_result common_block_verify(const std::vector<std::vector<lla
     return res;
 }
 
-// TIGWELD_BLOCK_VERIFY=1: not with a grammar, a copy of it for each draft costs too much
+// TIGWELD_BLOCK_VERIFY=1: not with an active grammar, a copy of it for each draft costs too much
 static bool use_block_verify(const struct common_sampler * gsmpl) {
     static const bool enabled = [] {
         const char * env = getenv("TIGWELD_BLOCK_VERIFY");
         return env != nullptr && atoi(env) > 0;
     }();
-    return enabled && gsmpl->grmr == nullptr;
+    return enabled && (gsmpl->grmr == nullptr || llama_sampler_grammar_is_waiting(gsmpl->grmr));
 }
 
 static std::vector<llama_token> sample_and_accept_block(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, llama_tokens draft, const std::vector<std::vector<llama_token_data>> & draft_q) {
     const llama_vocab * vocab = llama_model_get_vocab(llama_get_model(ctx));
 
     // nothing follows an EOG
-    bool has_eog = false;
+    bool has_end = false;
     for (size_t i = 0; i + 1 < draft.size(); ++i) {
         if (llama_vocab_is_eog(vocab, draft[i])) {
             draft.resize(i + 1);
-            has_eog = true;
+            has_end = true;
         }
     }
 
     // the target distribution at each position, if all drafts before it are accepted
     std::vector<std::vector<llama_token_data>> p;
     common_sampler_ptr tmp(common_sampler_clone(gsmpl));
-    for (size_t i = 0; i < draft.size() + (has_eog ? 0 : 1); ++i) {
+    for (size_t i = 0; i < draft.size() + (has_end ? 0 : 1); ++i) {
         if (i > 0) {
             if (prob_of(p.back().data(), p.back().size(), draft[i - 1]) <= 0.0f) {
                 break;
             }
             common_sampler_accept(tmp.get(), draft[i - 1], true);
+            // the grammar starts after this token, so the block ends with it
+            if (tmp->grmr != nullptr && !llama_sampler_grammar_is_waiting(tmp->grmr)) {
+                draft.resize(i);
+                break;
+            }
         }
         common_sampler_sample(tmp.get(), ctx, idxs[i]);
         const auto * cur_p = common_sampler_get_candidates(tmp.get(), true);

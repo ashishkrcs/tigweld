@@ -2054,10 +2054,10 @@ private:
                 SRV_WRN("%s", "TIGWELD_SPEC_TRIM = 1\n");
             }
 
-            // the MTP drafter reads the last n-gram, the n-gram drafters search the whole prompt
+            // the MTP drafter reads the last n-gram and DFlash2 nothing, the n-gram drafters search the whole prompt
             const auto & spec_types = params_base.speculative.types;
             if (std::all_of(spec_types.begin(), spec_types.end(), [](common_speculative_type t) {
-                    return t == COMMON_SPECULATIVE_TYPE_NONE || t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP;
+                    return t == COMMON_SPECULATIVE_TYPE_NONE || t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP || t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2;
                 })) {
                 spec_n_prompt = 8;
             }

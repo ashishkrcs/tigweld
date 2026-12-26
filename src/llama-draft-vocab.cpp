@@ -44,9 +44,9 @@ std::shared_ptr<llama_draft_vocab> llama_draft_vocab::create(const llama_model &
         }
     };
 
-    // the control tokens end a turn or a block
+    // the control tokens end a turn or a block, the reserved ones have no use
     for (llama_token id = 0; id < std::min<int64_t>(n_vocab, model.vocab.n_tokens()); ++id) {
-        if (model.vocab.is_control(id) || model.vocab.is_user_defined(id) || model.vocab.is_eog(id)) {
+        if ((model.vocab.is_control(id) || model.vocab.is_user_defined(id) || model.vocab.is_eog(id)) && strstr(model.vocab.token_get_text(id), "<|reserved_") == nullptr) {
             add(id);
         }
     }

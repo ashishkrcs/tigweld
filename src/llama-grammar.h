@@ -133,9 +133,13 @@ struct llama_grammar_parser {
 struct llama_grammar_trigger_pattern {
     std::string pattern;
     std::regex  regex;
+    char        last = 0; // each match ends with this character, 0 if not known
 
     size_t find(const std::string & input) const;
 };
+
+// the character that ends each match of the pattern, 0 if it cannot be told or if a match can depend on the text behind it
+char llama_grammar_trigger_last_char(const std::string & pattern);
 
 struct llama_grammar {
     // maintain a list of llama_tokens and their positions in the trigger_buffer

@@ -35,6 +35,9 @@ LLAMA_API bool llama_arch_supports_mixed_batch(llm_arch arch);
 // FIXME temporary function for better error messages
 LLAMA_API bool llama_arch_supports_save(llm_arch arch);
 
+// whether the sampler is a lazy grammar that waits for its trigger: it accepts tokens but does not change the candidates
+LLAMA_API bool llama_sampler_grammar_is_waiting(const struct llama_sampler * smpl);
+
 LLAMA_API bool llama_uses_kv_rows(const struct llama_context * ctx);
 
 // Make the layer inputs enabled with llama_set_embeddings_layer_inp() read the input of the layer's attention
