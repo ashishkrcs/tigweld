@@ -364,10 +364,11 @@ static constexpr int LANE_SUMS = 2304; // sums of a block before they go to dst
 
 // nv: values of a row that a lane owns, nwarps: warps of a block, nper: blocks of an SM
 // nchunks: parts of a row, each belongs to one warp. nchunks*nlanes*nv values are in a row, nlanes is a power of 2
-template <ggml_type type, int ncols, int nv, int nwarps, int nper>
+// listed: row i of the result is row list[i] of the matrix
+template <ggml_type type, int ncols, int nv, int nwarps, int nper, bool listed = false>
 __launch_bounds__(32*nwarps, nper)
 static __global__ void mul_mat_vec_q_lane(
-        const char * __restrict__ x, const block_q8_1 * __restrict__ y, float * __restrict__ dst,
+        const char * __restrict__ x, const block_q8_1 * __restrict__ y, float * __restrict__ dst, const int32_t * __restrict__ list,
         const int nrows, const int nchunks, const int nlanes, const uint32_t stride_row, const uint32_t stride_col_y, const uint32_t stride_col_dst) {
     typedef lane_type<type> T;
     constexpr int np = lane_pow2(ncols);
@@ -399,8 +400,11 @@ static __global__ void mul_mat_vec_q_lane(
     const int row0 = ib*base + min(ib, more);
     const int nr   = base + (ib < more ? 1 : 0);
 
-    const char * x0 = x + (size_t) row0*stride_row + p/(256/nv)*T::bs;
-    const auto address = [&](const int r) { return x0 + (size_t) min(r + pos, nr - 1)*stride_row; };
+    const char * x0 = x + p/(256/nv)*T::bs;
+    const auto address = [&](const int r) {
+        const int i = row0 + min(r + pos, nr - 1);
+        return x0 + (size_t) (listed ? list[i] : i)*stride_row;
+    };
 
     // the first weights are on their way while the lanes get src1 and the table
     uint4 q[nq];

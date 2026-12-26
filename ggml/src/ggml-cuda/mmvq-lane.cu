@@ -54,8 +54,12 @@ bool ggml_cuda_mul_mat_vec_q_lane_supported(
 
 bool ggml_cuda_mul_mat_vec_q_lane_try(
         const ggml_type type, const void * x, const void * y, float * dst, const int64_t ncols_x, const int64_t nrows, const int64_t ncols,
-        const size_t row_size, const int64_t stride_col_y, const int64_t stride_col_dst, cudaStream_t stream) {
+        const size_t row_size, const int64_t stride_col_y, const int64_t stride_col_dst, cudaStream_t stream, const int32_t * list) {
     if (!ggml_cuda_mul_mat_vec_q_lane_supported(type, x, ncols_x, nrows, ncols)) {
+        return false;
+    }
+    // only the output matrix has a list of rows
+    if (list != nullptr && (type != GGML_TYPE_IQ4_XS || ncols != 1)) {
         return false;
     }
     constexpr int nwarps = 12;
@@ -66,8 +70,17 @@ bool ggml_cuda_mul_mat_vec_q_lane_try(
 
     const auto launch = [&](auto t, auto nc) {
         constexpr int n = decltype(nc)::value;
-        ggml_cuda_kernel_launch(mul_mat_vec_q_lane<decltype(t)::value, n, n == 1 ? 256 : 128, nwarps, 1>, params,
-            (const char *) x, (const block_q8_1 *) y, dst, (int) nrows, nchunks, nlanes, (uint32_t) row_size, (uint32_t) stride_col_y, (uint32_t) stride_col_dst);
+        const auto run = [&](auto listed) {
+            ggml_cuda_kernel_launch(mul_mat_vec_q_lane<decltype(t)::value, n, n == 1 ? 256 : 128, nwarps, 1, decltype(listed)::value>, params,
+                (const char *) x, (const block_q8_1 *) y, dst, list, (int) nrows, nchunks, nlanes, (uint32_t) row_size, (uint32_t) stride_col_y, (uint32_t) stride_col_dst);
+        };
+        if constexpr (decltype(t)::value == GGML_TYPE_IQ4_XS && n == 1) {
+            if (list != nullptr) {
+                run(std::true_type{});
+                return true;
+            }
+        }
+        run(std::false_type{});
         return true;
     };
     const auto launch_nc = [&](auto t) {

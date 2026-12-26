@@ -2093,8 +2093,9 @@ void ggml_cuda_mul_mat_vec_q(
         return;
     }
     // experts of one row are rows of a matrix
-    if (ids && !fusion && dst->type == GGML_TYPE_F32 && ne01 == 1 && ne11 == 1 && ne2*ne3*ne03*ne13 == 1 &&
-            mul_mat_vec_q_few_try(src0->type, src0->data, src1_q8_1_d, dst_d, ids_d, ne00, ne1, 1, src0->nb[2], stride_col_y, stride_col_dst, stream)) {
+    if (ids && !fusion && dst->type == GGML_TYPE_F32 && ne01 == 1 && ne11 == 1 && ne2*ne3*ne03*ne13 == 1 && (
+            mul_mat_vec_q_few_try(src0->type, src0->data, src1_q8_1_d, dst_d, ids_d, ne00, ne1, 1, src0->nb[2], stride_col_y, stride_col_dst, stream) ||
+            ggml_cuda_mul_mat_vec_q_lane_try(src0->type, src0->data, src1_q8_1_d, (float *) dst_d, ne00, ne1, 1, src0->nb[2], stride_col_y, stride_col_dst, stream, ids_d))) {
         return;
     }
 
