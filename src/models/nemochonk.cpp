@@ -236,6 +236,12 @@ llama_model_nemochonk::graph::graph(const llm_graph_params & params) :
     cb(res->t_logits, "result_output", -1);
 }
 
+// TIGWELD_NEMO_FUSE: the nodes that one kernel of the CUDA backend can take stand next to each other (ggml-cuda/nemo-match.h)
+static bool nemo_fuse() {
+    static const bool fuse = getenv("TIGWELD_NEMO_FUSE") != nullptr && atoi(getenv("TIGWELD_NEMO_FUSE")) != 0;
+    return fuse;
+}
+
 ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybrid * inp) {
     auto * x = build_inp_embd(model.tok_embd);
 
@@ -248,7 +254,9 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
     auto write = [&](ggml_tensor * mix, ggml_tensor * weights, ggml_tensor * update) {
         auto * w = ggml_reshape_2d(ctx0, weights, 1, n_stream);
         auto * u = ggml_reshape_2d(ctx0, update, 1, n_embd*n_tokens);
-        streams = ggml_add(ctx0, build_lora_mm(mix, streams), build_lora_mm(w, u));
+        auto * mixed   = build_lora_mm(mix, streams);
+        auto * written = build_lora_mm(w, u);
+        streams = nemo_fuse() ? ggml_add(ctx0, written, mixed) : ggml_add(ctx0, mixed, written);
     };
 
     // TIGWELD_MOE_FIRST=0: the routed experts of a block after its mixer, as in the publisher's code
@@ -259,12 +267,21 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
         auto * cur      = read(l.hc_attn_read, l.attn_norm, il);
         auto * shortcut = l.hc_moe_read ? read(l.hc_moe_read, l.ffn_pre_exp_norm, il) : nullptr;
         cb(cur, "attn_norm", il);
+        if (nemo_fuse()) {
+            if (shortcut) {
+                ggml_build_forward_expand(gf, shortcut);
+            }
+            ggml_build_forward_expand(gf, cur);
+        }
         auto mix = [&] {
             ggml_build_forward_expand(gf, cur);
             if (hparams.is_recr(il)) {
                 cur = build_gdp(inp->get_recr(), cur, il);
             } else {
                 cur = build_mqa(inp, cur, il);
+            }
+            if (nemo_fuse()) {
+                ggml_build_forward_expand(gf, cur);
             }
             write(l.hc_attn_mix, l.hc_attn_write, cur);
         };
@@ -420,8 +437,19 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
     const int64_t channels = h*(d + r*(d + v));
     GGML_ASSERT(ubatch.equal_seqs() && t*s == n_tokens);
 
-    auto * qkv = ggml_concat(ctx0, build_lora_mm(l.wq, x), build_lora_mm(l.wk, x), 0);
-    qkv = ggml_concat(ctx0, qkv, build_lora_mm(l.wv, x), 0);
+    ggml_tensor * mm[4];
+    mm[0] = build_lora_mm(l.wq, x);
+    mm[1] = build_lora_mm(l.wk, x);
+    mm[2] = build_lora_mm(l.wv, x);
+    mm[3] = build_lora_mm(l.wg, x);
+    if (nemo_fuse()) {
+        for (auto * t : mm) {
+            ggml_build_forward_expand(gf, t);
+        }
+    }
+
+    auto * qkv = ggml_concat(ctx0, mm[0], mm[1], 0);
+    qkv = ggml_concat(ctx0, qkv, mm[2], 0);
     qkv = ggml_reshape_3d(ctx0, qkv, channels, t, s);
     auto * conv  = build_conv_state(inp, inp->mctx->get_r_l(il), qkv, hparams.ssm_d_conv, channels, il);
     auto * mixed = ggml_silu(ctx0, ggml_ssm_conv(ctx0, conv, l.ssm_conv1d));
@@ -456,7 +484,7 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
             ggml_reshape_4d(ctx0, beta,  1, h, t*r, s), state, il);
     out = ggml_view_3d(ctx0, out, v, h, n_tokens, out->nb[1], r*out->nb[2], (r - 1)*out->nb[2]);
     out = ggml_cont_2d(ctx0, out, v*h, n_tokens);
-    out = ggml_mul(ctx0, out, ggml_silu(ctx0, build_lora_mm(l.wg, x)));
+    out = ggml_mul(ctx0, out, ggml_silu(ctx0, mm[3]));
     out = ggml_rms_norm(ctx0, ggml_reshape_3d(ctx0, out, v, h, n_tokens), hparams.f_norm_rms_eps);
     out = ggml_mul(ctx0, ggml_reshape_2d(ctx0, out, v*h, n_tokens), l.ssm_norm);
     return build_lora_mm(l.wo, out);

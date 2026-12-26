@@ -9,6 +9,7 @@
 #include "match-utils.cuh"
 #include "mmvq.cuh"
 #include "moe-router.cuh"
+#include "nemo-op.cuh"
 #include "q8-share.cuh"
 #include "q8-store.cuh"
 #include "shexp-block.cuh"
@@ -354,6 +355,14 @@ static block_q8_1 * q8_scratch(ggml_backend_cuda_context & ctx, const ggml_tenso
 static void q8_written(ggml_backend_cuda_context & ctx, const ggml_tensor * t, ggml_tensor * scratch, const bool padded = false) {
     const int64_t ne0 = padded ? t->ne[0] : MATRIX_ROW_PADDING;
     ctx.convert_scratch_set(scratch, ggml_nelements(t)/ne0, GGML_TYPE_Q8_1, ne0);
+}
+
+block_q8_1 * ggml_cuda_q8_scratch(ggml_backend_cuda_context & ctx, const ggml_tensor * t, ggml_tensor *& scratch, const bool padded) {
+    return q8_scratch(ctx, t, scratch, padded);
+}
+
+void ggml_cuda_q8_written(ggml_backend_cuda_context & ctx, const ggml_tensor * t, ggml_tensor * scratch, const bool padded) {
+    q8_written(ctx, t, scratch, padded);
 }
 
 bool ggml_cuda_op_dsv4_hc_pre_q8(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
@@ -1731,6 +1740,11 @@ void ggml_cuda_q8_share_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opt
     for (int i = 0; i < cgraph->n_nodes; ++i) {
         ggml_tensor * node = cgraph->nodes[i];
         index[node] = i;
+
+        const ggml_tensor * outs[2];
+        for (int k = ggml_cuda_nemo_outputs(cgraph, i, outs) - 1; k >= 0; --k) {
+            writers.emplace(outs[k], i);
+        }
 
         q8_chain c;
         if (q8_chain_match(cgraph, i, c)) {

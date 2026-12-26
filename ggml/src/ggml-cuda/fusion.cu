@@ -14,6 +14,7 @@
 #include "mmvq.cuh"
 #include "moe-relu-op.cuh"
 #include "moe-weighted-reduction.cuh"
+#include "nemo-op.cuh"
 #include "norm.cuh"
 #include "pp.cuh"
 #include "qsa-select.cuh"
@@ -2240,6 +2241,9 @@ static int ggml_cuda_try_fuse_qsa_select(ggml_backend_cuda_context * cuda_ctx, g
 }
 
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    if (int n = ggml_cuda_try_fuse_nemo(cuda_ctx, cgraph, i)) {
+        return n;
+    }
     if (int n = ggml_cuda_try_fuse_pp(cuda_ctx, cgraph, i)) {
         return n;
     }
@@ -2875,6 +2879,7 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
         ggml_cuda_gather_ssm_conv_state(cgraph, i, params);
         ggml_cuda_gather_gdn_prologue(cgraph, i, params);
     }
+    ggml_cuda_nemo_add_alloc_deps(cgraph, params);
     ggml_cuda_gdn_block_add_alloc_deps(cgraph, params);
     ggml_cuda_hc_mix_add_alloc_deps(cgraph, params);
     ggml_cuda_attn_front_optimize(cgraph, params);

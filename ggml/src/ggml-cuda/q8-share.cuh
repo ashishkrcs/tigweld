@@ -7,6 +7,11 @@
 // Chains of small ops that make such an input run as one kernel that also writes the q8_1 rows.
 bool ggml_cuda_q8_share_enabled();
 
+// the scratch for the q8_1 rows of t, null if no matmul wants them. After the start of a kernel that writes them: ggml_cuda_q8_written.
+// padded: the rows have zero blocks up to a multiple of MATRIX_ROW_PADDING values
+block_q8_1 * ggml_cuda_q8_scratch(ggml_backend_cuda_context & ctx, const ggml_tensor * t, ggml_tensor *& scratch, bool padded = false);
+void         ggml_cuda_q8_written(ggml_backend_cuda_context & ctx, const ggml_tensor * t, ggml_tensor * scratch, bool padded = false);
+
 // called from graph_optimize
 void ggml_cuda_q8_share_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params);
 

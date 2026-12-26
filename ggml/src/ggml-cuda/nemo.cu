@@ -1,0 +1,314 @@
+#include "nemo-op.cuh"
+#include "common-launch.cuh"
+#include "fusion.cuh"
+#include "nemo.cuh"
+#include "q8-share.cuh"
+
+#include <atomic>
+#include <cmath>
+#include <initializer_list>
+#include <type_traits>
+
+static constexpr int NEMO_MAX_TOKENS = 32; // larger batches use the normal path
+
+static int nemo_mode() {
+    static const int mode = [] {
+        const char * env = getenv("TIGWELD_NEMO_FUSE");
+        return env != nullptr ? atoi(env) : 0;
+    }();
+    return mode;
+}
+
+enum nemo_kind {
+    NEMO_KIND_GDP,
+    NEMO_KIND_MIX,
+    NEMO_KIND_RELU,
+    NEMO_KIND_LATENT,
+};
+
+struct nemo_found {
+    nemo_kind kind;
+    int       end;
+    int64_t   n_tokens;
+
+    nemo_gdp_nodes    gdp;
+    nemo_mix_nodes    mix;
+    nemo_relu_nodes   relu;
+    nemo_latent_nodes latent;
+
+    // must not overlap, the last result is the last node
+    const ggml_tensor * in[8];
+    ggml_tensor *       out[3];
+    int                 n_in  = 0;
+    int                 n_out = 0;
+
+    void reads(std::initializer_list<const ggml_tensor *> ts) {
+        for (const ggml_tensor * t : ts) {
+            if (t != nullptr) {
+                in[n_in++] = t;
+            }
+        }
+    }
+};
+
+static bool nemo_find(const ggml_cgraph * cgraph, const int i, nemo_found & f) {
+    const int           mode = nemo_mode();
+    const ggml_tensor * node = cgraph->nodes[i];
+    if ((mode & 15) == 0) {
+        return false;
+    }
+    int line = 0;
+    f.n_in  = 0;
+    f.n_out = 0;
+    if ((mode & 1) != 0 && (node->op == GGML_OP_CONCAT || node->op == GGML_OP_GET_ROWS) && nemo_gdp_match(cgraph, i, f.gdp, line)) {
+        f.kind     = NEMO_KIND_GDP;
+        f.end      = f.gdp.end;
+        f.n_tokens = f.gdp.cur->ne[1];
+        f.reads({ f.gdp.cur, f.gdp.x[0], f.gdp.x[1], f.gdp.x[2], f.gdp.z, f.gdp.cols, f.gdp.cell, f.gdp.n_rep });
+        f.out[f.n_out++] = f.gdp.out;
+        return true;
+    }
+    if ((mode & 2) != 0 && (node->op == GGML_OP_ADD || node->op == GGML_OP_MUL_MAT) && nemo_mix_match(cgraph, i, f.mix, line)) {
+        f.kind     = NEMO_KIND_MIX;
+        f.end      = f.mix.end;
+        f.n_tokens = f.mix.out[0]->ne[1];
+        f.reads({ f.mix.y[0], f.mix.y[1], f.mix.streams });
+        f.out[f.n_out++] = f.mix.next;
+        for (int k = 0; k < f.mix.n_reads; ++k) {
+            f.out[f.n_out++] = f.mix.out[k];
+        }
+        return true;
+    }
+    if ((mode & 4) != 0 && node->op == GGML_OP_SCALE && nemo_relu_match(cgraph, i, f.relu)) {
+        f.kind     = NEMO_KIND_RELU;
+        f.end      = f.relu.end;
+        f.n_tokens = ggml_nrows(f.relu.out);
+        f.reads({ f.relu.x });
+        f.out[f.n_out++] = f.relu.out;
+        return true;
+    }
+    if ((mode & 8) != 0 && node->op == GGML_OP_ADD && nemo_latent_match(cgraph, i, f.latent)) {
+        f.kind     = NEMO_KIND_LATENT;
+        f.end      = f.latent.end;
+        f.n_tokens = f.latent.out->ne[1];
+        f.reads({ f.latent.y[0], f.latent.y[1] });
+        f.out[f.n_out++] = f.latent.out;
+        return true;
+    }
+    if (line != 0 && (mode & 16) != 0) {
+        GGML_LOG_INFO("nemo: %s: no match in line %d\n", node->name, line);
+    }
+    return false;
+}
+
+int ggml_cuda_nemo_outputs(const ggml_cgraph * cgraph, const int i, const ggml_tensor * (&outs)[2]) {
+    nemo_found f;
+    if (!nemo_find(cgraph, i, f)) {
+        return 0;
+    }
+    int n = 0;
+    for (int k = f.kind == NEMO_KIND_MIX ? 1 : 0; k < f.n_out; ++k) {
+        outs[n++] = f.out[k];
+    }
+    return n;
+}
+
+void ggml_cuda_nemo_add_alloc_deps(ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        nemo_found f;
+        if (!nemo_find(cgraph, i, f) || f.n_tokens >= NEMO_MAX_TOKENS) {
+            continue; // the plan of the large graphs stays as it is
+        }
+        ggml_tensor * last = f.out[f.n_out - 1];
+        for (int k = 0; k < f.n_in; ++k) {
+            params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(f.in[k]), last);
+        }
+        for (int k = 0; k + 1 < f.n_out; ++k) {
+            params->add_alloc_dep(params->user_data, f.out[k], last);
+        }
+        if (f.kind == NEMO_KIND_MIX && f.mix.y[1] != nullptr) {
+            // the kernel starts behind the sum if a matmul has taken it
+            params->add_alloc_dep(params->user_data, cgraph->nodes[i], last);
+        }
+        i = f.end;
+    }
+}
+
+static int nemo_no(const char * name, const int line) {
+    if ((nemo_mode() & 16) != 0) {
+        GGML_LOG_INFO("nemo: %s: not possible, line %d\n", name, line);
+    }
+    return 0;
+}
+
+int ggml_cuda_try_fuse_nemo(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    nemo_found f;
+    if (!nemo_find(cgraph, i, f)) {
+        return 0;
+    }
+    const char * name = f.out[f.n_out - 1]->name;
+    if (f.n_tokens >= NEMO_MAX_TOKENS || (f.kind == NEMO_KIND_GDP && (f.n_tokens > NEMO_TOKENS || f.gdp.n_pend > NEMO_PEND))) {
+        return nemo_no(name, __LINE__);
+    }
+    for (int k = 0; k < f.n_out; ++k) {
+        for (int j = 0; j < f.n_in; ++j) {
+            const bool in_place = f.kind == NEMO_KIND_RELU && f.in[j]->data == f.out[k]->data;
+            if (!in_place && ggml_cuda_tensors_overlap(f.in[j], f.out[k])) {
+                return nemo_no(name, __LINE__);
+            }
+        }
+        for (int j = 0; j < k; ++j) {
+            if (ggml_cuda_tensors_overlap(f.out[j], f.out[k])) {
+                return nemo_no(name, __LINE__);
+            }
+        }
+    }
+    const auto aligned = [](std::initializer_list<const ggml_tensor *> ts) {
+        for (const ggml_tensor * t : ts) {
+            if (t != nullptr && (uintptr_t) t->data % sizeof(float4) != 0) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    // the q8_1 rows for the next matmuls
+    ggml_backend_cuda_context & ctx = *cuda_ctx;
+    const bool    padded     = f.kind == NEMO_KIND_LATENT;
+    ggml_tensor * scratch[3] = {};
+    block_q8_1  * q8     [3] = {};
+    for (int k = f.kind == NEMO_KIND_MIX ? 1 : 0; k < f.n_out; ++k) {
+        q8[k] = ggml_cuda_q8_scratch(ctx, f.out[k], scratch[k], padded);
+        if (q8[k] == nullptr) {
+            continue;
+        }
+        for (int j = 0; j < f.n_in + f.n_out; ++j) {
+            if (ggml_cuda_tensors_overlap(scratch[k], j < f.n_in ? f.in[j] : f.out[j - f.n_in])) {
+                return nemo_no(name, __LINE__);
+            }
+        }
+    }
+
+    const auto params = [&](const int64_t n_blocks, const int n_threads) {
+        return ggml_cuda_kernel_launch_params(dim3(n_blocks, 1, 1), dim3(WARP_SIZE, n_threads/WARP_SIZE, 1), 0, ctx.stream());
+    };
+    const auto data = [](const ggml_tensor * t) { return t != nullptr ? (const float *) t->data : nullptr; };
+
+    switch (f.kind) {
+        case NEMO_KIND_GDP:
+            {
+                const nemo_gdp_nodes & m = f.gdp;
+                const bool replay = m.cols != nullptr;
+                // the state and the window stay where they are
+                if (m.state->data != m.state_dst->data || m.hist->data != m.hist_dst->data ||
+                        !aligned({ m.cur, m.alpha, m.beta, m.z, m.conv, m.gamma, m.out, m.state, m.pend[0], m.pend[1], m.pend_dst[0], m.pend_dst[1] })) {
+                    return nemo_no(name, __LINE__);
+                }
+                nemo_gdp_args a = {};
+                a.cur        = data(m.cur);
+                a.alpha      = (const char *) m.alpha->data;
+                a.beta       = (const char *) m.beta->data;
+                a.z          = data(m.z);
+                a.conv       = data(m.conv);
+                a.dt         = data(m.dt);
+                a.a          = data(m.a);
+                a.gamma      = data(m.gamma);
+                a.out        = (float *) m.out->data;
+                a.out_q8     = q8[0];
+                a.state      = (float *) m.state->data;
+                a.hist       = (float *) m.hist->data;
+                a.hist_c     = replay ? 1 : NEMO_WINDOW;
+                a.hist_j     = replay ? NEMO_CHANNELS : 1;
+                a.n_pend     = m.n_pend;
+                a.keep       = m.keep;
+                a.stride_z   = m.z->nb[1]/sizeof(float);
+                a.eps        = m.eps;
+                a.qk_scale   = m.qk_scale;
+                a.attn_scale = 1.0f/sqrtf((float) NEMO_DIM);
+                a.out_eps    = m.out_eps;
+                for (int j = 0; j < 3; ++j) {
+                    a.x[j]        = data(m.x[j]);
+                    a.stride_x[j] = m.x[j]->nb[1]/sizeof(float);
+                    a.pend[j]     = data(m.pend[j]);
+                }
+                if (replay) {
+                    a.cols  = (const int32_t *) m.cols->data;
+                    a.cell  = (const int32_t *) m.cell->data;
+                    a.n_rep = (const int32_t *) m.n_rep->data;
+                    for (int j = 0; j < 4; ++j) {
+                        a.pend_out[j] = (float *) m.pend_dst[j]->data;
+                    }
+                }
+                const auto launch = [&](auto n_tokens) {
+                    constexpr int nt = decltype(n_tokens)::value;
+                    if (replay) {
+                        ggml_cuda_kernel_launch(nemo_gdp<nt, NEMO_PEND>, params(NEMO_HEADS, NEMO_GDP_THREADS), a);
+                    } else {
+                        ggml_cuda_kernel_launch(nemo_gdp<nt, 0>, params(NEMO_HEADS, NEMO_GDP_THREADS), a);
+                    }
+                };
+                switch (f.n_tokens) {
+                    case 1: launch(std::integral_constant<int, 1>{}); break;
+                    case 2: launch(std::integral_constant<int, 2>{}); break;
+                    case 3: launch(std::integral_constant<int, 3>{}); break;
+                    case 4: launch(std::integral_constant<int, 4>{}); break;
+                }
+            } break;
+        case NEMO_KIND_MIX:
+            {
+                const nemo_mix_nodes & m = f.mix;
+                nemo_mix_args a = {};
+                a.y[0]    = data(m.y[0]);
+                a.y[1]    = data(m.y[1]);
+                a.w       = data(m.w);
+                a.mix     = data(m.mix);
+                a.streams = data(m.streams);
+                a.next    = (float *) m.next->data;
+                a.eps     = m.eps;
+                bool ok = aligned({ m.y[0], m.y[1], m.w, m.mix, m.streams, m.next });
+                for (int k = 0; k < m.n_reads; ++k) {
+                    a.read  [k] = data(m.read [k]);
+                    a.gamma [k] = data(m.gamma[k]);
+                    a.out   [k] = (float *) m.out[k]->data;
+                    a.out_q8[k] = q8[1 + k];
+                    ok = ok && aligned({ m.read[k], m.gamma[k], m.out[k] });
+                }
+                if (!ok) {
+                    return nemo_no(name, __LINE__);
+                }
+                if (m.n_reads == 1) {
+                    ggml_cuda_kernel_launch(nemo_mix<1>, params(f.n_tokens, NEMO_MIX_THREADS), a);
+                } else {
+                    ggml_cuda_kernel_launch(nemo_mix<2>, params(f.n_tokens, NEMO_MIX_THREADS), a);
+                }
+            } break;
+        case NEMO_KIND_RELU:
+            {
+                const nemo_relu_nodes & m = f.relu;
+                if (!aligned({ m.x, m.out })) {
+                    return nemo_no(name, __LINE__);
+                }
+                ggml_cuda_kernel_launch(nemo_relu, params(ggml_nelements(m.out)/4/NEMO_RELU_THREADS, NEMO_RELU_THREADS), data(m.x), (float *) m.out->data, q8[0], m.s0, m.s1);
+            } break;
+        case NEMO_KIND_LATENT:
+            {
+                const nemo_latent_nodes & m = f.latent;
+                if (!aligned({ m.y[0], m.y[1], m.gamma, m.out })) {
+                    return nemo_no(name, __LINE__);
+                }
+                ggml_cuda_kernel_launch(nemo_latent, params(f.n_tokens, NEMO_LATENT_THREADS), data(m.y[0]), data(m.y[1]), data(m.gamma), (float *) m.out->data, q8[0], m.eps);
+            } break;
+    }
+    for (int k = 0; k < f.n_out; ++k) {
+        if (q8[k] != nullptr) {
+            ggml_cuda_q8_written(ctx, f.out[k], scratch[k], padded);
+        }
+    }
+
+    static std::atomic<int> n_kernels[4];
+    if (n_kernels[f.kind]++ == 0) {
+        static const char * const names[4] = { "recurrent layer", "residual streams", "activation", "sum of the routed experts" };
+        GGML_LOG_INFO("nemo: the %s is fused, first %s, %d tokens\n", names[f.kind], name, (int) f.n_tokens);
+    }
+    return f.end - i;
+}
