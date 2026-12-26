@@ -50,6 +50,22 @@ int main() {
         GGML_ASSERT(rows == expected);
     }
 
+    {
+        llama_kv_cells cells;
+        cells.resize(64);
+        for (uint32_t i = 0; i < 40; ++i) {
+            cells.pos_set(i, 3 + 2*i);
+            cells.seq_add(i, 0);
+        }
+        GGML_ASSERT(cells.pos_grows(0) && cells.pos_grows(1) && cells.pos_grows(40));
+
+        // the same position as cell 19
+        cells.rm(20);
+        cells.pos_set(20, 41);
+        cells.seq_add(20, 0);
+        GGML_ASSERT(cells.pos_grows(20) && !cells.pos_grows(21) && !cells.pos_grows(40));
+    }
+
     llama_backend_init();
 
     {

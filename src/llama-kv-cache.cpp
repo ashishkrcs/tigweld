@@ -2055,15 +2055,8 @@ bool llama_kv_cache::can_use_mask_lens(const llama_ubatch & ubatch, bool reserve
     const auto & cells = v_cells[0];
 
     const uint32_t n = cells.used_max_p1();
-    llama_pos prev = -1;
-    for (uint32_t i = 0; i < n; ++i) {
-        if (cells.is_empty(i) || cells.pos_get(i) <= prev || !cells.seq_has(i, seq_id)) {
-            return false;
-        }
-        prev = cells.pos_get(i);
-    }
 
-    return true;
+    return cells.get_used() == n && cells.seq_n_cells(seq_id) == n && cells.pos_grows(n);
 }
 
 void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const {
