@@ -4707,8 +4707,11 @@ private:
 
 class llama_io_write_host : public llama_io_write_i {
 public:
+    // copy: optional, copies the data of one tensor, else all of them are copied at the end
+    using copy_fn = std::function<void(const ggml_tensor *, void *, size_t, size_t)>;
+
     llama_io_write_host(
-            uint8_t * p, size_t len) : ptr(p), base_ptr(p), buf_size(len) {}
+            uint8_t * p, size_t len, copy_fn copy = nullptr) : ptr(p), base_ptr(p), buf_size(len), copy(std::move(copy)) {}
 
     ~llama_io_write_host() {
         if (winfos.empty()) {
@@ -4750,8 +4753,12 @@ public:
             throw std::runtime_error("unexpectedly reached end of buffer");
         }
 
-        // save the write for later during destruction
-        winfos.push_back({tensor, (size_t) (ptr - base_ptr), size, offset});
+        if (copy) {
+            copy(tensor, ptr, offset, size);
+        } else {
+            // save the write for later during destruction
+            winfos.push_back({tensor, (size_t) (ptr - base_ptr), size, offset});
+        }
 
         ptr += size;
         size_written += size;
@@ -4767,6 +4774,7 @@ private:
     uint8_t * base_ptr;
     size_t buf_size = 0;
     size_t size_written = 0;
+    copy_fn copy;
 
     struct write_info {
         ggml_tensor * tensor;
@@ -5268,6 +5276,19 @@ size_t llama_context::state_seq_get_data(llama_seq_id seq_id, uint8_t * dst, siz
     std::unique_ptr<llama_io_write_i> io;
     if (flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) {
         io = std::make_unique<llama_io_write_device>(dst, size, mem_storage[seq_id]);
+    } else if (flags & LLAMA_STATE_SEQ_FLAGS_ASYNC) {
+        io = std::make_unique<llama_io_write_host>(dst, size, [this](const ggml_tensor * t, void * data, size_t offset, size_t n) {
+            const ggml_backend_buffer_t buf = t->view_src ? t->view_src->buffer : t->buffer;
+            for (ggml_backend_t backend : backend_ptrs) {
+                if (!ggml_backend_buffer_is_host(buf) && ggml_backend_supports_buft(backend, ggml_backend_buffer_get_type(buf))) {
+                    ggml_backend_tensor_get_async(backend, t, data, offset, n);
+                    state_backends.insert(backend);
+                    return;
+                }
+            }
+            synchronize();
+            ggml_backend_tensor_get(t, data, offset, n);
+        });
     } else {
         io = std::make_unique<llama_io_write_host>(dst, size);
     }
@@ -5276,11 +5297,34 @@ size_t llama_context::state_seq_get_data(llama_seq_id seq_id, uint8_t * dst, siz
         io->write(&io_magic, sizeof(io_magic));
         io->write(&seq_id, sizeof(seq_id));
 
-        return state_seq_write_data(*io, seq_id, flags);
+        const size_t res = state_seq_write_data(*io, seq_id, flags);
+
+        for (ggml_backend_t backend : state_backends) {
+            auto & event = state_events[backend];
+            if (!event) {
+                event.reset(ggml_backend_event_new(ggml_backend_get_device(backend)));
+            }
+            if (event) {
+                ggml_backend_event_record(event.get(), backend);
+            } else {
+                ggml_backend_synchronize(backend);
+            }
+        }
+        return res;
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: error saving state: %s\n", __func__, err.what());
+        synchronize();
         return 0;
     }
+}
+
+void llama_context::state_seq_wait() {
+    for (ggml_backend_t backend : state_backends) {
+        if (auto & event = state_events[backend]) {
+            ggml_backend_event_synchronize(event.get());
+        }
+    }
+    state_backends.clear();
 }
 
 size_t llama_context::state_seq_set_data(llama_seq_id seq_id, const uint8_t * src, size_t size, llama_state_seq_flags flags) {
@@ -6486,10 +6530,18 @@ size_t llama_state_seq_get_size_ext(llama_context * ctx, llama_seq_id seq_id, ll
 }
 
 size_t llama_state_seq_get_data_ext(llama_context * ctx, uint8_t * dst, size_t size, llama_seq_id seq_id, llama_state_seq_flags flags) {
-    ctx->synchronize();
+    ctx->state_seq_wait();
+    if ((flags & LLAMA_STATE_SEQ_FLAGS_ASYNC) == 0) {
+        ctx->synchronize();
+    }
 
     return ctx->state_seq_get_data(seq_id, dst, size, flags);
 }
+
+void llama_state_seq_wait(llama_context * ctx) {
+    ctx->state_seq_wait();
+}
+
 size_t llama_state_seq_set_data_ext(llama_context * ctx, const uint8_t * src, size_t size, llama_seq_id seq_id, llama_state_seq_flags flags) {
     ctx->synchronize();
 

@@ -262,6 +262,18 @@ struct ggml_backend_cuda_context {
     std::unique_ptr<ggml_cuda_stream_context> concurrent_stream_context;
     std::unique_ptr<ggml_cuda_internal_async> internal_async;
 
+    // see ggml_backend_cuda_wait_weight
+    const void * wait_weight = nullptr;
+    cudaEvent_t  wait_event  = nullptr;
+
+    // called before the first kernel that reads w
+    void weight_wait(const ggml_tensor * w) {
+        if (wait_weight != nullptr && w->data == wait_weight) {
+            CUDA_CHECK(cudaStreamWaitEvent(stream(), wait_event, 0));
+            wait_weight = nullptr;
+        }
+    }
+
     ~ggml_backend_cuda_context();
 
     cudaStream_t stream(int device, int stream) {

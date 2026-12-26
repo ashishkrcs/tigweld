@@ -420,7 +420,14 @@ struct moe_cache_lru {
             // the hits keep their slots
             n_c = std::max(n_c, misses.size() - std::min(misses.size(), n_active - n_hit));
         }
-        if (n_c > 0) {
+        if (n_c > 0 && cost != nullptr) {
+            // in the order of their tokens, a pool has no zero slots
+            for (size_t i = 0; i < n_c; ++i) {
+                slots[misses[i]] = n_slots;
+                cpu.push_back({ misses[i], n_slots });
+            }
+            misses.erase(misses.begin(), misses.begin() + n_c);
+        } else if (n_c > 0) {
             std::sort(misses.begin(), misses.end(), [&](int32_t a, int32_t b) {
                 const float crf_a = crf[make_key(il, a)];
                 const float crf_b = crf[make_key(il, b)];
@@ -1333,6 +1340,14 @@ struct llama_moe_cache::impl {
         std::vector<std::vector<uint64_t>> batch; // [n_group][n_slots] the batch that wrote the slot
         ggml_backend_event_ptr events[n_events];  // of the last batches, the older ones are done
     } late;
+
+    // TIGWELD_SPLIT_FILL=1: in the ubatches of TIGWELD_MID_BATCH the experts are uploaded on the second stream, gate and up first
+    // the device computes gate and up while the down weights are on their way
+    struct {
+        ggml_backend_event_ptr gate_up;
+        ggml_backend_event_ptr down;
+        void (*wait_weight)(ggml_backend_t, const ggml_tensor *, ggml_backend_event_t) = nullptr;
+    } split_fill;
 
     // TIGWELD_L3_READ: the predicted experts that are not cached are read into the L3 cache while the device computes the next layer up to its experts
     // the members are used by a thread of the host sum until the job is done
@@ -2365,6 +2380,13 @@ struct llama_moe_cache::impl {
         }
         if (const char * env = getenv("TIGWELD_MOE_CACHE_NEXT_N")) {
             ahead.budget = std::max(0, std::min(32, atoi(env)));
+        }
+        if (const char * env = getenv("TIGWELD_SPLIT_FILL"); env != nullptr && atoi(env) != 0) {
+            split_fill.gate_up.reset(ggml_backend_event_new(dev));
+            split_fill.down.reset(ggml_backend_event_new(dev));
+            if (split_fill.gate_up && split_fill.down) {
+                split_fill.wait_weight = (decltype(split_fill.wait_weight)) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "ggml_backend_wait_weight");
+            }
         }
         if (const char * env = getenv("TIGWELD_LATE_FILL")) {
             late.enabled = atoi(env) != 0;
@@ -4229,7 +4251,9 @@ struct llama_moe_cache::impl {
         const int64_t n_max = groups[l.ig].stride > 0 ? max_lookup() : max_batch;
         // TIGWELD_SMALL_POOL=1: a pool with fewer own slots than the ubatch can select experts is used too, the CPU computes the misses that do not fit
         static const bool small_pool = getenv("TIGWELD_SMALL_POOL") && atoi(getenv("TIGWELD_SMALL_POOL")) != 0;
-        const bool rest_on_cpu = small_pool && cpu_part && groups[l.ig].stride > 0 && n_tokens <= max_batch;
+        // TIGWELD_SMALL_POOL=2: also for the ubatches of TIGWELD_MID_BATCH
+        static const bool small_mid  = getenv("TIGWELD_SMALL_POOL") && atoi(getenv("TIGWELD_SMALL_POOL")) >= 2;
+        const bool rest_on_cpu = small_pool && cpu_part && groups[l.ig].stride > 0 && n_tokens <= (small_mid ? max_lookup() : max_batch);
         if ((n_tokens == 0 && host) || n_tokens > n_max || (std::min(n_tokens*n_expert_used, l.slot_map->ne[1]) > groups[l.ig].n_fixed && !rest_on_cpu)) {
             return nullptr;
         }
@@ -4538,6 +4562,26 @@ struct llama_moe_cache::impl {
         }
     }
 
+    // the median over the layers
+    size_t typical_expert_size() {
+        if (expert_size_mid == 0) {
+            std::vector<size_t> sizes;
+            for (const layer & l : layers) {
+                size_t size = 0;
+                for (const ggml_tensor * w : l.experts) {
+                    size += w->nb[2];
+                }
+                if (size > 0) {
+                    sizes.push_back(size);
+                }
+            }
+            std::nth_element(sizes.begin(), sizes.begin() + sizes.size()/2, sizes.end());
+            expert_size_mid = sizes[sizes.size()/2];
+        }
+        return expert_size_mid;
+    }
+    size_t expert_size_mid = 0;
+
     // plans the slots of the selected experts, returns the number of hits
     size_t plan_selected(const graph_lookup & k, bool has_cpu) {
         layer & l = layers[k.il];
@@ -4552,7 +4596,19 @@ struct llama_moe_cache::impl {
         };
         size_t n_hit = 0;
         const int32_t pil = l.phys_il >= 0 ? l.phys_il : k.il;
-        const moe_cache_lru::costs * cost = has_cpu && g.stride > 0 && k.n_tokens > max_batch ? &mid_costs() : nullptr;
+        const moe_cache_lru::costs * cost = nullptr;
+        moe_cache_lru::costs cost_layer;
+        if (has_cpu && g.stride > 0 && k.n_tokens > max_batch) {
+            cost_layer = mid_costs(); // for experts of the size that most layers have
+            size_t size = 0;
+            for (const ggml_tensor * w : l.experts) {
+                size += w->nb[2];
+            }
+            const float scale = size/(float) typical_expert_size();
+            cost_layer.upload *= scale;
+            cost_layer.read   *= scale;
+            cost = &cost_layer;
+        }
         if (!g.lru.plan(pil, ids.data(), ids.size(), k.n_tokens, k.n_used, n_zero, n_cpu, has_cpu && g.stride > 0, cost, fills, cpu, n_hit)) {
             GGML_ABORT("the MoE cache is too small for the experts selected in layer %d", k.il);
         }
@@ -4793,7 +4849,32 @@ struct llama_moe_cache::impl {
 
         // upload the missing experts, consecutive experts going to consecutive slots are uploaded together
         size_t bytes = 0;
-        for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+        const bool split = split_fill.wait_weight != nullptr && has_cpu && l.host_sum && g.stride > 0 && n_tokens > max_batch && !reader && !fills.empty() && l.experts.size() == 3;
+        if (split) {
+            // the slots are free: the ids of this layer are here, so the device is done with the layers before
+            ggml_tensor * down = nullptr;
+            for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+                const ggml_tensor * w = l.experts[ip];
+                if (w->data == l.host[2].data) {
+                    down = l.cached[ip];
+                    continue;
+                }
+                for (const auto & f : fills) {
+                    ggml_backend_tensor_set_async(ahead.backend.get(), l.cached[ip], (const uint8_t *) w->data + f.expert*w->nb[2], g.pos[f.slot]*g.stride, w->nb[2]);
+                }
+                bytes += fills.size()*w->nb[2];
+            }
+            GGML_ASSERT(down != nullptr);
+            ggml_backend_event_record(split_fill.gate_up.get(), ahead.backend.get());
+            for (const auto & f : fills) {
+                ggml_backend_tensor_set_async(ahead.backend.get(), down, (const uint8_t *) l.host[2].data + f.expert*l.host[2].nb[2], g.pos[f.slot]*g.stride, l.host[2].nb[2]);
+            }
+            bytes += fills.size()*l.host[2].nb[2];
+            ggml_backend_event_record(split_fill.down.get(), ahead.backend.get());
+            ggml_backend_event_wait(backend, split_fill.gate_up.get());
+            split_fill.wait_weight(backend, down, split_fill.down.get());
+        }
+        for (size_t ip = 0; ip < l.experts.size() && !split; ++ip) {
             const ggml_tensor * w    = l.experts[ip];
             if (g.stride > 0) {
                 for (const auto & f : fills) {

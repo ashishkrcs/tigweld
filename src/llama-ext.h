@@ -170,6 +170,12 @@ LLAMA_API uint64_t llama_state_seq_compat_id(const llama_context * ctx);
 // a state without the rows of K and V, for a sequence whose rows leave or come back with the functions below
 #define LLAMA_STATE_SEQ_FLAGS_NO_ROWS 4
 
+// for getting a state: the device copies the tensor data after the work that it has, dst must not be read or freed before llama_state_seq_wait()
+// the next decode can start before that, it does not change the copy
+#define LLAMA_STATE_SEQ_FLAGS_ASYNC 8
+
+LLAMA_API void llama_state_seq_wait(struct llama_context * ctx);
+
 // TIGWELD_KV_SLOTS: K and V of a long sequence are in host memory, they can leave the context and come back without a copy
 struct llama_parked_rows;
 

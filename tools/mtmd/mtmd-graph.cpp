@@ -41,7 +41,7 @@ mtmd_graph::mtmd_graph(mtmd_subcontext * ctx, const mtmd_image_f32 & img) :
     ctx0_ptr.reset(ggml_init(params));
     ctx0 = ctx0_ptr.get();
     gf = ggml_new_graph_custom(ctx0, ctx->max_nodes, false);
-    weights_held = !ctx->held.empty();
+    weights_held = ctx->plan_held || !ctx->held.empty();
 }
 
 mtmd_graph::mtmd_graph(const mtmd_graph & parent) :

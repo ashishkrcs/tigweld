@@ -2942,31 +2942,52 @@ struct common_pinned_pool {
         }
     }
 
-    void * alloc(size_t size) {
-        std::lock_guard<std::mutex> lock(mutex);
-
+    // a free block for this size, a new one if there is none
+    block * find(size_t size) {
         block * best = nullptr;
         for (auto & cur : blocks) {
             if (!cur.used && cur.size >= size && cur.size <= size + size/4 && (best == nullptr || cur.size < best->size)) {
                 best = &cur;
             }
         }
-        if (best == nullptr) {
-            while (total + size > total_max && drop_free()) {
-            }
-            if (total + size > total_max) {
-                return nullptr;
-            }
-            ggml_backend_buffer_t buf = ggml_backend_buft_alloc_buffer(buft, size);
-            if (buf == nullptr) {
-                return nullptr;
-            }
-            blocks.push_back({ buf, ggml_backend_buffer_get_base(buf), size, false });
-            total += size;
-            best = &blocks.back();
+        if (best != nullptr) {
+            return best;
         }
-        best->used = true;
-        return best->base;
+        while (total + size > total_max && drop_free()) {
+        }
+        if (total + size > total_max) {
+            return nullptr;
+        }
+        ggml_backend_buffer_t buf = ggml_backend_buft_alloc_buffer(buft, size);
+        if (buf == nullptr) {
+            return nullptr;
+        }
+        blocks.push_back({ buf, ggml_backend_buffer_get_base(buf), size, false });
+        total += size;
+        return &blocks.back();
+    }
+
+    void * alloc(size_t size) {
+        std::lock_guard<std::mutex> lock(mutex);
+
+        block * cur = find(size);
+        if (cur == nullptr) {
+            return nullptr;
+        }
+        cur->used = true;
+        return cur->base;
+    }
+
+    bool reserve(size_t size) {
+        std::lock_guard<std::mutex> lock(mutex);
+
+        return find(size) != nullptr;
+    }
+
+    bool owns(const void * ptr) {
+        std::lock_guard<std::mutex> lock(mutex);
+
+        return std::any_of(blocks.begin(), blocks.end(), [&](const block & cur) { return cur.base == ptr; });
     }
 
     // the oldest free block goes, its size may no longer be in use
@@ -3004,8 +3025,10 @@ struct common_pinned_pool {
     }
 };
 
+static thread_local bool common_pinned_off = false;
+
 void * common_pinned_alloc(size_t size) {
-    if (size < common_pinned_pool::min_size || size > common_pinned_pool::max_size) {
+    if (common_pinned_off || size < common_pinned_pool::min_size || size > common_pinned_pool::max_size) {
         return nullptr;
     }
     auto & pool = common_pinned_pool::get();
@@ -3018,6 +3041,29 @@ bool common_pinned_free(void * ptr, size_t size) {
     }
     auto & pool = common_pinned_pool::get();
     return pool.buft && pool.free(ptr);
+}
+
+bool common_pinned_reserve(size_t size) {
+    if (size < common_pinned_pool::min_size || size > common_pinned_pool::max_size) {
+        return true;
+    }
+    auto & pool = common_pinned_pool::get();
+    return pool.buft == nullptr || pool.reserve(size);
+}
+
+bool common_pinned_owns(const void * ptr) {
+    auto & pool = common_pinned_pool::get();
+    return pool.buft != nullptr && pool.owns(ptr);
+}
+
+common_state_data common_state_data_unpin(const common_state_data & data) {
+    common_pinned_off = true;
+    common_state_data res(data.size());
+    common_pinned_off = false;
+    if (!data.empty()) {
+        memcpy(res.data(), data.data(), data.size());
+    }
+    return res;
 }
 
 size_t common_prompt_checkpoint::size() const {

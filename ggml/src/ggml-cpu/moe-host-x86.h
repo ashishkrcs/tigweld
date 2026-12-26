@@ -1,8 +1,8 @@
 #pragma once
 
-// rows of Q2_K and Q3_K weights times a few input rows, for moe-host.cpp
+// rows of Q2_0, Q2_K, Q3_K, Q4_K and Q5_K weights times a few input rows, for moe-host.cpp
 // one decode of a weight row for all input rows, and few multiplies: Zen 2 has one pipe for them, but two for shuffles and three for adds
-// the sums are exact integers, as in ggml_vec_dot_q2_K_q8_K and ggml_vec_dot_q3_K_q8_K, only the rounding of the last float sum differs
+// the sums are exact integers, as in ggml_vec_dot_q2_K_q8_K and the others, only the rounding of the last float sum differs
 
 #if defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
 #define GGML_MOE_HOST_FAST
@@ -24,6 +24,14 @@ struct alignas(32) block_x {
     float   d;
     float   pad[7];
 };
+
+// the same place with the values of 8 block_q8_0, for Q2_0: every 4th value of 128, the blocks of d and sum in the order 0 1 4 5 2 3 6 7
+struct alignas(32) block_x0 {
+    int8_t  qs[QK_K];
+    int32_t sum[8];
+    float   d[8];
+};
+static_assert(sizeof(block_x0) <= sizeof(block_x), "block_x0 is too large");
 
 // the sums of 4 neighbours, without the pipe that multiplies
 static inline __m256i sum2(__m256i a, __m256i b) {
@@ -91,6 +99,24 @@ static inline void convert(const float * x, block_x * y, int64_t n) {
         _mm_store_si128((__m128i *) y[i].bsums,       _mm_unpacklo_epi16(even, odd));
         _mm_store_si128((__m128i *) (y[i].bsums + 8), _mm_unpackhi_epi16(even, odd));
         y[i].d = 1/iscale;
+    }
+}
+
+static inline void convert_x0(const float * x, block_x * y, int64_t n) {
+    static const int place[8] = { 0, 1, 4, 5, 2, 3, 6, 7 };
+    for (int64_t i = 0; i < n/QK_K; ++i, x += QK_K) {
+        block_q8_0 q[QK_K/QK8_0];
+        quantize_row_q8_0(x, q, QK_K);
+        block_x0 & o = *(block_x0 *) &y[i];
+        for (int b = 0; b < QK_K/QK8_0; ++b) {
+            int32_t sum = 0;
+            for (int j = 0; j < QK8_0; ++j) {
+                sum += q[b].qs[j];
+                o.qs[(b/4)*128 + (j%4)*32 + (b%4)*8 + j/4] = q[b].qs[j];
+            }
+            o.sum[place[b]] = sum;
+            o.d[place[b]]   = _cvtsh_ss(q[b].d);
+        }
     }
 }
 
@@ -204,6 +230,110 @@ struct q2_block {
     }
 };
 
+// Q4_K and Q5_K: 8 blocks of 32 values
+template <typename T>
+struct q45_block {
+    typedef T type;
+
+    __m256i s0, s1; // scales
+    __m256i mins;
+    __m256i u[8];
+    float   d, dmin;
+
+    static inline void values(const block_q4_K & w, __m256i * u) {
+        const __m256i mf = _mm256_set1_epi8(15);
+        for (int k = 0; k < 4; ++k) {
+            const __m256i q = _mm256_loadu_si256((const __m256i *) (w.qs + 32*k));
+            u[2*k]     = field(q, 0, mf);
+            u[2*k + 1] = field(q, 4, mf);
+        }
+    }
+
+    static inline void values(const block_q5_K & w, __m256i * u) {
+        const __m256i mf = _mm256_set1_epi8(15);
+        // the high bits by tables, as in q3_block
+        const __m256i l[4] = {
+            _mm256_broadcastsi128_si256(_mm_setr_epi8(0, 16, 0, 16, 0, 16, 0, 16, 0, 16, 0, 16, 0, 16, 0, 16)),
+            _mm256_broadcastsi128_si256(_mm_setr_epi8(0, 0, 16, 16, 0, 0, 16, 16, 0, 0, 16, 16, 0, 0, 16, 16)),
+            _mm256_broadcastsi128_si256(_mm_setr_epi8(0, 0, 0, 0, 16, 16, 16, 16, 0, 0, 0, 0, 16, 16, 16, 16)),
+            _mm256_broadcastsi128_si256(_mm_setr_epi8(0, 0, 0, 0, 0, 0, 0, 0, 16, 16, 16, 16, 16, 16, 16, 16)),
+        };
+        const __m256i h    = _mm256_loadu_si256((const __m256i *) w.qh);
+        const __m256i h2[] = { field(h, 0, mf), field(h, 4, mf) };
+        for (int k = 0; k < 4; ++k) {
+            const __m256i q = _mm256_loadu_si256((const __m256i *) (w.qs + 32*k));
+            u[2*k]     = _mm256_or_si256(field(q, 0, mf), _mm256_shuffle_epi8(l[2*(k & 1)],     h2[k >> 1]));
+            u[2*k + 1] = _mm256_or_si256(field(q, 4, mf), _mm256_shuffle_epi8(l[2*(k & 1) + 1], h2[k >> 1]));
+        }
+    }
+
+    inline __attribute__((always_inline)) void decode(const T & w) {
+        // 6 bits per scale and min: 4 scales, 4 mins, the low 4 bits of the others
+        uint32_t a[3];
+        memcpy(a, w.scales, sizeof(a));
+        const __m128i sm = _mm_setr_epi32(
+            a[0] & 0x3f3f3f3f, (a[2]        & 0x0f0f0f0f) | ((a[0] >> 2) & 0x30303030),
+            a[1] & 0x3f3f3f3f, ((a[2] >> 4) & 0x0f0f0f0f) | ((a[1] >> 2) & 0x30303030));
+        const __m256i sc = _mm256_broadcastsi128_si256(sm);
+        const __m256i o  = _mm256_broadcastsi128_si256(_mm_setr_epi8(0, -1, 0, -1, 1, -1, 1, -1, 2, -1, 2, -1, 3, -1, 3, -1));
+        const __m256i o4 = _mm256_broadcastsi128_si256(_mm_setr_epi8(4, -1, 4, -1, 5, -1, 5, -1, 6, -1, 6, -1, 7, -1, 7, -1));
+        s0 = _mm256_shuffle_epi8(sc, o);
+        s1 = _mm256_shuffle_epi8(sc, o4);
+        const __m128i mn = _mm_unpackhi_epi8(sm, sm);
+        mins = _mm256_cvtepu8_epi16(mn);
+        d    = _cvtsh_ss(w.d);
+        dmin = _cvtsh_ss(w.dmin);
+        values(w, u);
+    }
+
+    inline __attribute__((always_inline)) __m256 add(__m256 acc, const block_x & x) const {
+        const __m256i * v = (const __m256i *) x.qs;
+        // sums of 8 products: at most 8*31*127, that fits
+        const __m256i t0 = sum4(_mm256_maddubs_epi16(u[0], v[0]), _mm256_maddubs_epi16(u[1], v[1]), _mm256_maddubs_epi16(u[2], v[2]), _mm256_maddubs_epi16(u[3], v[3]));
+        const __m256i t1 = sum4(_mm256_maddubs_epi16(u[4], v[4]), _mm256_maddubs_epi16(u[5], v[5]), _mm256_maddubs_epi16(u[6], v[6]), _mm256_maddubs_epi16(u[7], v[7]));
+        const __m256i t  = _mm256_add_epi32(_mm256_madd_epi16(t0, s0), _mm256_madd_epi16(t1, s1));
+        const __m256i m  = _mm256_madd_epi16(mins, *(const __m256i *) x.bsums);
+        acc = _mm256_fmadd_ps (_mm256_set1_ps(d*x.d),    _mm256_cvtepi32_ps(t), acc);
+        return _mm256_fnmadd_ps(_mm256_set1_ps(dmin*x.d), _mm256_cvtepi32_ps(m), acc);
+    }
+};
+
+// 4 block_q2_0
+struct q2_0_block {
+    struct type { block_q2_0 b[QK_K/QK2_0]; };
+
+    __m256i u[8]; // values + 1
+    __m256  d;
+
+    inline __attribute__((always_inline)) void decode(const type & w) {
+        const __m256i m3 = _mm256_set1_epi8(3);
+        for (int h = 0; h < 2; ++h) {
+            const __m256i q = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_loadu_si128((const __m128i *) w.b[2*h].qs)), _mm_loadu_si128((const __m128i *) w.b[2*h + 1].qs), 1);
+            u[4*h]     = field(q, 0, m3);
+            u[4*h + 1] = field(q, 2, m3);
+            u[4*h + 2] = field(q, 4, m3);
+            u[4*h + 3] = field(q, 6, m3);
+        }
+        const __m128 d4 = _mm_cvtph_ps(_mm_setr_epi16(w.b[0].d, w.b[2].d, w.b[1].d, w.b[3].d, 0, 0, 0, 0));
+        d = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_unpacklo_ps(d4, d4)), _mm_unpackhi_ps(d4, d4), 1);
+    }
+
+    static inline __m256i sum(const __m256i * u, const __m256i * v) {
+        const __m256i a = _mm256_add_epi16(_mm256_maddubs_epi16(u[0], v[0]), _mm256_maddubs_epi16(u[1], v[1]));
+        const __m256i b = _mm256_add_epi16(_mm256_maddubs_epi16(u[2], v[2]), _mm256_maddubs_epi16(u[3], v[3]));
+        return _mm256_madd_epi16(_mm256_add_epi16(a, b), _mm256_set1_epi16(1));
+    }
+
+    inline __attribute__((always_inline)) __m256 add(__m256 acc, const block_x & x) const {
+        const block_x0 & x0 = (const block_x0 &) x;
+        const __m256i * v = (const __m256i *) x0.qs;
+        const __m256 a = _mm256_castsi256_ps(sum(u,     v));
+        const __m256 b = _mm256_castsi256_ps(sum(u + 4, v + 4));
+        const __m256i t = _mm256_add_epi32(_mm256_castps_si256(_mm256_shuffle_ps(a, b, _MM_SHUFFLE(2, 0, 2, 0))), _mm256_castps_si256(_mm256_shuffle_ps(a, b, _MM_SHUFFLE(3, 1, 3, 1))));
+        return _mm256_fmadd_ps(_mm256_mul_ps(d, _mm256_load_ps(x0.d)), _mm256_cvtepi32_ps(_mm256_sub_epi32(t, *(const __m256i *) x0.sum)), acc);
+    }
+};
+
 // n_rows rows of weights times NR input rows: out[r][i]
 template <typename B, int NR>
 static void rows_n(int64_t n, const char * w, int64_t n_rows, const block_x * const * x, float * const * out) {
@@ -229,10 +359,14 @@ static void rows_n(int64_t n, const char * w, int64_t n_rows, const block_x * co
 
 template <typename B>
 static void rows_b(int64_t n, const char * w, int64_t n_rows, int nr, const block_x * const * x, float * const * out) {
-    for (; nr >= 4; nr -= 4, x += 4, out += 4) {
-        rows_n<B, 4>(n, w, n_rows, x, out);
+    for (; nr >= 8; nr -= 8, x += 8, out += 8) {
+        rows_n<B, 8>(n, w, n_rows, x, out);
     }
     switch (nr) {
+        case 7: rows_n<B, 7>(n, w, n_rows, x, out); break;
+        case 6: rows_n<B, 6>(n, w, n_rows, x, out); break;
+        case 5: rows_n<B, 5>(n, w, n_rows, x, out); break;
+        case 4: rows_n<B, 4>(n, w, n_rows, x, out); break;
         case 3: rows_n<B, 3>(n, w, n_rows, x, out); break;
         case 2: rows_n<B, 2>(n, w, n_rows, x, out); break;
         case 1: rows_n<B, 1>(n, w, n_rows, x, out); break;
@@ -244,10 +378,20 @@ typedef void (*rows_fn)(int64_t n, const char * w, int64_t n_rows, int nr, const
 
 static inline rows_fn get_rows(ggml_type type) {
     switch (type) {
+        case GGML_TYPE_Q2_0: return rows_b<q2_0_block>;
         case GGML_TYPE_Q2_K: return rows_b<q2_block>;
         case GGML_TYPE_Q3_K: return rows_b<q3_block>;
+        case GGML_TYPE_Q4_K: return rows_b<q45_block<block_q4_K>>;
+        case GGML_TYPE_Q5_K: return rows_b<q45_block<block_q5_K>>;
         default:             return nullptr;
     }
+}
+
+typedef void (*convert_fn)(const float * x, block_x * y, int64_t n);
+
+// the input rows for weights of this type
+static inline convert_fn get_convert(ggml_type type) {
+    return type == GGML_TYPE_Q2_0 ? convert_x0 : convert;
 }
 
 } // namespace moe_x86

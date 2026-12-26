@@ -3257,6 +3257,16 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     ggml_cuda_weight_ring_end(cgraph->nodes[j], cuda_ctx->stream());
                 }
 
+                if (cuda_ctx->wait_weight != nullptr) {
+                    for (int j = i; j <= i + nodes_to_skip; ++j) {
+                        if (cgraph->nodes[j]->op == GGML_OP_MUL_MAT_ID && cgraph->nodes[j]->src[0]->data == cuda_ctx->wait_weight) {
+                            GGML_ASSERT(nodes_to_skip == 0 && "a fusion has to wait for its weights");
+                            cuda_ctx->weight_wait(cgraph->nodes[j]->src[0]);
+                            break;
+                        }
+                    }
+                }
+
                 if (nodes_to_skip != 0) {
 #ifdef GGML_CUDA_DEBUG
                     const int last_fused = i + nodes_to_skip;
@@ -3949,6 +3959,16 @@ static const ggml_backend_i ggml_backend_cuda_interface = {
 static ggml_guid_t ggml_backend_cuda_guid() {
     static ggml_guid guid = { 0x2c, 0xdd, 0xe8, 0x1c, 0x65, 0xb3, 0x65, 0x73, 0x6a, 0x12, 0x88, 0x61, 0x1c, 0xc9, 0xdc, 0x25 };
     return &guid;
+}
+
+// the first MUL_MAT_ID that reads the weight w waits for the event, the nodes before it do not. Only one weight at a time
+static void ggml_backend_cuda_wait_weight(ggml_backend_t backend, const ggml_tensor * w, ggml_backend_event_t event) {
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    if (cuda_ctx->wait_weight != nullptr) {
+        CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx->stream(), cuda_ctx->wait_event, 0));
+    }
+    cuda_ctx->wait_weight = w->data;
+    cuda_ctx->wait_event  = (cudaEvent_t) event->context;
 }
 
 bool ggml_backend_is_cuda(ggml_backend_t backend) {
@@ -5016,6 +5036,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_cuda_ring_i") == 0) {
         return (void *) ggml_cuda_weight_ring_interface();
+    }
+    if (strcmp(name, "ggml_backend_wait_weight") == 0) {
+        return (void *)ggml_backend_cuda_wait_weight;
     }
     if (strcmp(name, "ggml_backend_cuda_host_call_waiting") == 0) {
         return (void *)ggml_backend_cuda_host_call_waiting;

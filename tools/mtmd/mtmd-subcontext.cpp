@@ -884,8 +884,17 @@ bool mtmd_subcontext::encode_batch(int n_threads, const mtmd_image_f32_batch * i
         need += plan() + weight_max;
         // the first query is from before the plan, which can make a stream
         ggml_backend_dev_memory(dev, &free, &total);
-        if (mtmd_weights_hold() && held.empty() && free >= need + held_size() && hold_weights()) {
-            need = reserve + plan() + weight_max;
+        if (mtmd_weights_hold() && held.empty() && free >= need + held_size()) {
+            plan_held = true; // the graph has larger parts then
+            const size_t need_held = reserve + plan() + weight_max;
+            plan_held = false;
+            if (free >= need_held + held_size() && hold_weights()) {
+                need = need_held;
+                ggml_backend_dev_memory(dev, &free, &total);
+            }
+        }
+        if (free < need && !held.empty()) {
+            backends.release_device(); // the compute buffer of the last image
             ggml_backend_dev_memory(dev, &free, &total);
         }
         if (free < need && !held.empty()) {

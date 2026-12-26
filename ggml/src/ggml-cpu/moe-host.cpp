@@ -651,6 +651,7 @@ struct moe_few {
     int32_t first[moe_order::max_experts + 1];  // the first pair of each expert of the order
     int32_t n_rows[moe_order::max_experts];
     moe_x86::rows_fn fn_in, fn_out;
+    moe_x86::convert_fn to_mid;
 
     // units [u0, u1) of the L3 cache d before unit end
     bool take(int d, int end, int & u0, int & u1) {
@@ -692,7 +693,7 @@ struct moe_few {
                 for (int p = first[k]; p < first[k] + nr; ++p) {
                     float * g = &st.gate[p*n_ff];
                     ggml_vec_swiglu_f32(n_ff, g, g, &st.up[p*n_ff]);
-                    moe_x86::convert(g, mid + p*(n_ff/QK_K), n_ff);
+                    to_mid(g, mid + p*(n_ff/QK_K), n_ff);
                 }
                 st.ready[k].store(1, std::memory_order_release);
             }
@@ -873,6 +874,8 @@ void ggml_cpu_moe_experts(ggml_tensor * dst, int ith, int nth, void * userdata) 
     const auto fn_in  = st.fast > 0 && gate->type == up->type ? moe_x86::get_rows(gate->type) : nullptr;
     const auto fn_out = fn_in ? moe_x86::get_rows(down->type) : nullptr;
     fast = fn_out != nullptr;
+    const auto fast_x   = moe_x86::get_convert(gate->type);
+    const auto fast_mid = moe_x86::get_convert(down->type);
     const auto * xf   = (const moe_x86::block_x *) xq;
     auto       * midf = (moe_x86::block_x *) midq;
 #endif
@@ -881,7 +884,7 @@ void ggml_cpu_moe_experts(ggml_tensor * dst, int ith, int nth, void * userdata) 
         const float * xt = (const float *) ((const char *) x->data + t*n_embd*sizeof(float));
 #if defined(GGML_MOE_HOST_FAST)
         if (fast) {
-            moe_x86::convert(xt, (moe_x86::block_x *) xq + t*(n_embd/QK_K), n_embd);
+            fast_x(xt, (moe_x86::block_x *) xq + t*(n_embd/QK_K), n_embd);
         }
 #endif
         if (!fast) {
@@ -893,7 +896,7 @@ void ggml_cpu_moe_experts(ggml_tensor * dst, int ith, int nth, void * userdata) 
 
 #if defined(GGML_MOE_HOST_FAST)
     if (fast && st.fast == 2 && n_dom > 1 && n_ids <= ggml_cpu_moe_few_pairs && n_exp <= moe_order::max_experts && n_tokens <= moe_few::max_rows) {
-        moe_few f = { st, dst, gate, up, down, pairs, n_pairs, n_dom, nth_dom, xf, midf, {}, {}, {}, fn_in, fn_out };
+        moe_few f = { st, dst, gate, up, down, pairs, n_pairs, n_dom, nth_dom, xf, midf, {}, {}, {}, fn_in, fn_out, fast_mid };
         // the order that the readers have, else the order of the experts
         const moe_order & o = st.reader->order;
         bool same = st.reader->ordered && o.n == n_exp && o.w[0].data == gate->data;
@@ -958,7 +961,7 @@ void ggml_cpu_moe_experts(ggml_tensor * dst, int ith, int nth, void * userdata) 
                     ggml_vec_swiglu_f32(n_ff, g, g, &st.up[p*n_ff]);
 #if defined(GGML_MOE_HOST_FAST)
                     if (fast) {
-                        moe_x86::convert(g, midf + p*(n_ff/QK_K), n_ff);
+                        fast_mid(g, midf + p*(n_ff/QK_K), n_ff);
                         continue;
                     }
 #endif

@@ -1372,6 +1372,10 @@ enum ggml_opt_optimizer_type common_opt_get_optimizer(const char *);
 void * common_pinned_alloc(size_t size);
 bool   common_pinned_free (void * ptr, size_t size);
 
+// makes sure that a block for this size is free. false: that is not possible, the limit is reached
+bool   common_pinned_reserve(size_t size);
+bool   common_pinned_owns(const void * ptr);
+
 // leave default-inserted elements uninitialized; callers must fill them before use
 template <typename T>
 struct common_no_init_allocator : std::allocator<T> {
@@ -1411,6 +1415,9 @@ struct common_no_init_allocator : std::allocator<T> {
 
 // sequence state data, filled by llama_state_seq_get_data_ext()
 using common_state_data = std::vector<uint8_t, common_no_init_allocator<uint8_t>>;
+
+// a copy in memory that is not pinned
+common_state_data common_state_data_unpin(const common_state_data & data);
 
 struct common_prompt_checkpoint {
     int64_t n_tokens;

@@ -16,6 +16,7 @@
 #include <array>
 #include <future>
 #include <map>
+#include <set>
 #include <vector>
 
 struct llama_model;
@@ -197,6 +198,7 @@ struct llama_context {
     size_t state_seq_get_size(llama_seq_id seq_id, llama_state_seq_flags flags);
 
     size_t state_seq_get_data(llama_seq_id seq_id,       uint8_t * dst, size_t size, llama_state_seq_flags flags);
+    void   state_seq_wait();
     size_t state_seq_set_data(llama_seq_id seq_id, const uint8_t * src, size_t size, llama_state_seq_flags flags);
 
     bool state_load_file(
@@ -569,6 +571,10 @@ private:
 
     // pointers and buffer types used for the compute buffer of each backend
     std::vector<ggml_backend_t>             backend_ptrs;
+
+    // copies of LLAMA_STATE_SEQ_FLAGS_ASYNC that may still run
+    std::set<ggml_backend_t>                         state_backends;
+    std::map<ggml_backend_t, ggml_backend_event_ptr> state_events;
     std::vector<ggml_backend_buffer_type_t> backend_buft;
     std::vector<size_t>                     backend_buf_exp_size; // expected buffer sizes
 

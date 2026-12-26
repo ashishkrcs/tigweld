@@ -1006,6 +1006,8 @@ static int pp_try_fuse_moe(ggml_backend_cuda_context & ctx, const ggml_cgraph * 
         return 0;
     }
 
+    ctx.weight_wait(gate->src[0]);
+    ctx.weight_wait(up->src[0]);
     pp_moe_order order(ctx, ids, down->src[0]->ne[2]);
     {
         pp_moe_acts acts(ctx, x, nullptr, order, pp_moe_swap(gate->src[0]));
@@ -1018,6 +1020,7 @@ static int pp_try_fuse_moe(ggml_backend_cuda_context & ctx, const ggml_cgraph * 
         pp_moe_acts acts(ctx, x, nullptr, order, pp_moe_swap(up->src[0]));
         pp_moe_mul(ctx, up->src[0], order, acts, (float *) up->data);
     }
+    ctx.weight_wait(down->src[0]);
     // the result can lie over the gate and up rows, they are read before it is written
     pp_moe_acts acts(ctx, gate, up, order, pp_moe_swap(down->src[0]));
     pp_moe_mul(ctx, down->src[0], order, acts, (float *) down->data);

@@ -232,6 +232,7 @@ struct mtmd_subcontext {
     };
     ggml_backend_buffer_ptr  held_buf;
     std::vector<held_weight> held;
+    bool plan_held = false; // build the graph as if the weights were held
 
     size_t held_size() const; // device memory for all weights
     bool   hold_weights();
