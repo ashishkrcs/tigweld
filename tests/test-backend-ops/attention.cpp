@@ -2127,8 +2127,10 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
     test_cases.emplace_back(new test_flash_attn_ext_large_logits( 64,  64, 16, {4, 1}, 1024, 75, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
     // the other CUDA kernels sum in FP16
     if (getenv("TIGWELD_FATTN_Q4")) {
-        for (int64_t nb : { 1, 2, 3, 4, 5, 8, 75 }) {
-            test_cases.emplace_back(new test_flash_attn_ext_cancel(128, 128, 2, {26, 1}, 8192, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0, {0, 1, 2, 3}, false));
+        for (int64_t nr2 : { 16, 26 }) {
+            for (int64_t nb : { 1, 2, 3, 4, 5, 8, 75 }) {
+                test_cases.emplace_back(new test_flash_attn_ext_cancel(128, 128, 2, {nr2, 1}, 8192, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0, {0, 1, 2, 3}, false));
+            }
         }
     }
     test_cases.emplace_back(new test_flash_attn_ext_large_logits(128, 128,  8, {4, 1}, 1024, 75, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
