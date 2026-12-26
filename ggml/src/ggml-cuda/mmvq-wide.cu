@@ -494,21 +494,59 @@ static __global__ void mul_mat_vec_q_wide_k(
     }
 }
 
-bool ggml_cuda_mul_mat_vec_q_wide_try(
-        const ggml_type type, const void * x, const void * y, float * dst, const int64_t ncols_x, const int64_t nrows, const int64_t ncols,
-        const size_t row_size, const int64_t stride_col_y, const int64_t stride_col_dst, cudaStream_t stream) {
+// columns per pass. The K quants need too many registers with more columns
+static int wide_cols(const ggml_type type) {
+    return type == GGML_TYPE_Q2_K ? 6 : type == GGML_TYPE_Q3_K ? 7 : 8;
+}
+
+// with more columns two passes are slower than the general matrix kernel. 0: no kernel for the type
+static int wide_cols_max(const ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_IQ1_S:
+        case GGML_TYPE_IQ1_M:
+        case GGML_TYPE_IQ2_XS:
+        case GGML_TYPE_IQ2_S:
+            return 16;
+        case GGML_TYPE_IQ2_XXS:
+        case GGML_TYPE_IQ3_XXS:
+        case GGML_TYPE_IQ3_S:
+        case GGML_TYPE_Q2_0:
+            return 12;
+        case GGML_TYPE_Q2_K:
+        case GGML_TYPE_Q3_K:
+            return 8;
+        default:
+            return 0;
+    }
+}
+
+bool ggml_cuda_mul_mat_vec_q_wide_supported(
+        const ggml_type type, const void * x, const int64_t ncols_x, const int64_t nrows, const int64_t ncols) {
     static const bool enabled = [] {
         const char * env = getenv("TIGWELD_MMVQ_WIDE");
         return env != nullptr && atoi(env) != 0;
     }();
-    if (!enabled || ggml_cuda_info().devices[ggml_cuda_get_device()].cc != GGML_CUDA_CC_TURING) {
+    if (!enabled || ncols > wide_cols_max(type) || ggml_cuda_info().devices[ggml_cuda_get_device()].cc != GGML_CUDA_CC_TURING) {
         return false;
     }
     // few rows do not pay for the grid
     const bool k_quant = type == GGML_TYPE_Q2_K || type == GGML_TYPE_Q3_K;
-    if (ncols_x < 4096 || ncols_x % 512 != 0 || ncols > 6 || nrows < (k_quant ? 1024 : 2048) || (uintptr_t) x % 8 != 0) {
+    return ncols_x >= 4096 && ncols_x % 512 == 0 && nrows >= (k_quant ? 1024 : 2048) && (uintptr_t) x % 8 == 0;
+}
+
+bool ggml_cuda_mul_mat_vec_q_wide_try(
+        const ggml_type type, const void * x, const void * y, float * dst, const int64_t ncols_x, const int64_t nrows, const int64_t ncols,
+        const size_t row_size, const int64_t stride_col_y, const int64_t stride_col_dst, cudaStream_t stream) {
+    if (!ggml_cuda_mul_mat_vec_q_wide_supported(type, x, ncols_x, nrows, ncols)) {
         return false;
     }
+    if (ncols > wide_cols(type)) {
+        const int64_t n = (ncols + 1)/2;
+        return ggml_cuda_mul_mat_vec_q_wide_try(type, x, y, dst, ncols_x, nrows, n, row_size, stride_col_y, stride_col_dst, stream) &&
+               ggml_cuda_mul_mat_vec_q_wide_try(type, x, (const block_q8_1 *) y + n*stride_col_y, dst + n*stride_col_dst, ncols_x, nrows, ncols - n,
+                   row_size, stride_col_y, stride_col_dst, stream);
+    }
+    const bool k_quant = type == GGML_TYPE_Q2_K || type == GGML_TYPE_Q3_K;
     const int nchunks = ncols_x/512;
     // the warps of a block wait for the one with the most chunks. The K quants need more registers per lane, two blocks of 13 warps do not have them
     const int more   = k_quant || ncols >= 4 ? 7 : 13;
@@ -544,6 +582,8 @@ bool ggml_cuda_mul_mat_vec_q_wide_try(
             case 4:  return launch_nw(t, std::integral_constant<int, 4>{});
             case 5:  return launch_nw(t, std::integral_constant<int, 5>{});
             case 6:  return launch_nw(t, std::integral_constant<int, 6>{});
+            case 7:  return launch_nw(t, std::integral_constant<int, 7>{});
+            case 8:  return launch_nw(t, std::integral_constant<int, 8>{});
             default: return false;
         }
     };

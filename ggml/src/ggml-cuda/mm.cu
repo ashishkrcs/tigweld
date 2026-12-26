@@ -9,6 +9,7 @@
 #include "mmq-few.cuh"
 #include "mmvf.cuh"
 #include "mmvq.cuh"
+#include "mmvq-wide.cuh"
 #include "pp.cuh"
 
 #include <cctype>
@@ -503,6 +504,12 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
             return false;
         }
         ggml_cuda_mul_mat_f(ctx, src0, src1, nullptr, dst);
+        return false;
+    }
+    // more columns than the general vector kernel takes
+    if (ne11 > MMVQ_MAX_BATCH_SIZE && dst->type == GGML_TYPE_F32 && ggml_is_contiguous(src0) && ne02*ne03*ne12*ne13 == 1 &&
+            ggml_cuda_mul_mat_vec_q_wide_supported(src0->type, src0->data, ne00, ne01, ne11)) {
+        ggml_cuda_mul_mat_vec_q(ctx, src0, src1, nullptr, dst, nullptr);
         return false;
     }
     if (!use_mmq_few && ggml_cuda_should_use_mmvq(src0->type, cc, ne11)) {

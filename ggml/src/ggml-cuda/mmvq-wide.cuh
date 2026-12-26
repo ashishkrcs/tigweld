@@ -2,8 +2,10 @@
 
 #include "common.cuh"
 
-// Matmul of an IQ1, IQ2, IQ3 or Q2_0 matrix with up to 6 columns, for Turing and rows of 4096, 6656 or 19968 values.
+// Matmul of an IQ1, IQ2, IQ3 or Q2_0 matrix with up to 16 columns, for Turing and rows of 4096, 6656 or 19968 values.
 // y: src1 as block_q8_1. Returns false if the matmul needs the general kernel.
 bool ggml_cuda_mul_mat_vec_q_wide_try(
         ggml_type type, const void * x, const void * y, float * dst, int64_t ncols_x, int64_t nrows, int64_t ncols,
         size_t row_size, int64_t stride_col_y, int64_t stride_col_dst, cudaStream_t stream);
+
+bool ggml_cuda_mul_mat_vec_q_wide_supported(ggml_type type, const void * x, int64_t ncols_x, int64_t nrows, int64_t ncols);
