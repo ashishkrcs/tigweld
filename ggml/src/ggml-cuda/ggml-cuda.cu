@@ -62,6 +62,7 @@
 #include "ggml-cuda/tsembd.cuh"
 #include "ggml-cuda/unary.cuh"
 #include "ggml-cuda/upscale.cuh"
+#include "ggml-cuda/weight-ring.cuh"
 #include "ggml-cuda/wkv.cuh"
 #include "ggml-cuda/gla.cuh"
 #include "ggml-cuda/gated_delta_net.cuh"
@@ -2846,6 +2847,11 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
             continue;
         }
 
+        // the copies into the ring are not part of a CUDA graph
+        if (ggml_cuda_weight_ring_has(node)) {
+            use_cuda_graph = false;
+        }
+
         // [TAG_MUL_MAT_ID_CUDA_GRAPHS]
         if (node->op == GGML_OP_MUL_MAT_ID) {
             const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
@@ -3196,11 +3202,16 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 
                 ggml_cuda_internal_async_join(*cuda_ctx, node);
 
+                ggml_cuda_weight_ring_begin(node, cuda_ctx->stream());
+
                 int nodes_to_skip = ggml_cuda_fusion_disabled() ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
 
                 // only the first node of a fused group can join
                 for (int j = i + 1; j <= i + nodes_to_skip; ++j) {
                     GGML_ASSERT(!ggml_cuda_internal_async_reads(*cuda_ctx, cgraph->nodes[j]));
+                }
+                for (int j = i; j <= i + nodes_to_skip && nodes_to_skip != 0; ++j) {
+                    ggml_cuda_weight_ring_end(cgraph->nodes[j], cuda_ctx->stream());
                 }
 
                 if (nodes_to_skip != 0) {
@@ -3235,6 +3246,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     GGML_LOG_ERROR("%s: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
                 }
                 GGML_ASSERT(ok);
+                ggml_cuda_weight_ring_end(node, cuda_ctx->stream());
 
                 if (!is_concurrent_event_active) {
                     try_launch_concurrent_event(node);
@@ -4955,6 +4967,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_host_range_move") == 0) {
         return (void *)ggml_backend_cuda_host_range_move;
+    }
+    if (strcmp(name, "ggml_backend_cuda_ring_i") == 0) {
+        return (void *) ggml_cuda_weight_ring_interface();
     }
     if (strcmp(name, "ggml_backend_cuda_host_call_waiting") == 0) {
         return (void *)ggml_backend_cuda_host_call_waiting;

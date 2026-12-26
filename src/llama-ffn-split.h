@@ -2,6 +2,7 @@
 
 #include "ggml-cpp.h"
 #include "ggml-cpu.h"
+#include "ggml-cuda.h"
 
 #include <functional>
 #include <memory>
@@ -13,6 +14,7 @@ struct llm_graph_context;
 // splits the neurons of the SwiGLU FFNs between the device of the layer and the CPU, which compute at the same time
 // TIGWELD_FFN_CPU_MIB: the size of the weights that the device does not hold. All FFN weights must be in host memory (-ot "ffn_(gate|up|down)\.weight=CPU")
 // TIGWELD_FFN_LEND=1: some of these weights are on the device too, in the memory of the free K/V cells
+// TIGWELD_FFN_RING=1: some of these weights are copied to the device in each step, into two slots, while the CPU works
 class llama_ffn_split {
 public:
     // memory of a K or V tensor: the first row bytes per cell are in use, the rest is free
@@ -36,7 +38,7 @@ public:
     ggml_tensor * build(const llm_graph_context & g, ggml_tensor * cur, int il) const;
 
 private:
-    // the neurons of a layer: dev | extra | host. The CPU has extra and host
+    // the neurons of a layer: dev | ring | extra | host. The CPU has all but dev and skips ring and extra
     struct part {
         ggml_tensor * gate = nullptr;
         ggml_tensor * up   = nullptr;
@@ -45,24 +47,30 @@ private:
     struct layer {
         part dev;
         part extra; // in the memory of a region
+        part ring;  // in a slot of the ring
+        part file;  // rows of the model file that are in the ring, if there is an extra part between them and host
         part host;  // rows of the model file and all of ffn_down, for the batches that the device computes with uploaded weights
         std::unique_ptr<ggml_cpu_ffn, void (*)(ggml_cpu_ffn *)> cpu{ nullptr, ggml_cpu_ffn_free };
         int64_t n_dev   = 0;
         int64_t n_extra = 0;
         int64_t max_extra = 0;
+        int64_t n_ring    = 0;
         size_t  step_bytes = 0; // of STEP neurons
         region  reg = {};
         size_t  start = 0; // of the weights in the region
+        ggml_context_ptr ctx_ring;
         ggml_context_ptr ctx_extra;
         ggml_context_ptr ctx_host;
     };
 
     llama_ffn_split(const llama_model & model, double target);
 
-    std::vector<int> plan(double target) const; // steps on the CPU per layer
-    void load     (const std::vector<int> & steps);
+    void load     (const std::vector<region> & regions);
     void make     (part & p, ggml_context * ctx, int il, int64_t n, const char * suffix) const;
+    void pack     (const part & p, int il, int64_t first, const std::function<void(ggml_tensor * t, const void * data)> & set) const;
     void upload   (const part & p, int il, int64_t first) const;
+    void load_ring();
+    void set_ring (int id);
     void set_extra(int il, int64_t n);
 
     const llama_model & model;
@@ -75,4 +83,13 @@ private:
     std::vector<layer> layers;
     std::vector<ggml_context_ptr> ctxs;
     std::vector<ggml_backend_buffer_ptr> bufs;
+    // the neurons in the ring per layer. The first one is for a short chat, the last one for one that needs all cells
+    std::vector<std::vector<int64_t>> rings;
+    int      ring_id = -1;
+    uint32_t n_cells = 0;
+    size_t   slot    = 0;
+    ggml_backend_buffer_t buf_ring = nullptr;
+    ggml_backend_buffer_t buf_host = nullptr;
+    const ggml_backend_cuda_ring_i * iface = nullptr;
+    std::unique_ptr<ggml_backend_cuda_ring, void (*)(ggml_backend_cuda_ring *)> ring{ nullptr, nullptr };
 };

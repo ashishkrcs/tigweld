@@ -10,13 +10,18 @@
 
 #include <algorithm>
 #include <atomic>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <thread>
 #include <vector>
 
 #if defined(__linux__)
+#include <cpuid.h>
+#include <pthread.h>
+#include <sched.h>
 #include <sys/mman.h>
 #endif
 
@@ -297,9 +302,25 @@ inline __attribute__((always_inline)) __m256i bias_of(const int32_t * b) {
     return _mm256_castps_si256(_mm256_broadcast_ss((const float *) b));
 }
 
+// weights that a later tile needs: prefetched a few lines at a time
+struct far_lines {
+    const uint8_t * p = nullptr;
+    int n = 0;       // lines at p
+    const uint8_t * p2 = nullptr; // the lines after these
+    int per_block = 0; // up to 16
+
+    __attribute__((always_inline)) void next() {
+        _mm_prefetch((const char *) p, _MM_HINT_T2);
+        p += 64;
+        if (--n == 0) {
+            p = p2;
+        }
+    }
+};
+
 // 8 rows times NR input rows. The int16 sums can wrap, they fit again without the bias. halves: only sums of 4 products fit
 template <pack_kind kind, int NR, bool halves>
-void tile(const pack_info & info, const tile_tables & tab, const uint8_t * w, int64_t nb, const ffn_x * x, int ibias, float * out, size_t stride_out) {
+void tile(const pack_info & info, const tile_tables & tab, const uint8_t * w, int64_t nb, const ffn_x * x, int ibias, float * out, size_t stride_out, far_lines far) {
     const __m256i lo2 = _mm256_set1_epi8(3);
     const __m256i hi2 = _mm256_set1_epi8(12);
     const __m256i lo4 = _mm256_set1_epi8(15);
@@ -318,6 +339,9 @@ void tile(const pack_info & info, const tile_tables & tab, const uint8_t * w, in
                     s[r] = _mm256_sub_epi16(_mm256_setzero_si256(), bias_of(&x[r*nb + k].bias[ibias][i]));
                 }
                 for (int j = 0; j < 4; ++j, p += 32) {
+                    if (4*i + j < far.per_block) {
+                        far.next();
+                    }
                     const __m256i q  = _mm256_loadu_si256((const __m256i *) p);
                     const __m256i u0 = _mm256_and_si256(q, lo2);
                     const __m256i u1 = _mm256_and_si256(_mm256_srli_epi16(q, 2), lo2);
@@ -343,6 +367,12 @@ void tile(const pack_info & info, const tile_tables & tab, const uint8_t * w, in
             for (int i = 0; i < 8; ++i) {
                 _mm_prefetch((const char *) p + 2048,      _MM_HINT_T0);
                 _mm_prefetch((const char *) p + 2048 + 64, _MM_HINT_T0);
+                if (i < far.per_block) {
+                    far.next();
+                }
+                if (i + 8 < far.per_block) {
+                    far.next();
+                }
                 const __m256i sc = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i *) (w + 16 + 8*i)));
                 const __m256i s2 = _mm256_or_si256(sc, _mm256_slli_epi32(sc, 16));
                 const __m256i m  = _mm256_set1_epi16(15);
@@ -398,7 +428,7 @@ void tile(const pack_info & info, const tile_tables & tab, const uint8_t * w, in
     }
 }
 
-typedef void (*tile_fn)(const pack_info & info, const tile_tables & tab, const uint8_t * w, int64_t nb, const ffn_x * x, int ibias, float * out, size_t stride_out);
+typedef void (*tile_fn)(const pack_info & info, const tile_tables & tab, const uint8_t * w, int64_t nb, const ffn_x * x, int ibias, float * out, size_t stride_out, far_lines far);
 
 template <pack_kind kind, bool halves>
 tile_fn get_tile_nr(int nr) {
@@ -527,6 +557,165 @@ struct spin_barrier {
     }
 };
 
+constexpr int MAX_L3 = 16;
+
+// the L3 cache of each CPU
+struct l3_map {
+    int n = 1;
+    std::vector<int> cpu;
+
+    l3_map() {
+#if defined(__linux__)
+        std::vector<int> ids;
+        for (int i = 0; i < CPU_SETSIZE; ++i) {
+            char path[96];
+            snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cache/index3/id", i);
+            FILE * f = fopen(path, "r");
+            if (f == nullptr) {
+                break;
+            }
+            int id = 0;
+            if (fscanf(f, "%d", &id) != 1) {
+                id = 0;
+            }
+            fclose(f);
+            size_t k = std::find(ids.begin(), ids.end(), id) - ids.begin();
+            if (k == ids.size()) {
+                ids.push_back(id);
+            }
+            cpu.push_back((int) k);
+        }
+        n = std::max<int>(1, ids.size());
+        if (n > MAX_L3) {
+            n = 1;
+            cpu.clear();
+        }
+#endif
+    }
+
+    int current() const {
+#if defined(__linux__)
+        const int c = sched_getcpu();
+        return c >= 0 && c < (int) cpu.size() ? cpu[c] : 0;
+#else
+        return 0;
+#endif
+    }
+};
+
+// chunks of work, each L3 cache has its own range. A thread helps the others when its range is done
+struct chunk_queue {
+    struct alignas(64) range {
+        std::atomic<int64_t> next{0};
+        int64_t end = 0;
+    };
+    range r[MAX_L3];
+    int   n = 1;
+
+    void set(int64_t n_chunks, int n_l3) {
+        n = n_l3;
+        for (int i = 0; i < n; ++i) {
+            r[i].end = n_chunks*(i + 1)/n;
+            r[i].next.store(n_chunks*i/n, std::memory_order_relaxed);
+        }
+    }
+
+    // -1 if all are taken
+    int64_t take(int l3) {
+        for (int i = 0; i < n; ++i) {
+            range & q = r[(l3 + i)%n];
+            if (q.next.load(std::memory_order_relaxed) < q.end) {
+                const int64_t c = q.next.fetch_add(1, std::memory_order_relaxed);
+                if (c < q.end) {
+                    return c;
+                }
+            }
+        }
+        return -1;
+    }
+};
+
+// the order in which the cores of an L3 cache read the weights of an op: their chunks of gate and up, then those of down
+struct read_order {
+    const ggml_cpu_ffn * f = nullptr;
+    int64_t a0 = 0, n0 = 0; // the first chunk and the number of chunks of gate and up
+    int64_t a1 = 0, n1 = 0; // the same of down
+    size_t  sg = 0, su = 0, sd = 0; // bytes of a chunk
+    size_t  size = 0;
+
+    read_order() = default;
+    read_order(const ggml_cpu_ffn & f, int id, int n);
+
+    // where the byte pos is, left: the bytes there
+    const uint8_t * find(size_t pos, size_t & left) const;
+};
+
+// While the CPU waits for the device, a thread per L3 cache reads the first weights that the next op needs.
+// The op itself then fetches the others long before it needs them, so the memory is busy all the time and the head start lasts until the end of the op.
+struct read_ahead {
+    static constexpr size_t PIECE = 4096;
+
+    const l3_map & l3;
+    const size_t   size; // per L3 cache
+
+    alignas(64) std::atomic<uint32_t> gen{0}; // odd: read
+    const ggml_cpu_ffn * ffn = nullptr;
+    std::atomic<int>  n_busy{0};
+    std::atomic<bool> stop{false};
+    std::mutex mutex;
+    std::condition_variable cv;
+    int n_sleep = 0;
+    struct alignas(64) counter { std::atomic<size_t> n{0}; };
+    counter done[MAX_L3]; // bytes
+    std::vector<std::thread> threads;
+
+    read_ahead(const l3_map & l3, size_t size) : l3(l3), size(size) {
+        for (int i = 0; i < l3.n; ++i) {
+            threads.emplace_back([this, i] { run(i); });
+        }
+    }
+
+    ~read_ahead() {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            stop = true;
+        }
+        cv.notify_all();
+        for (auto & t : threads) {
+            t.join();
+        }
+    }
+
+    void begin(const ggml_cpu_ffn * f) {
+        ffn = f;
+        for (int i = 0; i < l3.n; ++i) {
+            done[i].n.store(0, std::memory_order_relaxed);
+        }
+        std::lock_guard<std::mutex> lock(mutex);
+        gen.fetch_add(1);
+        if (n_sleep > 0) {
+            cv.notify_all();
+        }
+    }
+
+    void end() {
+        if (gen.load(std::memory_order_relaxed) & 1) {
+            gen.fetch_add(1);
+        }
+        while (n_busy.load() > 0) {
+            _mm_pause();
+        }
+    }
+
+    // the weights can change after this
+    void forget() {
+        end();
+        ffn = nullptr;
+    }
+
+    void run(int id);
+};
+
 } // namespace
 
 struct ggml_cpu_ffn_work {
@@ -534,7 +723,10 @@ struct ggml_cpu_ffn_work {
     input_rows   mid;
     std::vector<float> act;
     spin_barrier barrier;
-    alignas(64) std::atomic<int64_t> next{0};
+    l3_map       l3;
+    chunk_queue  queue;
+    alignas(64) std::atomic<int> n_done{0};
+    std::unique_ptr<read_ahead> ahead;
 };
 
 struct ggml_cpu_ffn {
@@ -544,9 +736,13 @@ struct ggml_cpu_ffn {
     uint8_t * data = nullptr;
     size_t    size = 0;
     int64_t   skip = 0; // neurons that something else computes
+    const ggml_cpu_ffn * next = nullptr; // the one that runs after this one
     ggml_cpu_ffn_work * work = nullptr;
 
     ~ggml_cpu_ffn() {
+        if (work != nullptr && work->ahead) {
+            work->ahead->forget();
+        }
 #if defined(__linux__)
         if (data != nullptr) {
             munmap(data, size);
@@ -558,6 +754,141 @@ struct ggml_cpu_ffn {
 };
 
 namespace {
+
+read_order::read_order(const ggml_cpu_ffn & f, int id, int n) : f(&f) {
+    const auto bytes = [](const matrix & w, int64_t c0) {
+        return w.info->kind == PACK_K ? (w.stride - ggml_row_size(w.type, c0))*CHUNK : (w.stride - c0/QK_K*pack_block_size(w.info->kind))*(CHUNK/ROWS);
+    };
+    const int64_t m0 = (f.down.n_in - f.skip)/CHUNK;
+    const int64_t m1 = f.down.n_out/CHUNK;
+    a0   = m0*id/n;
+    n0   = m0*(id + 1)/n - a0;
+    a1   = m1*id/n;
+    n1   = m1*(id + 1)/n - a1;
+    sg   = bytes(f.gate, 0);
+    su   = bytes(f.up,   0);
+    sd   = bytes(f.down, f.skip);
+    size = n0*(sg + su) + n1*sd;
+}
+
+const uint8_t * read_order::find(size_t pos, size_t & left) const {
+    const auto at = [&](const matrix & w, int64_t c0, int64_t row, size_t offs) {
+        const bool   k    = w.info->kind == PACK_K;
+        const size_t skip = k ? ggml_row_size(w.type, c0) : c0/QK_K*pack_block_size(w.info->kind);
+        const size_t n    = w.stride - skip;
+        left = n - offs%n;
+        return w.data + (row/(k ? 1 : ROWS) + offs/n)*w.stride + skip + offs%n;
+    };
+    const size_t s0 = sg + su;
+    if (pos >= n0*s0) {
+        pos -= n0*s0;
+        return at(f->down, f->skip, (a1 + pos/sd)*CHUNK, pos%sd);
+    }
+    const int64_t row  = f->skip + (a0 + pos/s0)*CHUNK;
+    const size_t  offs = pos%s0;
+    return offs < sg ? at(f->gate, 0, row, offs) : at(f->up, 0, row, offs - sg);
+}
+
+#if defined(__linux__)
+bool has_mwaitx() {
+    unsigned a, b, c, d;
+    return __get_cpuid(0x80000001, &a, &b, &c, &d) && (c >> 29 & 1);
+}
+
+// waits until v is not g, or for about a millisecond. A thread that sleeps leaves the whole core to the other thread, one that spins does not
+__attribute__((target("mwaitx"))) void sleep_on(const std::atomic<uint32_t> & v, uint32_t g) {
+    _mm_monitorx(const_cast<std::atomic<uint32_t> *>(&v), 0, 0);
+    if (v.load() == g) {
+        _mm_mwaitx(2, 0, 4000000);
+    }
+}
+#else
+bool has_mwaitx() { return false; }
+void sleep_on(const std::atomic<uint32_t> &, uint32_t) {}
+#endif
+
+void read_ahead::run(int id) {
+#if defined(__linux__)
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    for (size_t c = 0; c < l3.cpu.size(); ++c) {
+        if (l3.cpu[c] == id) {
+            CPU_SET(c, &set);
+        }
+    }
+    if (CPU_COUNT(&set) > 0) {
+        pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
+    }
+#endif
+    static const bool mwaitx = has_mwaitx();
+    uint32_t last = 0;
+    while (true) {
+        uint32_t g = gen.load();
+        const auto ready = [&] { return g != last && (g & 1); };
+        for (int i = 0; i < (mwaitx ? 8 : 50000) && !ready() && !stop.load(std::memory_order_relaxed); ++i) {
+            if (mwaitx) {
+                sleep_on(gen, g);
+            } else {
+                _mm_pause();
+            }
+            g = gen.load(std::memory_order_acquire);
+        }
+        if (!ready()) {
+            std::unique_lock<std::mutex> lock(mutex);
+            n_sleep++;
+            cv.wait(lock, [&] { g = gen.load(); return stop.load() || ready(); });
+            n_sleep--;
+        }
+        if (stop.load()) {
+            return;
+        }
+        last = g;
+
+        n_busy.fetch_add(1);
+        if (gen.load() == g) {
+            const read_order order(*ffn, id, l3.n);
+            const size_t n = std::min(size, order.size);
+            for (size_t pos = 0; pos < n && gen.load(std::memory_order_relaxed) == g;) {
+                size_t left;
+                const uint8_t * p = order.find(pos, left);
+                left = std::min(left, PIECE);
+                for (size_t i = 0; i < left; i += 64) {
+                    (void) *(const volatile uint8_t *) (p + i);
+                }
+                pos += left;
+                done[id].n.store(pos, std::memory_order_relaxed);
+            }
+        }
+        n_busy.fetch_sub(1);
+    }
+}
+
+// what a thread fetches for later while it computes
+struct far_reader {
+    read_order order;
+    size_t     head = 0; // bytes that are in the cache at the start of the op
+
+    // for the tiles that read n bytes from pos on, in nb blocks
+    far_lines get(size_t pos, size_t n, int64_t nb) const {
+        far_lines r;
+        if (head == 0) {
+            return r;
+        }
+        const double f = (double) (order.size - head)/order.size;
+        const size_t from = head + (size_t) (pos*f);
+        const size_t to   = std::min(order.size, head + (size_t) ((pos + n)*f));
+        if (from >= to) {
+            return r;
+        }
+        size_t left;
+        r.p = order.find(from, left);
+        r.n = (int) ((left + 63)/64);
+        size_t left2;
+        r.p2 = from + left < order.size ? order.find(from + left, left2) : r.p;
+        r.per_block = (int) std::min<int64_t>(16, ((int64_t) (to - from)/64 + nb - 1)/nb);
+        return r;
+    }
+};
 
 void convert_rows(input_rows & in, const float * x, size_t stride, int64_t n, int nr, const pack_info * a, const pack_info * b, int ith, int nth) {
     const int64_t nb = n/QK_K;
@@ -598,17 +929,20 @@ void convert_bias(input_rows & in, int64_t n, int nr, const pack_info * a, const
 }
 
 // rows r0..r1 of the matrix without its first c0 columns times all input rows, out has the first of these rows
-void mul_rows(const matrix & w, int64_t c0, const input_rows & in, int ibias, int64_t r0, int64_t r1, int nr, float * out, size_t stride_out) {
+void mul_rows(const matrix & w, int64_t c0, const input_rows & in, int ibias, int64_t r0, int64_t r1, int nr, float * out, size_t stride_out, const far_reader & far, size_t pos) {
     const int64_t nb = (w.n_in - c0)/QK_K;
     if (w.info->kind == PACK_K) {
         ggml_cpu_few_rows(w.type, w.n_in - c0, (const char *) w.data + ggml_row_size(w.type, c0) + r0*w.stride, w.stride, 0, r1 - r0, (const char *) in.k.data(), nb*sizeof(block_q8_K), nr, out, stride_out);
         return;
     }
     const bool halves = needs_halves(*w.info, in.max_sum.load(std::memory_order_relaxed));
+    const size_t offs = c0/QK_K*pack_block_size(w.info->kind);
+    const size_t n    = w.stride - offs; // bytes of a tile
     for (int j = 0; j < nr; j += MAX_NR) {
         const tile_fn fn = get_tile(w.info->kind, halves, std::min(MAX_NR, nr - j));
         for (int64_t r = r0; r < r1; r += ROWS) {
-            fn(*w.info, *w.tab, w.data + r/ROWS*w.stride + c0/QK_K*pack_block_size(w.info->kind), nb, in.y + j*nb, ibias, out + j*stride_out + (r - r0), stride_out);
+            fn(*w.info, *w.tab, w.data + r/ROWS*w.stride + offs, nb, in.y + j*nb, ibias, out + j*stride_out + (r - r0), stride_out,
+                j == 0 ? far.get(pos + (r - r0)/ROWS*n, n, nb) : far_lines());
         }
     }
 }
@@ -625,7 +959,13 @@ double ggml_cpu_ffn_bytes(enum ggml_type type, int64_t n) {
 }
 
 struct ggml_cpu_ffn_work * ggml_cpu_ffn_work_new(void) {
-    return new ggml_cpu_ffn_work();
+    auto * work = new ggml_cpu_ffn_work();
+    // TIGWELD_FFN_AHEAD: how many MiB per L3 cache to read ahead
+    const char * env = getenv("TIGWELD_FFN_AHEAD");
+    if (env != nullptr && atof(env) > 0) {
+        work->ahead.reset(new read_ahead(work->l3, (size_t) (atof(env)*1024*1024)));
+    }
+    return work;
 }
 
 void ggml_cpu_ffn_work_free(struct ggml_cpu_ffn_work * work) {
@@ -697,7 +1037,14 @@ size_t ggml_cpu_ffn_size(const struct ggml_cpu_ffn * ffn) {
 
 void ggml_cpu_ffn_skip(struct ggml_cpu_ffn * ffn, int64_t n) {
     GGML_ASSERT(n >= 0 && n < ffn->down.n_in && n % CHUNK == 0 && n % QK_K == 0);
+    if (ffn->work->ahead) {
+        ffn->work->ahead->forget();
+    }
     ffn->skip = n;
+}
+
+void ggml_cpu_ffn_set_next(struct ggml_cpu_ffn * ffn, const struct ggml_cpu_ffn * next) {
+    ffn->next = next;
 }
 
 void ggml_cpu_ffn_compute(struct ggml_tensor * dst, int ith, int nth, void * userdata) {
@@ -709,6 +1056,7 @@ void ggml_cpu_ffn_compute(struct ggml_tensor * dst, int ith, int nth, void * use
     const int64_t n  = f.down.n_in - r0;
     GGML_ASSERT(x->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 && x->ne[0] == f.gate.n_in && dst->ne[0] == f.down.n_out && dst->ne[1] == nr);
 
+    const int l3 = w.l3.current();
     w.barrier.wait(nth, [&] {
         w.in .resize(nr*f.gate.n_in/QK_K);
         w.mid.resize(nr*n/QK_K);
@@ -717,14 +1065,27 @@ void ggml_cpu_ffn_compute(struct ggml_tensor * dst, int ith, int nth, void * use
         }
         w.in .max_sum = 0;
         w.mid.max_sum = 0;
-        w.next = 0;
+        w.queue.set(n/CHUNK, w.l3.n);
     });
     convert_rows(w.in, (const float *) x->data, x->nb[1]/sizeof(float), f.gate.n_in, nr, f.gate.info, f.up.info, ith, nth);
     w.barrier.wait(nth, [] {});
     convert_bias(w.in, f.gate.n_in, nr, f.gate.info, f.up.info, ith, nth);
-    w.barrier.wait(nth, [] {});
+    w.barrier.wait(nth, [&] {
+        if (w.ahead) {
+            w.ahead->end();
+        }
+    });
+    far_reader far;
+    if (w.ahead && w.ahead->ffn == &f) {
+        far.order = read_order(f, l3, w.l3.n);
+        far.head  = w.ahead->done[l3].n.load(std::memory_order_relaxed);
+    }
+    const far_reader far_none;
 
-    for (int64_t r; (r = w.next.fetch_add(CHUNK, std::memory_order_relaxed)) < n;) {
+    for (int64_t c; (c = w.queue.take(l3)) >= 0;) {
+        const int64_t r = c*CHUNK;
+        // a chunk of another L3 cache has no place in the order
+        const bool own = c >= far.order.a0 && c < far.order.a0 + far.order.n0;
         float g[CHUNK*MAX_NR];
         float u[CHUNK*MAX_NR];
         for (int j = 0; j < nr; j += MAX_NR) {
@@ -739,7 +1100,8 @@ void ggml_cpu_ffn_compute(struct ggml_tensor * dst, int ith, int nth, void * use
                 }
                 const tile_fn fn = get_tile(t.w.info->kind, needs_halves(*t.w.info, w.in.max_sum.load(std::memory_order_relaxed)), m);
                 for (int64_t i = 0; i < CHUNK; i += ROWS) {
-                    fn(*t.w.info, *t.w.tab, t.w.data + (r0 + r + i)/ROWS*t.w.stride, nb, w.in.y + j*nb, t.ibias, t.out + i, CHUNK);
+                    fn(*t.w.info, *t.w.tab, t.w.data + (r0 + r + i)/ROWS*t.w.stride, nb, w.in.y + j*nb, t.ibias, t.out + i, CHUNK,
+                        own && j == 0 ? far.get((c - far.order.a0)*(far.order.sg + far.order.su) + t.ibias*far.order.sg + i/ROWS*t.w.stride, t.w.stride, nb) : far_lines());
                 }
             }
             for (int k = 0; k < m; ++k) {
@@ -751,14 +1113,25 @@ void ggml_cpu_ffn_compute(struct ggml_tensor * dst, int ith, int nth, void * use
             }
         }
     }
-    w.barrier.wait(nth, [&] { w.next = 0; });
+    w.barrier.wait(nth, [&] {
+        w.queue.set((f.down.n_out + CHUNK - 1)/CHUNK, w.l3.n);
+    });
     convert_rows(w.mid, w.act.data(), n, n, nr, f.down.info, nullptr, ith, nth);
     w.barrier.wait(nth, [] {});
     convert_bias(w.mid, n, nr, f.down.info, nullptr, ith, nth);
     w.barrier.wait(nth, [] {});
 
-    for (int64_t r; (r = w.next.fetch_add(CHUNK, std::memory_order_relaxed)) < f.down.n_out;) {
-        mul_rows(f.down, r0, w.mid, 0, r, std::min(r + CHUNK, f.down.n_out), nr, (float *) dst->data + r, dst->nb[1]/sizeof(float));
+    for (int64_t c; (c = w.queue.take(l3)) >= 0;) {
+        const int64_t r = c*CHUNK;
+        const bool own = c >= far.order.a1 && c < far.order.a1 + far.order.n1;
+        const size_t pos = far.order.n0*(far.order.sg + far.order.su) + (c - far.order.a1)*far.order.sd;
+        mul_rows(f.down, r0, w.mid, 0, r, std::min(r + CHUNK, f.down.n_out), nr, (float *) dst->data + r, dst->nb[1]/sizeof(float), own ? far : far_none, pos);
+    }
+    if (w.ahead && w.n_done.fetch_add(1) == nth - 1) {
+        w.n_done.store(0);
+        if (f.next != nullptr) {
+            w.ahead->begin(f.next);
+        }
     }
 }
 
@@ -772,6 +1145,7 @@ struct ggml_cpu_ffn * ggml_cpu_ffn_new(const struct ggml_tensor *, const struct 
 void ggml_cpu_ffn_free(struct ggml_cpu_ffn *) {}
 size_t ggml_cpu_ffn_size(const struct ggml_cpu_ffn *) { return 0; }
 void ggml_cpu_ffn_skip(struct ggml_cpu_ffn *, int64_t) {}
+void ggml_cpu_ffn_set_next(struct ggml_cpu_ffn *, const struct ggml_cpu_ffn *) {}
 void ggml_cpu_ffn_compute(struct ggml_tensor *, int, int, void *) { GGML_ABORT("not supported"); }
 
 #endif
