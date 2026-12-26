@@ -13,12 +13,11 @@ struct ggml_backend_cuda_ring {
         cudaEvent_t  used   = nullptr;
     };
     struct entry {
-        int                 slot;
-        int                 next; // the one that uses the slot after it
-        void *              dst;
-        const void *        src;
-        size_t              size;
-        const ggml_tensor * last;
+        int chain;
+        int slot;
+        int next; // the one that uses the slot after it
+        std::vector<const ggml_tensor *> weights;
+        std::vector<const void *>        src;
     };
 
     int                device;
@@ -33,7 +32,9 @@ struct ggml_backend_cuda_ring {
         if (s.in_use) {
             CUDA_CHECK(cudaStreamWaitEvent(copies, s.used, 0));
         }
-        CUDA_CHECK(cudaMemcpyAsync(e.dst, e.src, e.size, cudaMemcpyHostToDevice, copies));
+        for (size_t i = 0; i < e.weights.size(); ++i) {
+            CUDA_CHECK(cudaMemcpyAsync(e.weights[i]->data, e.src[i], ggml_nbytes(e.weights[i]), cudaMemcpyHostToDevice, copies));
+        }
         CUDA_CHECK(cudaEventRecord(s.copied, copies));
         s.loaded = id;
     }
@@ -81,7 +82,7 @@ void ggml_cuda_weight_ring_end(const ggml_tensor * node, cudaStream_t stream) {
     ggml_backend_cuda_ring & r = *w->ring;
     GGML_ASSERT(r.current == w->entry);
     const auto & e = r.entries[w->entry];
-    if (e.last != node->src[0]) {
+    if (e.weights.back() != node->src[0]) {
         return;
     }
     r.current = -1;
@@ -111,17 +112,19 @@ static ggml_backend_cuda_ring * ring_new(ggml_backend_dev_t dev, int n_slots) {
     return r;
 }
 
-static void ring_add(ggml_backend_cuda_ring * r, int slot, ggml_tensor * const * weights, int n_weights, const void * src, size_t size) {
+static void ring_add(ggml_backend_cuda_ring * r, int chain, int slot, ggml_tensor * const * weights, const void * const * src, int n_weights) {
     const int id = (int) r->entries.size();
     int first = id;
     int prev  = -1;
     for (int i = 0; i < id; ++i) {
-        if (r->entries[i].slot == slot) {
+        if (r->entries[i].chain == chain && r->entries[i].slot == slot) {
             first = std::min(first, i);
             prev  = i;
         }
     }
-    r->entries.push_back({ slot, first, weights[0]->data, src, size, weights[n_weights - 1] });
+    r->entries.push_back({ chain, slot, first, {}, {} });
+    r->entries.back().weights.assign(weights, weights + n_weights);
+    r->entries.back().src    .assign(src,     src     + n_weights);
     if (prev >= 0) {
         r->entries[prev].next = id;
     }

@@ -54,6 +54,7 @@ struct planner {
     bool ring   = false;
     double budget  = 0.0;
     double n_cells = 0.0;
+    double min_slot = 0.0;
     std::vector<layer>  layers;
     std::vector<double> regions;
 
@@ -81,7 +82,7 @@ struct planner {
     }
 
     double slot(const layout & p) const {
-        double res = 0.0;
+        double res = min_slot;
         for (size_t i = 0; i < layers.size(); ++i) {
             res = std::max(res, p.ring[i]*layers[i].size);
         }
@@ -315,7 +316,7 @@ struct planner {
             return (int) ((state >> 33) % n);
         };
         constexpr int N = 300000;
-        for (int it = 0; it < N && max_slot > 0.0; ++it) {
+        for (int it = 0; it < N; ++it) {
             const double temp = 0.6e6*std::pow(0.004, (double) it/N);
             const int i = rnd(n_layer);
             const int j = rnd(n_layer);
@@ -397,11 +398,16 @@ void llama_ffn_split::make(part & p, ggml_context * ctx, int il, int64_t n, cons
 // the neurons from first on
 void llama_ffn_split::pack(const part & p, int il, int64_t first, const std::function<void(ggml_tensor * t, const void * data)> & set) const {
     const auto & l = model.layers[il];
-    set(p.gate, (const char *) l.ffn_gate->data + first*l.ffn_gate->nb[1]);
-    set(p.up,   (const char *) l.ffn_up  ->data + first*l.ffn_up  ->nb[1]);
+    const auto & r = layers[il];
+    // the pages of the file may be gone
+    const char * gate = r.pinned[0] ? r.pinned[0] - r.n_dev*l.ffn_gate->nb[1] : (const char *) l.ffn_gate->data;
+    const char * up   = r.pinned[1] ? r.pinned[1] - r.n_dev*l.ffn_up  ->nb[1] : (const char *) l.ffn_up  ->data;
+    const char * all  = r.pinned[2] ? r.pinned[2]                             : (const char *) l.ffn_down->data;
+    set(p.gate, gate + first*l.ffn_gate->nb[1]);
+    set(p.up,   up   + first*l.ffn_up  ->nb[1]);
     std::vector<char> tmp(ggml_nbytes(p.down));
     for (int64_t i = 0; i < p.down->ne[1]; ++i) {
-        memcpy(tmp.data() + i*p.down->nb[1], (const char *) l.ffn_down->data + i*l.ffn_down->nb[1] + ggml_row_size(l.ffn_down->type, first), p.down->nb[1]);
+        memcpy(tmp.data() + i*p.down->nb[1], all + i*l.ffn_down->nb[1] + ggml_row_size(l.ffn_down->type, first), p.down->nb[1]);
     }
     set(p.down, tmp.data());
 }
@@ -411,31 +417,74 @@ void llama_ffn_split::upload(const part & p, int il, int64_t first) const {
 }
 
 void llama_ffn_split::load_ring() {
-    size_t max_total = 0;
-    for (const auto & n_ring : rings) {
-        size_t total = 0;
-        for (size_t il = 0; il < layers.size(); ++il) {
-            if (n_ring[il] > 0) {
-                const size_t size = GGML_PAD(n_ring[il]/STEP*layers[il].step_bytes + 3*128, 4096);
-                slot = std::max(slot, size);
-                total += size;
-            }
-        }
-        max_total = std::max(max_total, total);
-    }
-    if (max_total == 0) {
-        rings.clear();
+    if (rings.empty()) {
         return;
     }
+    const auto down_size = [&](int il, int64_t n) {
+        const ggml_tensor * t = model.layers[il].ffn_down;
+        return GGML_PAD(ggml_row_size(t->type, n)*t->ne[1], 128);
+    };
+    size_t max_down = 0;
+    size_t total    = 0;
+    for (const auto & n_ring : rings) {
+        size_t size = 0;
+        for (int il = 0; il < (int) layers.size(); ++il) {
+            slot  = std::max(slot, n_ring[il]/STEP*layers[il].step_bytes + 3*128);
+            size += down_size(il, n_ring[il]);
+        }
+        max_down = std::max(max_down, size);
+    }
+    for (int il = 0; il < (int) layers.size(); ++il) {
+        auto & l = layers[il];
+        if (!l.cpu) {
+            continue;
+        }
+        const auto & m = model.layers[il];
+        ggml_init_params params = { 4*ggml_tensor_overhead(), nullptr, true };
+        l.ctx_large.reset(ggml_init(params));
+        make(l.large, l.ctx_large.get(), il, n_ff - l.n_dev, "large");
+        l.large.down = ggml_new_tensor_2d(l.ctx_large.get(), m.ffn_down->type, n_ff, m.ffn_down->ne[1]);
+        ggml_format_name(l.large.down, "%s.large", m.ffn_down->name);
+        for (const ggml_tensor * t : { l.large.gate, l.large.up, l.large.down }) {
+            slot   = std::max(slot, ggml_nbytes(t));
+            total += GGML_PAD(ggml_nbytes(t), 128);
+        }
+    }
+    slot = GGML_PAD(slot, 4096);
+
     ggml_backend_dev_t dev = model.dev_layer(0);
     buf_ring = ggml_backend_buft_alloc_buffer(ggml_backend_dev_buffer_type(dev), slot*RING_SLOTS);
     bufs.emplace_back(buf_ring);
-    buf_host = ggml_backend_buft_alloc_buffer(ggml_backend_dev_host_buffer_type(dev), max_total);
+    buf_host = ggml_backend_buft_alloc_buffer(ggml_backend_dev_host_buffer_type(dev), total + max_down);
     bufs.emplace_back(buf_host);
     if (buf_ring == nullptr || buf_host == nullptr) {
         throw std::runtime_error(format("%s: no memory for the ring", __func__));
     }
     ggml_backend_buffer_set_usage(buf_ring, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+
+    char * host = (char *) ggml_backend_buffer_get_base(buf_host);
+    int n = 0;
+    for (int il = 0; il < (int) layers.size(); ++il) {
+        auto & l = layers[il];
+        if (!l.cpu) {
+            continue;
+        }
+        const auto & m = model.layers[il];
+        const char * src[] = {
+            (const char *) m.ffn_gate->data + l.n_dev*m.ffn_gate->nb[1],
+            (const char *) m.ffn_up  ->data + l.n_dev*m.ffn_up  ->nb[1],
+            (const char *) m.ffn_down->data,
+        };
+        ggml_tensor * ts[] = { l.large.gate, l.large.up, l.large.down };
+        for (int i = 0; i < 3; ++i) {
+            ggml_backend_tensor_alloc(buf_ring, ts[i], (char *) ggml_backend_buffer_get_base(buf_ring) + n++ % RING_SLOTS*slot);
+            memcpy(host, src[i], ggml_nbytes(ts[i]));
+            l.pinned[i] = host;
+            host += GGML_PAD(ggml_nbytes(ts[i]), 128);
+        }
+    }
+    host_down = host;
+    LLAMA_LOG_INFO("%s: %.0f MiB of pinned memory, slots of %.1f MiB\n", __func__, (total + max_down)/1024.0/1024.0, slot/1024.0/1024.0);
     set_ring(0);
 }
 
@@ -446,33 +495,47 @@ void llama_ffn_split::set_ring(int id) {
     ring.reset(); // waits for its copies
     ring = { iface->init(model.dev_layer(0), RING_SLOTS), iface->free };
 
-    char * host = (char *) ggml_backend_buffer_get_base(buf_host);
+    char * host = host_down;
     size_t total = 0;
-    int n = 0;
+    int n_small = 0;
+    int n_large = 0;
     for (int il = 0; il < (int) layers.size(); ++il) {
         auto & l = layers[il];
         l.n_ring = rings[id][il];
         l.ring   = {};
         l.ctx_ring.reset();
+        if (!l.cpu) {
+            continue;
+        }
+        ggml_tensor * large[] = { l.large.gate, l.large.up, l.large.down };
+        for (int i = 0; i < 3; ++i) {
+            iface->add(ring.get(), 1, n_large++ % RING_SLOTS, &large[i], (const void * const *) &l.pinned[i], 1);
+        }
         if (l.n_ring == 0) {
             continue;
         }
         ggml_init_params params = { 3*ggml_tensor_overhead(), nullptr, true };
         l.ctx_ring.reset(ggml_init(params));
         make(l.ring, l.ctx_ring.get(), il, l.n_ring, "ring");
-        const int i_slot = n++ % RING_SLOTS;
-        char * base = (char *) ggml_backend_buffer_get_base(buf_ring) + i_slot*slot;
-        size_t offs = 0;
-        ggml_tensor * ts[] = { l.ring.gate, l.ring.up, l.ring.down };
+        const int i_slot = n_small++ % RING_SLOTS;
+        size_t offs = i_slot*slot;
+        ggml_tensor * ts [] = { l.ring.gate, l.ring.up, l.ring.down };
+        const void  * src[] = { l.pinned[0], l.pinned[1], host };
         for (ggml_tensor * t : ts) {
-            ggml_backend_tensor_alloc(buf_ring, t, base + offs);
-            offs += GGML_PAD(ggml_nbytes(t), 128);
+            ggml_backend_tensor_alloc(buf_ring, t, (char *) ggml_backend_buffer_get_base(buf_ring) + offs);
+            offs  += GGML_PAD(ggml_nbytes(t), 128);
+            total += ggml_nbytes(t);
         }
-        pack(l.ring, il, l.n_dev, [&](ggml_tensor * t, const void * data) { memcpy(host + total + ((char *) t->data - base), data, ggml_nbytes(t)); });
-        iface->add(ring.get(), i_slot, ts, 3, host + total, offs);
-        total += GGML_PAD(offs, 4096);
+        // the rows of gate and up are in place
+        pack(l.ring, il, l.n_dev, [&](ggml_tensor * t, const void * data) {
+            if (t == l.ring.down) {
+                memcpy(host, data, ggml_nbytes(t));
+            }
+        });
+        host += GGML_PAD(ggml_nbytes(l.ring.down), 128);
+        iface->add(ring.get(), 0, i_slot, ts, src, 3);
     }
-    LLAMA_LOG_INFO("%s: ring %d: %d layers, %.0f MiB per step, slots of %.1f MiB (%.0f ms)\n", __func__, id, n, total/1024.0/1024.0, slot/1024.0/1024.0, (ggml_time_us() - t_start)/1e3);
+    LLAMA_LOG_INFO("%s: ring %d: %d layers, %.0f MiB per step (%.0f ms)\n", __func__, id, n_small, total/1024.0/1024.0, (ggml_time_us() - t_start)/1e3);
 }
 
 void llama_ffn_split::load(const std::vector<region> & regions) {
@@ -516,6 +579,14 @@ void llama_ffn_split::load(const std::vector<region> & regions) {
         }
     }
     pl.ring = iface != nullptr;
+
+    if (pl.ring) {
+        for (const auto & l : model.layers) {
+            for (const ggml_tensor * t : { l.ffn_gate, l.ffn_up, l.ffn_down }) {
+                pl.min_slot = std::max(pl.min_slot, (double) ggml_nbytes(t));
+            }
+        }
+    }
 
     const int64_t t_start = ggml_time_us();
     const planner::layout p = pl.find();
@@ -618,24 +689,22 @@ void llama_ffn_split::set_extra(int il, int64_t n) {
         upload(r.extra, il, r.n_dev + r.n_ring);
     }
 
+    ggml_cpu_ffn_skip(r.cpu.get(), r.n_ring + n);
+    if (r.large.gate != nullptr) {
+        return;
+    }
     // no copies: the pages of a mapped file stay free for others
-    ggml_init_params params = { 4*ggml_tensor_overhead(), nullptr, true };
+    ggml_init_params params = { 2*ggml_tensor_overhead(), nullptr, true };
     r.ctx_host.reset(ggml_init(params));
-    const auto rows = [&](ggml_tensor * t, int64_t i0, int64_t i1) {
-        ggml_tensor * v = ggml_view_2d(r.ctx_host.get(), t, t->ne[0], i1 - i0, t->nb[1], i0*t->nb[1]);
-        ggml_format_name(v, "%s.host%d", t->name, (int) i0);
+    const auto rows = [&](ggml_tensor * t) {
+        ggml_tensor * v = ggml_view_2d(r.ctx_host.get(), t, t->ne[0], n_ff - first, t->nb[1], first*t->nb[1]);
+        ggml_format_name(v, "%s.host", t->name);
         ggml_backend_view_init(v);
         return v;
     };
-    r.file = {};
-    if (n > 0 && r.n_ring > 0) {
-        r.file.gate = rows(l.ffn_gate, r.n_dev, r.n_dev + r.n_ring);
-        r.file.up   = rows(l.ffn_up,   r.n_dev, r.n_dev + r.n_ring);
-    }
-    r.host.gate = rows(l.ffn_gate, n > 0 ? first : r.n_dev, n_ff);
-    r.host.up   = rows(l.ffn_up,   n > 0 ? first : r.n_dev, n_ff);
+    r.host.gate = rows(l.ffn_gate);
+    r.host.up   = rows(l.ffn_up);
     r.host.down = l.ffn_down;
-    ggml_cpu_ffn_skip(r.cpu.get(), r.n_ring + n);
 }
 
 void llama_ffn_split::use(uint32_t n_used, bool shrink) {
@@ -729,8 +798,8 @@ ggml_tensor * llama_ffn_split::build(const llm_graph_context & g, ggml_tensor * 
     if (cur->ne[1] > MAX_CPU_TOKENS && l.cpu) {
         // the columns of a part of ffn_down are not contiguous in the file, so upload all of it
         ggml_tensor * x = act(l.dev).second;
-        if (l.file.gate != nullptr) {
-            x = ggml_concat(g.ctx0, x, act(l.file).second, 0);
+        if (l.large.gate != nullptr) {
+            return down(l.large.down, ggml_concat(g.ctx0, x, act(l.large).second, 0));
         }
         if (l.n_extra > 0) {
             x = ggml_concat(g.ctx0, x, act(l.extra).second, 0);

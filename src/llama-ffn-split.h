@@ -48,8 +48,9 @@ private:
         part dev;
         part extra; // in the memory of a region
         part ring;  // in a slot of the ring
-        part file;  // rows of the model file that are in the ring, if there is an extra part between them and host
-        part host;  // rows of the model file and all of ffn_down, for the batches that the device computes with uploaded weights
+        part large; // for the batches that the device computes: the rows after dev and all of ffn_down, in the slots of the ring
+        part host;  // the same in the model file, if there is no ring
+        const char * pinned[3] = {}; // the data of large
         std::unique_ptr<ggml_cpu_ffn, void (*)(ggml_cpu_ffn *)> cpu{ nullptr, ggml_cpu_ffn_free };
         int64_t n_dev   = 0;
         int64_t n_extra = 0;
@@ -59,6 +60,7 @@ private:
         region  reg = {};
         size_t  start = 0; // of the weights in the region
         ggml_context_ptr ctx_ring;
+        ggml_context_ptr ctx_large;
         ggml_context_ptr ctx_extra;
         ggml_context_ptr ctx_host;
     };
@@ -90,6 +92,7 @@ private:
     size_t   slot    = 0;
     ggml_backend_buffer_t buf_ring = nullptr;
     ggml_backend_buffer_t buf_host = nullptr;
+    char * host_down = nullptr; // the columns of ffn_down that are in the ring
     const ggml_backend_cuda_ring_i * iface = nullptr;
     std::unique_ptr<ggml_backend_cuda_ring, void (*)(ggml_backend_cuda_ring *)> ring{ nullptr, nullptr };
 };
