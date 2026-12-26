@@ -20,6 +20,8 @@ namespace moe_relu {
 
 #define MOE_RELU_INLINE inline __attribute__((always_inline))
 
+static constexpr int max_rows = 1024; // the width of the input and of the result
+
 // an input row, 8 bits and a scale per 256 values
 struct alignas(32) in_x {
     int8_t q[QK_K];
@@ -37,6 +39,14 @@ static inline float hsum(__m256 v) {
     __m128 a = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
     a = _mm_add_ps(a, _mm_movehl_ps(a, a));
     return _mm_cvtss_f32(_mm_add_ss(a, _mm_shuffle_ps(a, a, 1)));
+}
+
+static MOE_RELU_INLINE __m256i load32 (const void * p)      { return _mm256_loadu_si256((const __m256i *) p); }
+static MOE_RELU_INLINE void    store32(void * p, __m256i v) { _mm256_storeu_si256((__m256i *) p, v); }
+
+// the sums of 4 products: qword 0 has the values 0-15, 1: 32-47, 2: 16-31, 3: 48-63
+static MOE_RELU_INLINE __m256i sum2(__m256i a, __m256i b) {
+    return _mm256_add_epi16(_mm256_unpacklo_epi64(a, b), _mm256_unpackhi_epi64(a, b));
 }
 
 static inline void convert_in(const float * x, in_x * y, int64_t n) {
@@ -189,11 +199,6 @@ static MOE_RELU_INLINE void index_hi1(const uint8_t * lo, const uint8_t * hi, ui
     const __m256i bits = _mm256_setr_epi16(1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, (short) 0x8000);
     const __m256i v    = _mm256_and_si256(_mm256_cmpeq_epi16(_mm256_and_si256(_mm256_set1_epi16(h), bits), bits), _mm256_set1_epi16(0x100));
     _mm256_store_si256((__m256i *) idx, _mm256_or_si256(v, _mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i *) lo))));
-}
-
-// the sums of 4 products: qword 0 has the values 0-15, 1: 32-47, 2: 16-31, 3: 48-63
-static MOE_RELU_INLINE __m256i sum2(__m256i a, __m256i b) {
-    return _mm256_add_epi16(_mm256_unpacklo_epi64(a, b), _mm256_unpackhi_epi64(a, b));
 }
 
 // a scale per 16 values, as 16 bits in the order of sum2
@@ -451,10 +456,13 @@ static inline up_rows_t get_up_rows(ggml_type type) {
 
 // a block of 256 units: it needs only its rows of up, and only its columns of down need it
 struct alignas(32) hidden {
-    uint8_t q[QK_K];
-    uint8_t any[QK_K/8]; // the group of 8 units has a unit that is not zero
-    float   d;           // the scale
-    float   pad[7];
+    uint8_t  q[QK_K];
+    uint32_t on[QK_K/32]; // a bit per unit that is not zero
+    float    d;           // the scale
+    float    pad[7];
+
+    // the units of a group of 8 that are not zero
+    uint32_t group(int g) const { return on[g/4] >> 8*(g%4) & 255; }
 };
 
 static inline void make_hidden(const float * y, float c, hidden & h) {
@@ -479,7 +487,6 @@ static inline void make_hidden(const float * y, float c, hidden & h) {
     const float vmax = hmax(m);
     h.d = vmax/255.0f;
     const __m256 s = _mm256_set1_ps(vmax > 0.0f ? 255.0f/vmax : 0.0f);
-    __m256i nz[8];
     for (int i = 0; i < 8; ++i) {
         __m256i v[4];
         for (int k = 0; k < 4; ++k) {
@@ -488,20 +495,14 @@ static inline void make_hidden(const float * y, float c, hidden & h) {
         const __m256i p = _mm256_packus_epi16(_mm256_packus_epi32(v[0], v[1]), _mm256_packus_epi32(v[2], v[3]));
         const __m256i q = _mm256_permutevar8x32_epi32(p, _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7));
         _mm256_store_si256((__m256i *) (h.q + 32*i), q);
-        nz[i] = _mm256_cmpeq_epi64(q, _mm256_setzero_si256());
-    }
-    for (int i = 0; i < 8; ++i) {
-        const int z = _mm256_movemask_pd(_mm256_castsi256_pd(nz[i]));
-        for (int k = 0; k < 4; ++k) {
-            h.any[4*i + k] = !(z >> k & 1);
-        }
+        h.on[i] = ~(uint32_t) _mm256_movemask_epi8(_mm256_cmpeq_epi8(q, _mm256_setzero_si256()));
     }
 }
 
 // ---- down by columns
 // a block has 256 columns: d [n_rows] F16 | scales, 4 bits per row for each group of 16 or 32 columns | 32 groups of 8 columns
-// a group of 8 columns: the low 8 bits of the indices, 1 or 2 per row | their high bits | the signs
-// 8 signs: a byte per row, 7 signs: a bit per row for each column, the 8th sign makes the number of negative values even
+// a group of 8 columns: the low 8 bits of the indices, 1 or 2 per row | their high bits | the signs, a bit per row for each column
+// 7 signs: the 8th one makes the number of negative values even
 
 struct form {
     int n_idx;       // indices per row and group of 8 columns
@@ -554,8 +555,6 @@ static MOE_RELU_INLINE __m256i planes_to_bytes(__m256i v) {
     return transpose_bits(_mm256_permutevar8x32_epi32(by, _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7))); // the qword k has the bytes k of the planes
 }
 
-static constexpr int max_rows = 1024;
-
 static inline void prefetch(const void * p, int64_t size) {
     for (int64_t i = 0; i < size; i += 64) {
         _mm_prefetch((const char *) p + i, _MM_HINT_T0);
@@ -580,15 +579,13 @@ static void down_group(const uint8_t * q, int64_t nr, const int16_t * scale, con
     }
     for (int64_t r = 0; r < nr; r += 32) {
         // the signs of 32 rows, a byte per row
-        const uint8_t * sg = sb;
-        if (f.n_sign == 8) {
-            sg = qs + r;
-        } else {
+        {
             const int64_t n = nr/8;
             const uint8_t * p = qs + r/8;
             const __m128i p0 = _mm_loadu_si32(p),       p1 = _mm_loadu_si32(p + n),   p2 = _mm_loadu_si32(p + 2*n), p3 = _mm_loadu_si32(p + 3*n);
             const __m128i p4 = _mm_loadu_si32(p + 4*n), p5 = _mm_loadu_si32(p + 5*n), p6 = _mm_loadu_si32(p + 6*n);
-            const __m128i p7 = _mm_xor_si128(_mm_xor_si128(_mm_xor_si128(p0, p1), _mm_xor_si128(p2, p3)), _mm_xor_si128(_mm_xor_si128(p4, p5), p6));
+            const __m128i p7 = f.n_sign == 8 ? _mm_loadu_si32(p + 7*n) :
+                _mm_xor_si128(_mm_xor_si128(_mm_xor_si128(p0, p1), _mm_xor_si128(p2, p3)), _mm_xor_si128(_mm_xor_si128(p4, p5), p6));
             // 8 planes of 4 bytes -> a qword per 8 rows
             const __m128i a0 = _mm_unpacklo_epi8(p0, p1), a1 = _mm_unpacklo_epi8(p2, p3), a2 = _mm_unpacklo_epi8(p4, p5), a3 = _mm_unpacklo_epi8(p6, p7);
             const __m128i b0 = _mm_unpacklo_epi16(a0, a1), b1 = _mm_unpacklo_epi16(a2, a3);
@@ -623,7 +620,7 @@ static void down_group(const uint8_t * q, int64_t nr, const int16_t * scale, con
             } else {
                 lev = gather4x2x4(tab.iq3s, idx + k, idx + 32 + k);
             }
-            const __m256i neg = signs32(sg + k);
+            const __m256i neg = signs32(sb + k);
             const __m256i v   = _mm256_sub_epi8(_mm256_xor_si256(lev, neg), neg);
             const __m256i sc  = _mm256_load_si256((const __m256i *) (scale + 4*(r + k)));
 #pragma GCC unroll 8
@@ -635,10 +632,297 @@ static void down_group(const uint8_t * q, int64_t nr, const int16_t * scale, con
     }
 }
 
+// ---- single columns of down: few units of a group are not zero, so their weights are found without the values of the others
+// a column needs from each code only the size of its own weight, one of 3 or 8: yes/no answers for all codes, 16 bytes per table
+
+// the bits 0-3 of a code select the byte, the bits 4-6 the bit, the bits above them the table
+// IQ2, sizes 8 25 43: larger than 8, equal to 43. IQ3, 8 sizes: the 3 bits of the number of the size
+template <ggml_type T>
+struct answers {
+    static constexpr form f  = form_of<T>::f;
+    static constexpr int  NU = 8/f.n_idx;            // columns per code
+    static constexpr int  NF = f.n_idx == 1 ? 2 : 3; // questions
+    static constexpr int  NT = 2 << f.hi_bits;       // tables per question
+    alignas(64) uint8_t t[NU][NF][NT][16];
+    alignas(16) uint8_t size[16];
+
+    answers() {
+        memset(this, 0, sizeof(*this));
+        static const uint8_t sizes[3][8] = { { 8, 25, 43 }, { 4, 12, 20, 28, 36, 44, 52, 62 }, { 1, 3, 5, 7, 9, 11, 13, 15 } };
+        const void * grid = T == GGML_TYPE_IQ2_XXS ? (const void *) iq2xxs_grid : T == GGML_TYPE_IQ2_XS ? (const void *) iq2xs_grid : T == GGML_TYPE_IQ2_S ? (const void *) iq2s_grid :
+            T == GGML_TYPE_IQ3_XXS ? (const void *) iq3xxs_grid : (const void *) iq3s_grid;
+        memcpy(size, sizes[NF == 2 ? 0 : T == GGML_TYPE_IQ3_XXS ? 1 : 2], 8);
+        for (int c = 0; c < 128*NT; ++c) {
+            for (int u = 0; u < NU; ++u) {
+                const int l = (int) (std::find(size, size + 8, ((const uint8_t *) grid)[c*NU + u]) - size);
+                for (int k = 0; k < NF; ++k) {
+                    if (NF == 2 ? l > k : (l >> k & 1) != 0) {
+                        t[u][k][c >> 7][c & 15] |= 1 << (c >> 4 & 7);
+                    }
+                }
+            }
+        }
+    }
+};
+
+// 32 codes: the index bytes for each table, the top bit is set if another table has the code, and the bit to test
+template <int HI>
+struct codes {
+    __m256i ix[2 << HI];
+    __m256i bit;
+
+    MOE_RELU_INLINE void set(const uint8_t * lo, const uint8_t * hi) {
+        const __m256i top = _mm256_set1_epi8(-128);
+        const __m256i v   = load32(lo);
+        ix[0] = _mm256_and_si256(v, _mm256_set1_epi8((char) 0x8f));
+        ix[1] = _mm256_xor_si256(ix[0], top);
+        __m256i m[2]; // -1 for a high bit that is set
+        if (HI == 1) {
+            m[0] = signs32(hi);
+        }
+        if (HI == 2) {
+            const __m256i place = _mm256_setr_epi8(0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 6, 6, 7, 7, 7, 7);
+            int64_t h;
+            memcpy(&h, hi, sizeof(h));
+            const __m256i w  = _mm256_shuffle_epi8(_mm256_set1_epi64x((long long) h), place);
+            const __m256i b0 = _mm256_set1_epi32(0x40100401);
+            const __m256i b1 = _mm256_add_epi8(b0, b0);
+            m[0] = _mm256_cmpeq_epi8(_mm256_and_si256(w, b0), b0);
+            m[1] = _mm256_cmpeq_epi8(_mm256_and_si256(w, b1), b1);
+        }
+        for (int k = 0; k < HI; ++k) {
+            const __m256i a = _mm256_and_si256(m[k], top);
+            const __m256i n = _mm256_xor_si256(a, top);
+#pragma GCC unroll 4
+            for (int i = 0; i < 2 << k; ++i) {
+                ix[(2 << k) + i] = _mm256_or_si256(ix[i], n);
+                ix[i]            = _mm256_or_si256(ix[i], a);
+            }
+        }
+        const __m256i bits = _mm256_broadcastsi128_si256(_mm_setr_epi8(1, 2, 4, 8, 16, 32, 64, -128, 1, 2, 4, 8, 16, 32, 64, -128));
+        bit = _mm256_shuffle_epi8(bits, _mm256_and_si256(_mm256_srli_epi16(v, 4), _mm256_set1_epi8(15)));
+    }
+};
+
+// the weights of 32 rows in column u of a code, without the scale
+template <ggml_type T>
+static MOE_RELU_INLINE __m256i column_values(const answers<T> & an, int u, const codes<form_of<T>::f.hi_bits> & c, const uint8_t * plane, __m256i sizes) {
+    typedef answers<T> A;
+    __m256i y[A::NF];
+#pragma GCC unroll 3
+    for (int k = 0; k < A::NF; ++k) {
+        __m256i x = _mm256_shuffle_epi8(_mm256_broadcastsi128_si256(_mm_load_si128((const __m128i *) an.t[u][k][0])), c.ix[0]);
+#pragma GCC unroll 8
+        for (int i = 1; i < A::NT; ++i) {
+            x = _mm256_or_si256(x, _mm256_shuffle_epi8(_mm256_broadcastsi128_si256(_mm_load_si128((const __m128i *) an.t[u][k][i])), c.ix[i]));
+        }
+        y[k] = _mm256_cmpeq_epi8(_mm256_and_si256(x, c.bit), c.bit);
+    }
+    __m256i size;
+    if (A::NF == 2) {
+        size = _mm256_xor_si256(_mm256_xor_si256(_mm256_set1_epi8(8), _mm256_and_si256(y[0], _mm256_set1_epi8(8 ^ 25))), _mm256_and_si256(y[1], _mm256_set1_epi8(25 ^ 43)));
+    } else {
+        // y[0] + 2 y[1] + 4 y[2] with the answers as 0 and -1, then the low 4 bits of the negative number
+        const __m256i n = _mm256_or_si256(_mm256_and_si256(y[0], _mm256_set1_epi8(1)), _mm256_and_si256(y[1], _mm256_set1_epi8(2)));
+        size = _mm256_shuffle_epi8(sizes, _mm256_or_si256(n, _mm256_and_si256(y[A::NF - 1], _mm256_set1_epi8(4))));
+    }
+    const __m256i neg = signs32(plane);
+    return _mm256_sub_epi8(_mm256_xor_si256(size, neg), neg);
+}
+
+// up to 4 columns of a scale group, ascending
+struct column_call {
+    int     n;
+    uint8_t u[4];
+};
+
+// N columns times nt hidden rows. sc, acc: 4 vectors of int32 per 32 rows
+template <ggml_type T, int N, bool ONE>
+static void add_columns(const answers<T> & an, const uint8_t * p, int64_t nr, const uint8_t * u, const __m256i * sc, int nt, const hidden * const * h, __m256i * const * acc) {
+    constexpr form f = form_of<T>::f;
+    typedef answers<T> A;
+    const uint8_t * lo[N];
+    const uint8_t * hi[N];
+    const uint8_t * pl[N];
+    alignas(32) uint8_t last[N][max_rows/8];
+    for (int i = 0; i < N; ++i) {
+        const uint8_t * q = p + f.groups(nr) + u[i]/8*f.group(nr);
+        const uint8_t * s = q + f.sign(nr);
+        const int       j = u[i]%8/A::NU;
+        lo[i] = q + j*nr;
+        hi[i] = q + f.hi(nr) + j*f.hi_bits*nr/8;
+        pl[i] = s + u[i]%8*nr/8;
+        if (f.n_sign == 7 && u[i]%8 == 7) {
+            for (int64_t k = 0; k < nr/8; k += 32) {
+                __m256i v = load32(s + k);
+                for (int b = 1; b < 7; ++b) {
+                    v = _mm256_xor_si256(v, load32(s + b*nr/8 + k));
+                }
+                store32(last[i] + k, v);
+            }
+            pl[i] = last[i];
+        }
+    }
+    __m256i   x[8][2];
+    __m256i * a[8] = { acc[0] };
+    x[0][0] = x[0][1] = _mm256_setzero_si256();
+    int n = 0;
+    for (int t = 0; t < nt; ++t) {
+        uint8_t v[4] = {};
+        for (int i = 0; i < N; ++i) {
+            v[i] = h[t]->q[u[i]];
+        }
+        if (v[0] | v[1] | v[2] | v[3]) {
+            x[n][0] = _mm256_set1_epi16((short) (v[0] | v[1] << 8));
+            x[n][1] = _mm256_set1_epi16((short) (v[2] | v[3] << 8));
+            a[n++]  = acc[t];
+        }
+    }
+    const __m256i sizes = _mm256_broadcastsi128_si256(_mm_load_si128((const __m128i *) an.size));
+    const __m256i zero  = _mm256_setzero_si256();
+    for (int64_t r = 0; r < nr; r += 32) {
+        codes<f.hi_bits> c;
+        __m256i v[N];
+#pragma GCC unroll 4
+        for (int i = 0; i < N; ++i) {
+            if (i == 0 || lo[i] != lo[i - 1]) {
+                c.set(lo[i] + r, hi[i] + r*f.hi_bits/8);
+            }
+            v[i] = column_values<T>(an, u[i]%A::NU, c, pl[i] + r/8, sizes);
+        }
+        const __m256i a0 = _mm256_unpacklo_epi8(v[0], N > 1 ? v[N > 1 ? 1 : 0] : zero);
+        const __m256i a1 = _mm256_unpackhi_epi8(v[0], N > 1 ? v[N > 1 ? 1 : 0] : zero);
+        const __m256i b0 = N > 2 ? _mm256_unpacklo_epi8(v[N > 2 ? 2 : 0], N > 3 ? v[N > 3 ? 3 : 0] : zero) : zero;
+        const __m256i b1 = N > 2 ? _mm256_unpackhi_epi8(v[N > 2 ? 2 : 0], N > 3 ? v[N > 3 ? 3 : 0] : zero) : zero;
+        const __m256i * s = sc + r/8;
+        for (int t = 0; t < (ONE ? 1 : n); ++t) {
+            // two products of at most 255*62 fit into 16 bits, 4 do not
+            const __m256i p0 = _mm256_maddubs_epi16(x[t][0], a0);
+            const __m256i p1 = _mm256_maddubs_epi16(x[t][0], a1);
+            const __m256i q0 = N > 2 ? _mm256_maddubs_epi16(x[t][1], b0) : zero;
+            const __m256i q1 = N > 2 ? _mm256_maddubs_epi16(x[t][1], b1) : zero;
+            __m256i * y = a[t] + r/8;
+            y[0] = _mm256_add_epi32(y[0], _mm256_madd_epi16(_mm256_unpacklo_epi16(p0, q0), s[0]));
+            y[1] = _mm256_add_epi32(y[1], _mm256_madd_epi16(_mm256_unpackhi_epi16(p0, q0), s[1]));
+            y[2] = _mm256_add_epi32(y[2], _mm256_madd_epi16(_mm256_unpacklo_epi16(p1, q1), s[2]));
+            y[3] = _mm256_add_epi32(y[3], _mm256_madd_epi16(_mm256_unpackhi_epi16(p1, q1), s[3]));
+        }
+    }
+}
+
+// a block of 256 columns, acc: [4*nr/32] per hidden row, zero at the start
+template <ggml_type T>
+static void down_block_columns(const uint8_t * p, int64_t nr, int nt, const hidden * const * h, __m256i * const * acc) {
+    constexpr form f = form_of<T>::f;
+    static const answers<T> an;
+
+    column_call calls[QK_K];
+    int first[QK_K/16 + 1]; // the first call of a scale group
+    int n_calls = 0;
+    const int n_groups = QK_K/f.scale_group;
+    for (int s = 0; s < n_groups; ++s) {
+        first[s] = n_calls;
+        uint32_t m = 0; // the columns that a hidden row uses
+        for (int t = 0; t < nt; ++t) {
+            m |= f.scale_group == 32 ? h[t]->on[s] : h[t]->on[s/2] >> 16*(s%2) & 0xffff;
+        }
+        while (m != 0) {
+            column_call & c = calls[n_calls++];
+            c.n = 0;
+            for (; c.n < 4 && m != 0; m &= m - 1) {
+                c.u[c.n++] = (uint8_t) (s*f.scale_group + __builtin_ctz(m));
+            }
+        }
+    }
+    first[n_groups] = n_calls;
+
+    // the parts that a call reads
+    const auto fetch = [&](const column_call & c) {
+        int last = -1;
+        for (int i = 0; i < c.n; ++i) {
+            const int g = c.u[i]/8;
+            const int j = c.u[i]%8/answers<T>::NU;
+            const uint8_t * q = p + f.groups(nr) + g*f.group(nr);
+            const uint8_t * s = q + f.sign(nr);
+            if (last != 2*g + j) {
+                last = 2*g + j;
+                prefetch(q + j*nr, nr);
+                if (f.hi_bits > 0) {
+                    prefetch(q + f.hi(nr) + j*f.hi_bits*nr/8, f.hi_bits*nr/8);
+                }
+            }
+            if (f.n_sign == 7 && c.u[i]%8 == 7) {
+                prefetch(s, f.n_sign*nr/8);
+            } else {
+                prefetch(s + c.u[i]%8*nr/8, nr/8);
+            }
+        }
+    };
+    for (int k = 0; k < std::min(n_calls, 2); ++k) {
+        fetch(calls[k]);
+    }
+
+    alignas(32) __m256i sc[max_rows/8];
+    for (int s = 0; s < n_groups; ++s) {
+        if (first[s] == first[s + 1]) {
+            continue;
+        }
+        const uint8_t * ps = p + f.scales(nr) + s*nr/2;
+        const __m256i   o  = _mm256_broadcastsi128_si256(_mm_setr_epi8(0, -1, 0, -1, 1, -1, 1, -1, 2, -1, 2, -1, 3, -1, 3, -1));
+        const __m128i   m4 = _mm_set1_epi8(15);
+        for (int64_t r = 0; r < nr; r += 32) {
+            // 2 s + 1, twice per row, in the order of the sums
+            const __m128i b = _mm_loadu_si128((const __m128i *) (ps + r/2));
+            const __m128i l = _mm_and_si128(b, m4);
+            const __m128i g = _mm_and_si128(_mm_srli_epi16(b, 4), m4);
+            __m256i v = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_unpacklo_epi8(l, g)), _mm_unpackhi_epi8(l, g), 1);
+            v = _mm256_or_si256(_mm256_add_epi8(v, v), _mm256_set1_epi8(1));
+#pragma GCC unroll 4
+            for (int k = 0; k < 4; ++k) {
+                sc[r/8 + k] = _mm256_shuffle_epi8(v, _mm256_or_si256(o, _mm256_and_si256(_mm256_set1_epi16((short) (4*k)), _mm256_set1_epi16(255))));
+            }
+        }
+        for (int k = first[s]; k < first[s + 1]; ++k) {
+            if (k + 2 < n_calls) {
+                fetch(calls[k + 2]);
+            }
+            const column_call & c = calls[k];
+            if (nt == 1) {
+                switch (c.n) {
+                    case 1: add_columns<T, 1, true>(an, p, nr, c.u, sc, nt, h, acc); break;
+                    case 2: add_columns<T, 2, true>(an, p, nr, c.u, sc, nt, h, acc); break;
+                    case 3: add_columns<T, 3, true>(an, p, nr, c.u, sc, nt, h, acc); break;
+                    case 4: add_columns<T, 4, true>(an, p, nr, c.u, sc, nt, h, acc); break;
+                }
+            } else {
+                switch (c.n) {
+                    case 1: add_columns<T, 1, false>(an, p, nr, c.u, sc, nt, h, acc); break;
+                    case 2: add_columns<T, 2, false>(an, p, nr, c.u, sc, nt, h, acc); break;
+                    case 3: add_columns<T, 3, false>(an, p, nr, c.u, sc, nt, h, acc); break;
+                    case 4: add_columns<T, 4, false>(an, p, nr, c.u, sc, nt, h, acc); break;
+                }
+            }
+        }
+    }
+}
+
+// for this number of tokens the single columns are faster than the groups of 8, the results are the same
+template <ggml_type T>
+static constexpr bool down_single(int nt) {
+    return T == GGML_TYPE_IQ2_S ? nt < 2 : T == GGML_TYPE_IQ3_S ? nt < 5 : true;
+}
+
+// adds 8 rows: their scales at d times k times the sums
+static MOE_RELU_INLINE void add_rows(const uint8_t * d, __m256 k, __m256i sum, float * out) {
+    __m256 y = _mm256_mul_ps(_mm256_mul_ps(_mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) d)), k), _mm256_cvtepi32_ps(sum));
+    __asm__("" : "+x"(y)); // no FMA: the compiler makes one of the two, and the result of a single block must have the same bits
+    _mm256_storeu_ps(out, _mm256_add_ps(y, _mm256_loadu_ps(out)));
+}
+
 // the blocks [b0, b1) of a down matrix with nr rows, a multiple of 32, times nt hidden rows: added to out[t][0 .. nr - 1]
 // h[t]: the blocks of hidden units from b0 on
 // the sum of the results of single blocks, in their order, gives the same bits
-template <ggml_type T>
+template <ggml_type T, bool SINGLE>
 static void down_columns_n(const uint8_t * w, int64_t nr, int b0, int b1, int nt, const hidden * const * h, float * const * out) {
     constexpr form f = form_of<T>::f;
     const int64_t size_group = f.group(nr);
@@ -656,13 +940,34 @@ static void down_columns_n(const uint8_t * w, int64_t nr, int b0, int b1, int nt
         for (int g = 0; g < 32; ++g) {
             bool any = false;
             for (int t = 0; t < nt; ++t) {
-                any = any || h[t][b - b0].any[g];
+                any = any || h[t][b - b0].group(g) != 0;
             }
             if (any) {
                 list[n_list++] = g;
             }
         }
         if (n_list == 0) {
+            continue;
+        }
+        if (SINGLE) {
+            const hidden * hb[8];
+            __m256i *      ab[8];
+            for (int t = 0; t < nt; ++t) {
+                hb[t] = &h[t][b - b0];
+                ab[t] = (__m256i *) acc[t];
+                memset(acc[t], 0, nr*sizeof(int32_t));
+            }
+            down_block_columns<T>(p, nr, nt, hb, ab);
+            for (int t = 0; t < nt; ++t) {
+                const __m256 k = _mm256_set1_ps(hb[t]->d*form_of<T>::k);
+                for (int64_t r = 0; r < nr; r += 32) {
+                    const __m256i * y = ab[t] + r/8;
+                    add_rows(p + 2*r,      k, _mm256_permute2x128_si256(y[0], y[1], 0x20), out[t] + r);
+                    add_rows(p + 2*r + 16, k, _mm256_permute2x128_si256(y[2], y[3], 0x20), out[t] + r + 8);
+                    add_rows(p + 2*r + 32, k, _mm256_permute2x128_si256(y[0], y[1], 0x31), out[t] + r + 16);
+                    add_rows(p + 2*r + 48, k, _mm256_permute2x128_si256(y[2], y[3], 0x31), out[t] + r + 24);
+                }
+            }
             continue;
         }
         for (int l = 0; l < std::min(n_list, 2); ++l) {
@@ -695,7 +1000,7 @@ static void down_columns_n(const uint8_t * w, int64_t nr, int b0, int b1, int nt
             int32_t * a[8];
             int n = 0;
             for (int t = 0; t < nt; ++t) {
-                if (h[t][b - b0].any[g]) {
+                if (h[t][b - b0].group(g) != 0) {
                     memcpy(&x[n], h[t][b - b0].q + 8*g, 8);
                     a[n++] = acc[t];
                 }
@@ -717,10 +1022,7 @@ static void down_columns_n(const uint8_t * w, int64_t nr, int b0, int b1, int nt
             const __m256 k = _mm256_set1_ps(h[t][b - b0].d*form_of<T>::k);
             for (int64_t r = 0; r < nr; r += 8) {
                 const __m256i v = _mm256_hadd_epi32(_mm256_load_si256((const __m256i *) (acc[t] + 2*r)), _mm256_load_si256((const __m256i *) (acc[t] + 2*r + 8)));
-                const __m256  d = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) (p + 2*r)));
-                __m256 y = _mm256_mul_ps(_mm256_mul_ps(d, k), _mm256_cvtepi32_ps(_mm256_permute4x64_epi64(v, 0xd8)));
-                __asm__("" : "+x"(y)); // no FMA: the compiler makes one of the two, and the result of a single block must have the same bits
-                _mm256_storeu_ps(out[t] + r, _mm256_add_ps(y, _mm256_loadu_ps(out[t] + r)));
+                add_rows(p + 2*r, k, _mm256_permute4x64_epi64(v, 0xd8), out[t] + r);
             }
         }
     }
@@ -731,7 +1033,12 @@ typedef void (*down_columns_t)(const uint8_t * w, int64_t nr, int b0, int b1, in
 template <ggml_type T>
 static void down_columns(const uint8_t * w, int64_t nr, int b0, int b1, int nt, const hidden * const * h, float * const * out) {
     for (; nt > 0; nt -= 8, h += 8, out += 8) {
-        down_columns_n<T>(w, nr, b0, b1, std::min(nt, 8), h, out);
+        const int n = std::min(nt, 8);
+        if (down_single<T>(n)) {
+            down_columns_n<T, true>(w, nr, b0, b1, n, h, out);
+        } else {
+            down_columns_n<T, false>(w, nr, b0, b1, n, h, out);
+        }
     }
 }
 
@@ -825,9 +1132,6 @@ template <> struct block_of<GGML_TYPE_IQ2_XS>  { typedef block_iq2_xs  type; };
 template <> struct block_of<GGML_TYPE_IQ2_S>   { typedef block_iq2_s   type; };
 template <> struct block_of<GGML_TYPE_IQ3_XXS> { typedef block_iq3_xxs type; };
 template <> struct block_of<GGML_TYPE_IQ3_S>   { typedef block_iq3_s   type; };
-
-static inline __m256i load32 (const void * p)      { return _mm256_loadu_si256((const __m256i *) p); }
-static inline void    store32(void * p, __m256i v) { _mm256_storeu_si256((__m256i *) p, v); }
 
 // the parts of row r, sc: up to 8 bytes of scales
 static MOE_RELU_INLINE void read_block(const block_iq2_xxs & w, parts & x, int r, uint8_t * sc) {
@@ -993,14 +1297,13 @@ static void to_columns(const void * src, uint8_t * dst, int64_t nr, int64_t n) {
                     }
                 }
                 __m256i s = load32(y.sg[g]);
-                if (f.n_sign == 8) {
-                    store32(q + f.sign(nr) + r0, s);
-                } else {
-                    for (int u = 6; u >= 0; --u) {
-                        s = _mm256_add_epi8(s, s);
-                        const int32_t m = _mm256_movemask_epi8(s);
-                        memcpy(q + f.sign(nr) + u*nr/8 + r0/8, &m, 4);
-                    }
+                if (f.n_sign == 7) {
+                    s = _mm256_add_epi8(s, s);
+                }
+                for (int u = f.n_sign - 1; u >= 0; --u) {
+                    const int32_t m = _mm256_movemask_epi8(s);
+                    memcpy(q + f.sign(nr) + u*nr/8 + r0/8, &m, 4);
+                    s = _mm256_add_epi8(s, s);
                 }
             }
         }
@@ -1032,15 +1335,11 @@ static void to_rows(const uint8_t * src, void * dst, int64_t nr, int64_t n) {
                         store32(y.hi[j][g], _mm256_and_si256(v, _mm256_set1_epi8(3)));
                     }
                 }
-                if (f.n_sign == 8) {
-                    store32(y.sg[g], load32(q + f.sign(nr) + r0));
-                } else {
-                    alignas(32) uint32_t pl[8] = {};
-                    for (int u = 0; u < 7; ++u) {
-                        memcpy(&pl[u], q + f.sign(nr) + u*nr/8 + r0/8, 4);
-                    }
-                    store32(y.sg[g], planes_to_bytes(load32(pl)));
+                alignas(32) uint32_t pl[8] = {};
+                for (int u = 0; u < f.n_sign; ++u) {
+                    memcpy(&pl[u], q + f.sign(nr) + u*nr/8 + r0/8, 4);
                 }
+                store32(y.sg[g], planes_to_bytes(load32(pl)));
             }
             for (int j = 0; j < f.n_idx; ++j) {
                 transpose32(y.lo[j], x.lo[j]);

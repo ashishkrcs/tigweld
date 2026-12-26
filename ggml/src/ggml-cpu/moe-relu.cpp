@@ -206,7 +206,7 @@ ggml_cpu_moe_relu * ggml_cpu_moe_relu_new(const ggml_cpu_moe_relu_params * param
     l->down_columns = moe_relu::get_down_columns(params->type_down);
     l->row_up       = ggml_row_size(params->type_up, params->n_embd);
     l->n_blocks     = (int) (params->n_ff/QK_K);
-    moe_relu::form f;
+    moe_relu::form f = {};
     moe_relu::get_form(params->type_down, f);
     l->size_block   = f.block(params->n_embd);
     l->size_scales  = f.groups(params->n_embd);
