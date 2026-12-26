@@ -1182,6 +1182,11 @@ static int ggml_cuda_try_fuse_moe_relu(ggml_backend_cuda_context * cuda_ctx, ggm
     p.n_slots     = n_slots;
     p.n_tokens    = n_tokens;
     p.clamp       = clamp;
+    static bool said = false;
+    if (!said) {
+        said = true;
+        GGML_LOG_INFO("%s: two kernels for the experts of a layer (first %s, %s)\n", __func__, ggml_type_name(p.type_up), ggml_type_name(p.type_down));
+    }
     // the last kernel reads only the scratch and the weights, so dst may have the memory of an input
     ggml_cuda_pool_alloc<char> scratch(cuda_ctx->pool(), ggml_cuda_moe_relu_scratch(n_slots, n_tokens));
     ggml_cuda_moe_relu_launch(p, scratch.get(), cuda_ctx->stream());
