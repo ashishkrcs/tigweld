@@ -11,6 +11,9 @@ public:
     llama_io_write_i() = default;
     virtual ~llama_io_write_i() = default;
 
+    // write the state as it was before the token at this position, -1 for the last state. Only a KV cache can do it
+    int32_t pos_end = -1;
+
     virtual void write(const void * src, size_t size) = 0;
     virtual void write_tensor(ggml_tensor * tensor, size_t offset, size_t size) = 0;
 
