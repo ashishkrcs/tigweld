@@ -1723,6 +1723,12 @@ struct ft_spec_adaptive {
     float decay    = 0.99f; // the counts lose this factor per step, so the scale follows the content
     float prior    = 2.0f;  // weight of the unscaled prob, in tokens
 
+    // TIGWELD_SPEC_ADAPTIVE_CURVE: ms of a step with 1, 2, .. rows. t_tok is then the mean time per token of the last steps
+    std::vector<float> curve;
+    float margin = 1.0f; // the gain that a row needs, relative to its cost
+    float s_ms   = 0.0f;
+    float s_tok  = 0.0f;
+
     // per bin: observed drafts (n accepted, sum of their probs) and all drafts made (count, sum of their probs)
     float n_acc[N_BIN] = {};
     float p_obs[N_BIN] = {};
@@ -1740,6 +1746,21 @@ struct ft_spec_adaptive {
         t_draft  = ft_env_float("TIGWELD_SPEC_ADAPTIVE_T_DRAFT",  t_draft);
         decay    = ft_env_float("TIGWELD_SPEC_ADAPTIVE_DECAY",    decay);
         prior    = std::max(1e-3f, ft_env_float("TIGWELD_SPEC_ADAPTIVE_PRIOR", prior));
+        margin   = ft_env_float("TIGWELD_SPEC_ADAPTIVE_MARGIN", margin);
+        const char * c = getenv("TIGWELD_SPEC_ADAPTIVE_CURVE");
+        for (; c != nullptr && *c != 0; c = strchr(c, ',') ? strchr(c, ',') + 1 : nullptr) {
+            curve.push_back((float) atof(c));
+        }
+    }
+
+    // after a step with n_draft drafts
+    void step(int n_draft, int n_accepted) {
+        if (curve.empty()) {
+            return;
+        }
+        s_ms  = decay*s_ms  + curve[std::min<size_t>(n_draft, curve.size() - 1)];
+        s_tok = decay*s_tok + n_accepted + 1;
+        t_tok = s_ms/s_tok;
     }
 
     static int bin(float p) {
@@ -1778,9 +1799,10 @@ struct ft_spec_adaptive {
         }
     }
 
-    // keep a draft token when its joint acceptance q pays for its verify row
-    bool keep(float q) const {
-        return q*t_tok >= t_verify;
+    // keep a draft token when its joint acceptance q pays for its verify row, n: the drafts before it
+    bool keep(float q, size_t n) const {
+        const float cost = n + 1 < curve.size() ? curve[n + 1] - curve[n] : t_verify;
+        return q*t_tok >= margin*cost;
     }
 
     // run one more draft graph when the token it makes is expected to pay for the graph: the next prob follows
@@ -1949,7 +1971,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                         // before the draw: a choice that depends on the drawn token would change the output distribution
                         ad.made(1.0f / sum);
                         joint *= ad.cal(1.0f / sum);
-                        if (!ad.keep(joint)) {
+                        if (!ad.keep(joint, result.size())) {
                             break;
                         }
                         draft_p[seq_id].push_back(1.0f / sum);
@@ -2000,6 +2022,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             for (size_t i = 0; i < p.size() && i <= n_accepted; ++i) {
                 ad.observe(p[i], i < n_accepted);
             }
+            ad.step(p.size(), n_accepted);
         }
         p.clear();
     }
@@ -2865,7 +2888,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 if (ad.on) {
                     ad.made(p_top);
                     const float q = draft_q[seq_id]*ad.cal(p_top);
-                    keep = keep && ad.keep(q);
+                    keep = keep && ad.keep(q, result.size());
                     if (keep) {
                         draft_q[seq_id] = q;
                         draft_p[seq_id].push_back(p_top);
