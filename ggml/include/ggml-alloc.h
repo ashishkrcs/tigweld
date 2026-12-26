@@ -78,6 +78,7 @@ struct ggml_gallocr_graph_range {
     void *   base;
     size_t   size;
     size_t   used;
+    ggml_backend_buffer_t buffer;
     uint64_t gen;  // changes when the buffer is allocated again, also if it has the same address
 };
 

@@ -26,10 +26,12 @@ struct ggml_split_head_row {
 };
 
 struct ggml_split_head {
+    int64_t n_embd; // GGML_SPLIT_HEAD_EMBD, or a larger multiple of 512: then there is only plane1, see below
     int64_t n_vocab;
     int64_t n_list;
 
-    const void * rows; // Q6_K [n_vocab], all exact rows, pinned host memory
+    const void * rows;       // all exact rows, pinned host memory. Q6_K [n_vocab], or Q3_K for a larger n_embd
+    int64_t      row_stride; // in bytes
 
     // device memory
     const int32_t  * ids;    // [n_list] tokens with an exact row on the device
@@ -42,7 +44,15 @@ struct ggml_split_head {
 
     float dir_scale[GGML_SPLIT_HEAD_DIRS];
     float margin; // in sigma
+
+    // logit = cap*tanh(scale*value/cap). 0: no scale, no cap
+    float scale;
+    float cap;
+    float cut; // tokens whose logit is not within cut of the best one can be missing. 0: off
 };
+
+// The layout for a larger n_embd: dirs are not rotated. Value i of the rest goes to the place (i%n)*512 + i/n with n = n_embd/512, then the signs change,
+// and each part of 512 values gets a Hadamard transform of its own. A row has 1 bit per value, all rows that can be above the threshold are read from the host.
 
 struct ggml_split_head_logit {
     int32_t id;

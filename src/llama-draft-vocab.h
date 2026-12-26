@@ -19,6 +19,8 @@ struct llama_model;
 //
 // TIGWELD_SPLIT_HEAD: file with the directions for llama_split_head_encode
 // the output matrix can stay in host memory then (-ot "^output\.weight$=CPU"), the target context also uses the list, see ggml-split-head.h
+// TIGWELD_SPLIT_HEAD_MARGIN: in sigma, 6 or 4 (n_embd > 2048, 1 bit per value)
+// TIGWELD_SPLIT_HEAD_CUT:    tokens can be missing if their logit is this much below the best one, 0 (off)
 class llama_draft_vocab {
 public:
     // nullptr if there is no list or the output matrix cannot be read by rows
@@ -38,7 +40,7 @@ public:
     const std::vector<llama_token> & get_list() const { return list; }
 
 private:
-    bool create_split(const char * path_dirs, ggml_backend_buffer_type_t buft);
+    bool create_split(const llama_model & model, const char * path_dirs, ggml_backend_buffer_type_t buft);
 
     const ggml_tensor *     output = nullptr;
     ggml_context_ptr        ctx;
@@ -49,6 +51,7 @@ private:
     ggml_tensor *           rows   = nullptr;
     ggml_tensor *           listed = nullptr; // I32, a bit per token
     ggml_split_head         split  = {};
+    ggml_backend_buffer_ptr buf_rows;         // pinned copy of the output matrix
 
     std::vector<llama_token> list;
     std::vector<uint32_t>    has;    // a bit per token of the vocabulary

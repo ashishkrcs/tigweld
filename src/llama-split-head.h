@@ -18,3 +18,6 @@ struct llama_split_head_copy {
 // rows: [n_vocab] rows of GGML_SPLIT_HEAD_EMBD values
 // dirs: [GGML_SPLIT_HEAD_DIRS][GGML_SPLIT_HEAD_EMBD] orthogonal directions of length 1, the ones with the most energy of the states
 llama_split_head_copy llama_split_head_encode(const void * rows, ggml_type type, int64_t n_vocab, const float * dirs);
+
+// the same for a larger n_embd that is a multiple of 512, plane2 stays empty
+llama_split_head_copy llama_split_head_encode_wide(const void * rows, ggml_type type, int64_t n_vocab, int64_t n_embd, const float * dirs);

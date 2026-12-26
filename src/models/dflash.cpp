@@ -1,5 +1,6 @@
 #include "models.h"
 
+#include "llama-draft-vocab.h"
 #include "llama-impl.h"
 #include "llama-kv-cache.h"
 #include "llama-kv-cache-iswa.h"
@@ -654,8 +655,12 @@ ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tok
 }
 
 ggml_tensor * llama_model_dflash::graph_base::build_logits(ggml_tensor * cur) {
-    auto * output = get_lm_head(*this, model);
-    cur = build_lora_mm(output, cur);
+    // the selector needs only the best tokens, so the list of the target is enough
+    if (model.dflash_selector_hidden && !model.output && !model.d2t && draft_vocab && draft_vocab->get_rows()) {
+        cur = ggml_mul_mat(ctx0, draft_vocab->get_rows(), cur);
+    } else {
+        cur = build_lora_mm(get_lm_head(*this, model), cur);
+    }
 
     // a padded lm head (e.g. shared from the target): drop the rows past the vocabulary
     if (!model.d2t && cur->ne[0] > (int64_t) model.vocab.n_tokens()) {

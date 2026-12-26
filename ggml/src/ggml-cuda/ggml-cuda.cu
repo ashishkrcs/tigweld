@@ -1276,6 +1276,7 @@ struct ggml_backend_cuda_buffer_context {
     int device;
     void * dev_ptr = nullptr;
     std::string name;
+    bool mapped = false; // pinned host memory
 
 #ifdef GGML_USE_HIP
     // hipMemcpyAsync() from pageable memory keeps the source range mapped for DMA.
@@ -1365,6 +1366,10 @@ struct ggml_backend_cuda_buffer_context {
             CUDA_CHECK(cudaStreamDestroy(staged_stream));
         }
 #endif // GGML_USE_HIP
+        if (mapped) {
+            CUDA_CHECK(cudaFreeHost(dev_ptr));
+            return;
+        }
         ggml_cuda_one_range * range = ggml_cuda_one_range::get(device);
         if (range == nullptr || !range->free(dev_ptr, device)) {
             CUDA_CHECK(cudaFree(dev_ptr));
@@ -1712,6 +1717,43 @@ ggml_backend_buffer_type_t ggml_backend_cuda_buffer_type(int device) {
     }
 
     return &ggml_backend_cuda_buffer_types[device];
+}
+
+// pinned host memory that the device reads over PCIe, for tables of which a graph needs a few rows
+static ggml_backend_buffer_t ggml_backend_cuda_mapped_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
+    ggml_backend_cuda_buffer_type_context * buft_ctx = (ggml_backend_cuda_buffer_type_context *) buft->context;
+
+    ggml_cuda_set_device(buft_ctx->device);
+
+    void * ptr = ggml_cuda_host_malloc(size);
+    if (ptr == nullptr) {
+        return nullptr;
+    }
+
+    ggml_backend_cuda_buffer_context * ctx = new ggml_backend_cuda_buffer_context(buft_ctx->device, ptr);
+    ctx->mapped = true;
+
+    return ggml_backend_buffer_init(buft, ggml_backend_cuda_buffer_interface, ctx, size);
+}
+
+static ggml_backend_buffer_type_t ggml_backend_cuda_mapped_buffer_type(ggml_backend_dev_t dev) {
+    static std::mutex mutex;
+    std::lock_guard<std::mutex> lock(mutex);
+
+    static std::map<int, ggml_backend_buffer_type> bufts;
+
+    const int device = ((ggml_backend_cuda_buffer_type_context *) ggml_backend_dev_buffer_type(dev)->context)->device;
+    auto it = bufts.find(device);
+    if (it == bufts.end()) {
+        ggml_backend_buffer_type buft = {
+            /* .iface    = */ ggml_backend_cuda_buffer_type_interface,
+            /* .device   = */ dev,
+            /* .context  = */ new ggml_backend_cuda_buffer_type_context{device, GGML_CUDA_NAME + std::to_string(device) + "_Mapped"},
+        };
+        buft.iface.alloc_buffer = ggml_backend_cuda_mapped_buffer_type_alloc_buffer;
+        it = bufts.emplace(device, buft).first;
+    }
+    return &it->second;
 }
 
 // Communication context for multi-GPU AllReduce during tensor parallelism.
@@ -4967,6 +5009,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_host_range_move") == 0) {
         return (void *)ggml_backend_cuda_host_range_move;
+    }
+    if (strcmp(name, "ggml_backend_dev_mapped_buffer_type") == 0) {
+        return (void *) ggml_backend_cuda_mapped_buffer_type;
     }
     if (strcmp(name, "ggml_backend_cuda_ring_i") == 0) {
         return (void *) ggml_cuda_weight_ring_interface();

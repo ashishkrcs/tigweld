@@ -25,11 +25,16 @@ namespace {
 
 // finds the layout with the shortest step for a few tokens, the times are from an RTX 2070 (PCIe 3.0) and a Ryzen 3900X
 struct planner {
+    static constexpr int MAX_ROWS = 8;
+
+    // the times for a number of tokens
+    struct times {
+        std::vector<double> dev; // of n steps on the device, ns
+        double cpu = 0.0;        // of a step on the CPU, ns
+    };
     struct layer {
-        double file[3];  // bytes of a step of gate, up and down
-        double speed[3]; // of the device, GB/s
-        double packed;   // bytes on the CPU
-        double size;     // bytes on the device
+        times  t[MAX_ROWS];
+        double size; // bytes of a step on the device
         bool   swa;
     };
     // in steps
@@ -40,14 +45,12 @@ struct planner {
         std::vector<int> region;
     };
 
-    static constexpr double SPEED_CPU  = 60.0;
     static constexpr double SPEED_PCIE = 12.8;
-    static constexpr double SHARED     = 0.83;   // the speed of the CPU while the device reads the host memory
-    static constexpr double T_ATTN     = 0.47e6; // ns
+    static constexpr double SHARED     = 0.85;   // the speed of the CPU while the device reads the host memory
+    static constexpr double T_ATTN     = 0.34e6; // ns, with the copy to the host
     static constexpr double T_CELL     = 6.5;    // per cell of a layer without SWA
-    static constexpr double T_START    = 0.05e6;
-    static constexpr double T_MATMUL   = 0.012e6;
-    static constexpr double T_REST     = 8.0e6;  // of a step, after the last layer
+    static constexpr double T_BACK     = 0.035e6;
+    static constexpr double T_REST     = 9.6e6;  // of a step, after the last layer
 
     int n_steps = 0;
     int n_slots = 0;
@@ -57,28 +60,71 @@ struct planner {
     double min_slot = 0.0;
     std::vector<layer>  layers;
     std::vector<double> regions;
+    std::vector<bool>   shrinks; // with the cells in use
+    double weights[MAX_ROWS] = {}; // how often a step has this number of tokens
 
-    static double speed_dev(ggml_type type) {
+    // the times of 1..8 tokens relative to 5
+    static double scale_wave(int rows) {
+        static const double v[MAX_ROWS] = { 0.60, 0.657, 0.775, 0.851, 1.0, 1.052, 1.128, 1.190 };
+        return v[rows - 1];
+    }
+    static double scale_cols(int rows) {
+        static const double v[MAX_ROWS] = { 0.59, 0.646, 0.762, 0.821, 1.0, 1.053, 1.120, 1.172 };
+        return v[rows - 1];
+    }
+    static double scale_cpu(int rows) {
+        static const double v[MAX_ROWS] = { 0.83, 0.850, 0.900, 0.950, 1.0, 1.150, 1.290, 1.460 };
+        return v[rows - 1];
+    }
+    static double scale_attn(int rows) {
+        static const double v[MAX_ROWS] = { 0.90, 0.907, 0.907, 0.918, 1.0, 1.040, 1.085, 1.133 };
+        return v[rows - 1];
+    }
+
+    // gate and up: the device has 36 units, each one takes 64 rows at a time, so the time grows in steps of 36*64 rows
+    static double time_wave(ggml_type type) {
         switch (type) {
-            case GGML_TYPE_IQ1_S:   return 145.0;
-            case GGML_TYPE_IQ1_M:   return 150.0;
-            case GGML_TYPE_IQ2_XXS: return 156.0;
-            case GGML_TYPE_IQ2_XS:  return 166.0;
-            case GGML_TYPE_IQ2_S:   return 177.0;
-            case GGML_TYPE_IQ3_XXS:
-            case GGML_TYPE_IQ3_S:   return 206.0;
-            case GGML_TYPE_Q2_0:    return 260.0;
-            case GGML_TYPE_Q3_K:    return 200.0;
-            default:                return 167.0;
+            case GGML_TYPE_Q2_0:    return 17.1e3;
+            case GGML_TYPE_IQ1_S:   return 19.7e3;
+            case GGML_TYPE_IQ1_M:   return 21.3e3;
+            case GGML_TYPE_IQ2_XXS: return 22.7e3;
+            case GGML_TYPE_IQ2_XS:  return 23.5e3;
+            case GGML_TYPE_IQ2_S:   return 24.2e3;
+            case GGML_TYPE_IQ3_XXS: return 24.7e3;
+            case GGML_TYPE_IQ3_S:   return 25.5e3;
+            case GGML_TYPE_Q2_K:    return 27.0e3;
+            default:                return 27.9e3;
         }
     }
 
-    double time_dev(const layer & l, int n) const {
-        double t = n > 0 ? T_MATMUL : 0.0;
-        for (int i = 0; i < 3 && n > 0; ++i) {
-            t += T_MATMUL + l.file[i]*n/l.speed[i];
+    // down: for 64 columns
+    static double time_cols(ggml_type type) {
+        switch (type) {
+            case GGML_TYPE_Q2_0:    return 0.40e3;
+            case GGML_TYPE_IQ1_S:   return 0.49e3;
+            case GGML_TYPE_IQ1_M:   return 0.53e3;
+            case GGML_TYPE_IQ2_XXS: return 0.62e3;
+            case GGML_TYPE_IQ2_XS:  return 0.67e3;
+            case GGML_TYPE_IQ2_S:   return 0.70e3;
+            case GGML_TYPE_IQ3_XXS: return 0.74e3;
+            case GGML_TYPE_IQ3_S:   return 0.76e3;
+            case GGML_TYPE_Q2_K:    return 0.70e3;
+            default:                return 0.90e3;
         }
-        return t;
+    }
+
+    static double time_parts(ggml_type gate, ggml_type up, ggml_type down, int n, int rows) {
+        const int blocks = (int) (n*STEP/64);
+        return n == 0 ? 0.0 : 43e3 + (blocks + 35)/36*(time_wave(gate) + time_wave(up))*scale_wave(rows) + blocks*time_cols(down)*scale_cols(rows);
+    }
+
+    // of the packed weights, GB/s
+    static double speed_cpu(ggml_type type) {
+        switch (type) {
+            case GGML_TYPE_Q2_K: return 36.0;
+            case GGML_TYPE_Q3_K: return 44.0;
+            default:             return 53.0;
+        }
     }
 
     double slot(const layout & p) const {
@@ -102,12 +148,14 @@ struct planner {
         if (p.extra[i] == 0) {
             return 0;
         }
-        const int n = std::min(p.extra[i], (int) (regions[p.region[i]]*(1.0 - fill)/layers[i].size));
+        const int r = p.region[i];
+        const int n = std::min(p.extra[i], (int) (regions[r]*(shrinks[r] ? 1.0 - fill : 1.0)/layers[i].size));
         return n*STEP < MIN_EXT ? 0 : n;
     }
 
     // the time of a step, fill: the part of the regions that is in use
-    double time(const layout & p, double fill) const {
+    double time(const layout & p, double fill, int rows) const {
+        const double t_attn = T_ATTN*scale_attn(rows);
         const int n_layer = (int) layers.size();
         std::vector<int> users;
         for (int i = 0; i < n_layer; ++i) {
@@ -128,11 +176,12 @@ struct planner {
             int k = 0;
             for (int i = 0; i < n_layer; ++i) {
                 const layer & l = layers[i];
+                const times & lt = l.t[rows - 1];
                 const int n_extra  = extra(p, i, fill);
-                const double start = t + T_ATTN + T_START + (l.swa ? 0.0 : fill*n_cells*T_CELL);
-                double t_dev = start + time_dev(l, p.dev[i]) + time_dev(l, n_extra);
+                const double start = t + t_attn + (l.swa ? 0.0 : fill*n_cells*T_CELL);
+                double t_dev = start + lt.dev[p.dev[i]] + lt.dev[n_extra];
                 if (p.ring[i] > 0) {
-                    t_dev = std::max(t_dev, loaded[k]) + time_dev(l, p.ring[i]);
+                    t_dev = std::max(t_dev, loaded[k]) + lt.dev[p.ring[i]];
                     const int next = (k + n_slots) % n_users;
                     const double begin = std::max(t_dev, copies.empty() ? 0.0 : copies.back().second);
                     loaded[next] = begin + p.ring[users[next]]*layers[users[next]].size/SPEED_PCIE;
@@ -142,7 +191,7 @@ struct planner {
                 const int n_cpu = n_steps - p.dev[i] - p.ring[i] - n_extra;
                 double t_cpu = start;
                 if (n_cpu > 0) {
-                    double work = n_cpu*l.packed/SPEED_CPU;
+                    double work = n_cpu*lt.cpu;
                     while (first_copy < copies.size() && copies[first_copy].second <= start) {
                         first_copy++;
                     }
@@ -156,7 +205,7 @@ struct planner {
                         t_cpu = begin + part/SHARED;
                         work -= part;
                     }
-                    t_cpu += work + T_START;
+                    t_cpu += work + T_BACK;
                 }
                 t = std::max(t_dev, t_cpu);
             }
@@ -164,6 +213,40 @@ struct planner {
             res = t - t_begin;
         }
         return res;
+    }
+
+    // the mean over the numbers of tokens
+    double time(const layout & p, double fill) const {
+        double res = 0.0;
+        for (int i = 0; i < MAX_ROWS; ++i) {
+            if (weights[i] > 0.0) {
+                res += weights[i]*time(p, fill, i + 1);
+            }
+        }
+        return res;
+    }
+
+    // "5" or "4:2,5:3,8:1"
+    void set_weights(const char * str) {
+        double sum = 0.0;
+        for (const char * s = str; s != nullptr && *s != 0;) {
+            const int    rows = atoi(s);
+            const char * end  = strchr(s, ',');
+            const char * w    = strchr(s, ':');
+            const double x    = w != nullptr && (end == nullptr || w < end) ? atof(w + 1) : 1.0;
+            if (rows < 1 || rows > MAX_ROWS || !(x >= 0.0)) {
+                throw std::runtime_error("TIGWELD_FFN_ROWS is not valid");
+            }
+            weights[rows - 1] += x;
+            sum += x;
+            s = end != nullptr ? end + 1 : nullptr;
+        }
+        if (sum <= 0.0) {
+            weights[4] = sum = 1.0;
+        }
+        for (double & x : weights) {
+            x /= sum;
+        }
     }
 
     bool valid(const layout & p, int i) const {
@@ -538,21 +621,44 @@ void llama_ffn_split::set_ring(int id) {
     LLAMA_LOG_INFO("%s: ring %d: %d layers, %.0f MiB per step (%.0f ms)\n", __func__, id, n_small, total/1024.0/1024.0, (ggml_time_us() - t_start)/1e3);
 }
 
-void llama_ffn_split::load(const std::vector<region> & regions) {
+void llama_ffn_split::load(const std::vector<region> & regions_kv) {
+    std::vector<region> regions = regions_kv;
+    const char * env_tail = getenv("TIGWELD_FFN_TAIL_MIB");
+    const char * env_ring = getenv("TIGWELD_FFN_RING");
+    // without the ring the large batches read the extra parts
+    if (env_tail != nullptr && atoi(env_tail) > 0 && !regions.empty() && env_ring != nullptr && atoi(env_ring) > 0) {
+        const size_t size = (size_t) atoi(env_tail)*1024*1024;
+        const int    n    = std::max<int>(1, (int) std::lround(size/(40.0*1024*1024)));
+        ggml_init_params params = { n*ggml_tensor_overhead(), nullptr, true };
+        ctx_tail.reset(ggml_init(params));
+        for (int i = 0; i < n; ++i) {
+            tail.push_back({ ggml_new_tensor_1d(ctx_tail.get(), GGML_TYPE_I8, size/n/4096*4096), 0 });
+            tail_size += ggml_nbytes(tail.back().tensor);
+        }
+        regions.insert(regions.end(), tail.begin(), tail.end());
+    }
+    for (const region & r : regions) {
+        any_tail = any_tail || r.row == 0;
+    }
+
     planner pl;
     pl.n_steps = (int) (n_ff/STEP);
     pl.n_slots = RING_SLOTS;
     pl.budget  = -target;
+    // TIGWELD_FFN_ROWS: the numbers of tokens per step to plan for, with their weights
+    pl.set_weights(getenv("TIGWELD_FFN_ROWS"));
     for (int il = 0; il < (int) layers.size(); ++il) {
         const auto & l = model.layers[il];
         planner::layer pl_l = {};
-        int i = 0;
         for (const ggml_tensor * t : { l.ffn_gate, l.ffn_up, l.ffn_down }) {
-            const int64_t n = t->ne[0]*t->ne[1]/n_ff*STEP;
-            pl_l.file [i]  = ggml_row_size(t->type, n);
-            pl_l.speed[i]  = planner::speed_dev(t->type);
-            pl_l.packed   += ggml_cpu_ffn_bytes(t->type, n);
-            i++;
+            for (int k = 0; k < planner::MAX_ROWS; ++k) {
+                pl_l.t[k].cpu += ggml_cpu_ffn_bytes(t->type, t->ne[0]*t->ne[1]/n_ff*STEP)/planner::speed_cpu(t->type)*planner::scale_cpu(k + 1);
+            }
+        }
+        for (int k = 0; k < planner::MAX_ROWS; ++k) {
+            for (int n = 0; n <= pl.n_steps; ++n) {
+                pl_l.t[k].dev.push_back(planner::time_parts(l.ffn_gate->type, l.ffn_up->type, l.ffn_down->type, n, k + 1));
+            }
         }
         pl_l.size = layers[il].step_bytes;
         pl_l.swa  = model.hparams.is_swa(il);
@@ -561,7 +667,10 @@ void llama_ffn_split::load(const std::vector<region> & regions) {
     }
     for (const region & r : regions) {
         pl.regions.push_back((double) ggml_nbytes(r.tensor));
-        n_cells = ggml_nbytes(r.tensor)/r.row;
+        pl.shrinks.push_back(r.row > 0);
+        if (r.row > 0) {
+            n_cells = ggml_nbytes(r.tensor)/r.row;
+        }
     }
     pl.n_cells = n_cells;
     // TIGWELD_FFN_RING=1
@@ -605,6 +714,11 @@ void llama_ffn_split::load(const std::vector<region> & regions) {
         info += format(" %.1f", pl.time(q, fill)/1e6);
     }
     LLAMA_LOG_INFO("%s: planned%s ms per step, from an empty to a full context (%.1f s)\n", __func__, info.c_str(), (ggml_time_us() - t_start)/1e6);
+    info.clear();
+    for (int k = 1; k <= planner::MAX_ROWS; ++k) {
+        info += format(" %.1f", pl.time(p, 0.0, k)/1e6);
+    }
+    LLAMA_LOG_INFO("%s: 1 to %d tokens:%s ms\n", __func__, planner::MAX_ROWS, info.c_str());
 
     size_t size_file   = 0;
     size_t size_packed = 0;
@@ -683,10 +797,20 @@ void llama_ffn_split::set_extra(int il, int64_t n) {
         make(r.extra, r.ctx_extra.get(), il, n, "extra");
         size_t offs = r.start;
         for (ggml_tensor * t : { r.extra.gate, r.extra.up, r.extra.down }) {
-            ggml_backend_tensor_alloc(r.reg.tensor->buffer, t, (char *) r.reg.tensor->data + offs);
+            if (r.reg.row == 0) {
+                // the memory can change until the next graph, see use_tail
+                t->buffer = r.reg.tensor->buffer;
+                t->data   = (char *) r.reg.tensor->data + offs;
+            } else {
+                ggml_backend_tensor_alloc(r.reg.tensor->buffer, t, (char *) r.reg.tensor->data + offs);
+            }
             offs += GGML_PAD(ggml_nbytes(t), 128);
         }
-        upload(r.extra, il, r.n_dev + r.n_ring);
+        if (r.reg.row == 0) {
+            tail_dirty = true;
+        } else {
+            upload(r.extra, il, r.n_dev + r.n_ring);
+        }
     }
 
     ggml_cpu_ffn_skip(r.cpu.get(), r.n_ring + n);
@@ -736,7 +860,7 @@ void llama_ffn_split::use(uint32_t n_used, bool shrink) {
         const size_t used = std::min<uint64_t>(size, GGML_PAD((uint64_t) n_used*r.reg.row, 128)) + 3*128;
         int64_t n = std::min<int64_t>(r.max_extra, used < size ? (size - used)/r.step_bytes*STEP : 0);
         n = std::min(n, n_ff - r.n_dev - r.n_ring - STEP); // the CPU keeps some, so there is one kind of graph
-        if (!shrink) {
+        if (!shrink || r.reg.tensor->buffer == nullptr) {
             n = std::min(n, r.n_extra);
         }
         if (n < MIN_EXT) {
@@ -749,7 +873,7 @@ void llama_ffn_split::use(uint32_t n_used, bool shrink) {
             }
             const size_t old_start = r.n_extra > 0 ? r.start : size;
             r.start = n > 0 ? (size - n/STEP*r.step_bytes - 3*128)/128*128 : size;
-            if (r.start > old_start) {
+            if (r.start > old_start && r.reg.row > 0) {
                 // cells must not hold NaN values, also if the mask hides them
                 ggml_backend_tensor_memset(r.reg.tensor, 0, old_start, r.start - old_start);
             }
@@ -759,6 +883,65 @@ void llama_ffn_split::use(uint32_t n_used, bool shrink) {
     }
     if (synced) {
         LLAMA_LOG_INFO("%s: %u cells in use, %.0f MiB of FFN weights in the free cells\n", __func__, n_used, total/1024.0/1024.0);
+    }
+}
+
+void llama_ffn_split::use_tail(const ggml_gallocr_graph_range * range, bool small, bool dirty, const std::function<void()> & sync) {
+    if (range == nullptr) {
+        tail_dirty = true;
+        return;
+    }
+    tail_dirty = tail_dirty || dirty;
+    // the first graphs can have a smaller buffer
+    if (tail_size > 0 && (tail_base != nullptr || (small && range->size >= range->used + tail_size + 128))) {
+        place_tail(*range, small);
+    }
+    if (!small || !tail_dirty) {
+        return;
+    }
+    const int64_t t_start = ggml_time_us();
+    sync();
+    for (int il = 0; il < (int) layers.size(); ++il) {
+        const layer & l = layers[il];
+        if (l.n_extra > 0 && l.reg.row == 0) {
+            upload(l.extra, il, l.n_dev + l.n_ring);
+        }
+    }
+    tail_dirty = false;
+    LLAMA_LOG_DEBUG("%s: load %d of the weights in the memory of the large batches: %.1f ms\n", __func__, (int) ++n_tail_load, (ggml_time_us() - t_start)/1e3);
+}
+
+void llama_ffn_split::place_tail(const ggml_gallocr_graph_range & range, bool small) {
+    const size_t start = (range.size - std::min(range.size, tail_size))/128*128;
+    char * base = (char *) range.base + start;
+    if (base != tail_base || range.gen != tail_gen) {
+        size_t offs = 0;
+        for (const region & t : tail) {
+            t.tensor->buffer = range.buffer;
+            t.tensor->data   = base + offs;
+            offs += ggml_nbytes(t.tensor);
+        }
+        for (layer & l : layers) {
+            const bool in_tail = std::any_of(tail.begin(), tail.end(), [&](const region & t) { return t.tensor == l.reg.tensor; });
+            if (l.n_extra > 0 && in_tail) {
+                size_t pos = l.start;
+                for (ggml_tensor * t : { l.extra.gate, l.extra.up, l.extra.down }) {
+                    t->buffer = range.buffer;
+                    t->data   = (char *) l.reg.tensor->data + pos;
+                    pos += GGML_PAD(ggml_nbytes(t), 128);
+                }
+            }
+        }
+        LLAMA_LOG_INFO("%s: %.0f of the %.0f MiB of the compute buffer are for FFN weights\n", __func__, tail_size/1024.0/1024.0, range.size/1024.0/1024.0);
+        tail_base  = base;
+        tail_gen   = range.gen;
+        tail_dirty = true;
+    }
+    if (range.used > start) {
+        if (small) {
+            GGML_ABORT("TIGWELD_FFN_TAIL_MIB is too large: a small batch needs %zu of the %zu bytes of the compute buffer", range.used, range.size);
+        }
+        tail_dirty = true;
     }
 }
 

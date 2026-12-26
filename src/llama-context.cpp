@@ -674,7 +674,9 @@ llama_context::llama_context(
             throw std::runtime_error("the experts that are not in host memory need a MoE cache (moe_cache_size > 0)");
         }
 
-        if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT) {
+        if (model.arch == LLM_ARCH_DFLASH && cparams.ctx_other != nullptr) {
+            draft_vocab = cparams.ctx_other->draft_vocab;
+        } else if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT) {
             draft_vocab = llama_draft_vocab::create(model, true);
         } else if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
             if (ctx_parent != nullptr && &ctx_parent->model == &model) {
@@ -1145,6 +1147,11 @@ llama_moe_cache * llama_context::moe_cache_graph() const {
     return moe_cache.get();
 }
 
+llama_ffn_split * llama_context::ffn_split_tail() const {
+    llama_ffn_split * res = sched_child ? ctx_parent->model.ffn_split.get() : model.ffn_split.get();
+    return res != nullptr && res->has_tail() ? res : nullptr;
+}
+
 llama_moe_cache * llama_context::moe_cache_elastic() const {
     llama_moe_cache * res = sched_child ? ctx_parent->moe_cache.get() : moe_cache.get();
     return res != nullptr && res->elastic() >= 2 ? res : nullptr;
@@ -1279,6 +1286,9 @@ void llama_context::sched_reserve() {
                 if (t.fixed == 0 && t.tensor->buffer && !ggml_backend_buffer_is_host(t.tensor->buffer)) {
                     regions.push_back({ t.tensor, t.row });
                 }
+            }
+            for (ggml_tensor * t : layer_inp_dev_lend()) {
+                regions.push_back({ t, 0 });
             }
         }
         model.ffn_split->lend(regions, [this] {
@@ -1747,6 +1757,13 @@ void llama_context::logits_split_full(const float * x, int64_t n_rows, float * o
     if (ggml_backend_graph_compute(backend_cpu, gf) != GGML_STATUS_SUCCESS) {
         GGML_ABORT("cannot compute the full logits");
     }
+    const ggml_split_head & h = draft_vocab->get_split();
+    if (h.scale != 0.0f || h.cap > 0.0f) {
+        for (int64_t i = 0; i < ggml_nelements(res); ++i) {
+            const float v = h.scale != 0.0f ? h.scale*out[i] : out[i];
+            out[i] = h.cap > 0.0f ? h.cap*tanhf(v/h.cap) : v;
+        }
+    }
 }
 
 // TIGWELD_SPLIT_HEAD_CHECK=1: compare the entries with the full logits of the CPU, which have other rounding errors
@@ -1775,7 +1792,8 @@ void llama_context::logits_split_check(int64_t row, int32_t k, const llama_token
         stats.diff = std::max(stats.diff, fabsf(full[top[i].id] - top[i].logit));
     }
     std::nth_element(sorted.begin(), sorted.begin() + k - 1, sorted.end(), std::greater<float>());
-    const float low = sorted[k - 1];
+    const float cut = draft_vocab->get_split().cut;
+    const float low = cut > 0.0f ? std::max(sorted[k - 1], *std::max_element(sorted.begin(), sorted.end()) - cut) : sorted[k - 1];
     for (size_t id = 0; id < found.size(); ++id) {
         if (full[id] > low && !found[id]) {
             stats.n_missing++;
@@ -2364,8 +2382,13 @@ void llama_context::layer_inp_dev_alloc() {
     layer_inp_dev_dev = model.dev_output();
     auto * buft = layer_inp_dev_dev ? ggml_backend_dev_buffer_type(layer_inp_dev_dev) : ggml_backend_cpu_buffer_type();
 
-    buf_layer_inp_dev.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_layer_inp_dev.get(), buft));
-    if (!buf_layer_inp_dev) {
+    const bool lent = buf_layer_inp_lent && ggml_nbytes(layer_inp_dev) <= ggml_backend_buffer_get_size(buf_layer_inp_lent.get());
+    if (lent) {
+        ggml_backend_tensor_alloc(buf_layer_inp_lent.get(), layer_inp_dev, ggml_backend_buffer_get_base(buf_layer_inp_lent.get()));
+    } else {
+        buf_layer_inp_dev.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_layer_inp_dev.get(), buft));
+    }
+    if (!lent && !buf_layer_inp_dev) {
         // e.g. a large n_batch that does not fit next to the model, keep the host copies
         LLAMA_LOG_WARN("%s: failed to allocate the layer input device buffer, using host copies\n", __func__);
         cparams.embeddings_layer_inp_dev = false;
@@ -2376,7 +2399,7 @@ void llama_context::layer_inp_dev_alloc() {
     }
 
     LLAMA_LOG_INFO("%s: %10s layer input buffer size = %8.2f MiB (%d layers)\n", __func__,
-            ggml_backend_buffer_name(buf_layer_inp_dev.get()), ggml_backend_buffer_get_size(buf_layer_inp_dev.get())/1024.0/1024.0, (int) n_layer_inp);
+            ggml_backend_buffer_name(layer_inp_dev->buffer), ggml_nbytes(layer_inp_dev)/1024.0/1024.0, (int) n_layer_inp);
 
     layer_inp_backend = layer_inp_dev_dev ? backend_from_dev(layer_inp_dev_dev) : nullptr;
     if (layer_inp_backend && !ev_layer_inp_written) {
@@ -2384,6 +2407,45 @@ void llama_context::layer_inp_dev_alloc() {
         ev_layer_inp_read.reset(ggml_backend_event_new(layer_inp_dev_dev));
         ev_layer_inp_read_recorded = false;
     }
+}
+
+std::vector<ggml_tensor *> llama_context::layer_inp_dev_lend() {
+    const char * env = getenv("TIGWELD_FFN_INP_LAYERS");
+    const int64_t n_layer_inp = env ? atoi(env) : 0;
+    if (n_layer_inp <= 0) {
+        return {};
+    }
+    // the rows of a small ubatch must be the first ones, and the next small one comes after the reader is done
+    ggml_backend_dev_t dev = model.dev_output();
+    if (cparams.n_batch > cparams.n_ubatch || dev == nullptr || dev != model.dev_layer(0)) {
+        LLAMA_LOG_WARN("%s: needs n_batch <= n_ubatch and one device\n", __func__);
+        return {};
+    }
+    int64_t n_small = 1;
+    while (llama_moe_cache::elastic_small(n_small + 1)) {
+        n_small++;
+    }
+    const size_t row  = n_layer_inp*model.hparams.n_embd*sizeof(float);
+    const size_t used = GGML_PAD(n_small*row, 4096);
+    const size_t size = cparams.n_batch*row;
+    if (size < used + 32u*1024*1024) {
+        return {};
+    }
+    buf_layer_inp_lent.reset(ggml_backend_buft_alloc_buffer(ggml_backend_dev_buffer_type(dev), size));
+    if (!buf_layer_inp_lent) {
+        return {};
+    }
+    const int n = std::max<int>(1, (int) std::lround((size - used)/(32.0*1024*1024)));
+    ggml_init_params params = { n*ggml_tensor_overhead(), nullptr, true };
+    ctx_layer_inp_lent.reset(ggml_init(params));
+    std::vector<ggml_tensor *> res;
+    for (int i = 0; i < n; ++i) {
+        const size_t part = (size - used)/n/4096*4096;
+        res.push_back(ggml_new_tensor_1d(ctx_layer_inp_lent.get(), GGML_TYPE_I8, part));
+        ggml_backend_tensor_alloc(buf_layer_inp_lent.get(), res.back(), (char *) ggml_backend_buffer_get_base(buf_layer_inp_lent.get()) + used + i*part);
+    }
+    LLAMA_LOG_INFO("%s: %.1f of %.1f MiB are for FFN weights\n", __func__, (size - used)/1024.0/1024.0, size/1024.0/1024.0);
+    return res;
 }
 
 bool llama_context::h_nextn_dev_alloc() {
@@ -2905,7 +2967,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             return nullptr;
         }
 
-        if (moe_cache_elastic() != nullptr) {
+        if (moe_cache_elastic() != nullptr || ffn_split_tail() != nullptr) {
             // a small graph that fits in the plan of a large one would keep the experts out of the whole compute buffer
             bool & plan_large = on_main ? sched_plan_large : arena.plan_large;
             const bool large = !llama_moe_cache::elastic_small(ubatch.n_tokens);
@@ -2927,7 +2989,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         }
 
         arena.range = {};
-        if (moe_cache_elastic() != nullptr) {
+        if (moe_cache_elastic() != nullptr || ffn_split_tail() != nullptr) {
             const auto it = std::find_if(backend_ptrs.begin(), backend_ptrs.end(), [](ggml_backend_t backend) {
                 return ggml_backend_dev_type(ggml_backend_get_device(backend)) == GGML_BACKEND_DEVICE_TYPE_GPU;
             });
@@ -2957,7 +3019,19 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         }
     }
 
-    if (draft_vocab && ubatch.token != nullptr && draft_vocab->has_new(ubatch.token, ubatch.n_tokens)) {
+    if (auto * split = ffn_split_tail()) {
+        // the graphs of a context that shares the buffer do not read the weights
+        const bool small = !sched_child && llama_moe_cache::elastic_small(ubatch.n_tokens);
+        const bool dirty = !sched_child && !small && buf_layer_inp_lent;
+        split->use_tail(arena.range.base != nullptr ? &arena.range : nullptr, small, dirty, [this] {
+            sched_sync_family();
+            synchronize();
+        });
+        tail_checked = true;
+    }
+
+    // a DFlash context leaves the list to the target, which reads the same tokens next
+    if (draft_vocab && model.arch != LLM_ARCH_DFLASH && ubatch.token != nullptr && draft_vocab->has_new(ubatch.token, ubatch.n_tokens)) {
         // the graph before can still read the list, the other contexts have no graph now
         ggml_backend_sched_synchronize(sched.get());
         draft_vocab->see(ubatch.token, ubatch.n_tokens);
@@ -4350,6 +4424,11 @@ ggml_status llama_context::graph_compute(
     if (sched == nullptr) {
         sched = this->sched.get();
     }
+
+    if (auto * split = ffn_split_tail(); split != nullptr && !tail_checked) {
+        split->use_tail(nullptr, false, false, nullptr);
+    }
+    tail_checked = false;
 
     int n_threads        = batched ? cparams.n_threads_batch : cparams.n_threads;
     ggml_threadpool_t tp = batched ? threadpool_batch        : threadpool;

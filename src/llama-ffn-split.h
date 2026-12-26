@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ggml-alloc.h"
 #include "ggml-cpp.h"
 #include "ggml-cpu.h"
 #include "ggml-cuda.h"
@@ -14,10 +15,12 @@ struct llm_graph_context;
 // splits the neurons of the SwiGLU FFNs between the device of the layer and the CPU, which compute at the same time
 // TIGWELD_FFN_CPU_MIB: the size of the weights that the device does not hold. All FFN weights must be in host memory (-ot "ffn_(gate|up|down)\.weight=CPU")
 // TIGWELD_FFN_LEND=1: some of these weights are on the device too, in the memory of the free K/V cells
+// TIGWELD_FFN_TAIL_MIB: more of these weights are at the end of the compute buffer, which only the large batches need. They are copied again after such a batch
 // TIGWELD_FFN_RING=1: some of these weights are copied to the device in each step, into two slots, while the CPU works
 class llama_ffn_split {
 public:
     // memory of a K or V tensor: the first row bytes per cell are in use, the rest is free
+    // row = 0: memory that only the large batches need: a part of the end of the compute buffer or of the layer inputs
     struct region {
         ggml_tensor * tensor;
         size_t        row;
@@ -34,6 +37,13 @@ public:
     void lend  (const std::vector<region> & regions, std::function<void()> sync);
     void use   (uint32_t n, bool shrink);
     void detach();
+
+    // for a graph with n_tokens that is allocated and not computed yet, also of a context that shares the compute buffer
+    // range: its part of the compute buffer, nullptr: another graph can have used all of it
+    // small: it reads the weights, dirty: it writes to the other regions with row = 0
+    // sync: called before the weights are copied
+    bool has_tail() const { return any_tail; }
+    void use_tail(const ggml_gallocr_graph_range * range, bool small, bool dirty, const std::function<void()> & sync);
 
     ggml_tensor * build(const llm_graph_context & g, ggml_tensor * cur, int il) const;
 
@@ -74,6 +84,7 @@ private:
     void load_ring();
     void set_ring (int id);
     void set_extra(int il, int64_t n);
+    void place_tail(const ggml_gallocr_graph_range & range, bool small);
 
     const llama_model & model;
     const double target;
@@ -89,6 +100,16 @@ private:
     std::vector<std::vector<int64_t>> rings;
     int      ring_id = -1;
     uint32_t n_cells = 0;
+
+    ggml_context_ptr    ctx_tail;
+    std::vector<region> tail;
+    bool     any_tail    = false; // there are regions with row = 0
+    size_t   tail_size   = 0;     // of the part in the compute buffer
+    uint64_t tail_gen    = 0;
+    char *   tail_base   = nullptr; // nullptr until the compute buffer is known
+    bool     tail_dirty  = false;
+    int64_t  n_tail_load = 0;
+
     size_t   slot    = 0;
     ggml_backend_buffer_t buf_ring = nullptr;
     ggml_backend_buffer_t buf_host = nullptr;

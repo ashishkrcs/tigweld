@@ -1250,6 +1250,7 @@ bool ggml_gallocr_get_graph_range(ggml_gallocr_t galloc, int buffer_id, struct g
         }
     }
 
+    range->buffer = buf->chunks[0];
     range->base = ggml_backend_buffer_get_base(buf->chunks[0]);
     range->size = ggml_backend_buffer_get_size(buf->chunks[0]);
     range->used = end;

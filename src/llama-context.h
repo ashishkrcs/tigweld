@@ -20,6 +20,7 @@
 
 struct llama_model;
 class llama_batch_allocr;
+class llama_ffn_split;
 class llama_moe_cache;
 class llama_kv_cache;
 class llama_kv_slots;
@@ -288,6 +289,7 @@ private:
 
     // (re)allocate the device buffer for cparams.embeddings_layer_inp_dev
     void layer_inp_dev_alloc();
+    std::vector<ggml_tensor *> layer_inp_dev_lend();
 
     // (re)allocate the device buffer for cparams.embeddings_nextn_dev, false if it does not fit
     bool h_nextn_dev_alloc();
@@ -353,6 +355,9 @@ private:
 
     // the MoE cache that keeps experts in the compute buffer of this context, nullptr if none (see llama_moe_cache::elastic)
     llama_moe_cache * moe_cache_elastic() const;
+
+    // the FFN weights at the end of the compute buffer that this context uses, nullptr if there are none
+    llama_ffn_split * ffn_split_tail() const;
 
     // the cache that the graphs of this context read, for a draft context it can be that of the parent
     llama_moe_cache * moe_cache_graph() const;
@@ -512,6 +517,8 @@ private:
     // the context passed as llama_context_params::ctx_other, e.g. the target of a draft context, it must outlive this context
     llama_context * ctx_parent = nullptr;
 
+    bool tail_checked = false; // the next graph is known to ffn_split_tail
+
     // the scheduler is a child of the scheduler of ctx_parent and allocates its graphs in the compute buffers of the parent
     bool sched_child = false;
 
@@ -612,6 +619,10 @@ private:
     ggml_tensor *           layer_inp_dev = nullptr;
     ggml_backend_dev_t      layer_inp_dev_dev = nullptr;
     ggml_backend_t          layer_inp_backend = nullptr;
+
+    // TIGWELD_FFN_INP_LAYERS: made before layer_inp_dev, which then goes here. Small batches write only the first rows, the others are for FFN weights
+    ggml_context_ptr        ctx_layer_inp_lent;
+    ggml_backend_buffer_ptr buf_layer_inp_lent;
 
     // ordering with the reader context (no host sync):
     //   written - recorded by this context after the batch, waited on by the reader

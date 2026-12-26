@@ -1,5 +1,6 @@
 #include "models.h"
 
+#include "llama-draft-vocab.h"
 #include "llama-impl.h"
 
 void llama_model_dflash::load_tensors_dflash2() {
@@ -142,6 +143,12 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
     ggml_tensor * logits_rows = ggml_reshape_3d(ctx0, res->t_logits, 1, res->t_logits->ne[0], n_tokens);
     ggml_tensor * unary       = ggml_reshape_2d(ctx0,
             ggml_get_rows(ctx0, logits_rows, candidates), top_k, n_tokens);
+    if (res->t_logits->ne[0] < (int64_t) model.vocab.n_tokens()) {
+        // places in the list -> tokens
+        ggml_tensor * ids = g.draft_vocab->get_ids();
+        candidates = ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, ids, 1, ids->ne[0]), ggml_reshape_1d(ctx0, candidates, top_k*n_tokens));
+        candidates = ggml_reshape_2d(ctx0, candidates, top_k, n_tokens);
+    }
     ggml_tensor * gate        = g.build_lora_mm(model.dflash_selector_hidden, res->t_embd);
 
     // Everything below indexes [.., tokens_per_block, n_blocks]: the block
@@ -225,4 +232,8 @@ llama_model_dflash::graph_dflash2::graph_dflash2(const llm_graph_params & params
     build_logits(cur);
 
     build_dflash2_selector(*this, model, inp_tokens);
+
+    if (res->t_logits->ne[0] < (int64_t) model.vocab.n_tokens()) {
+        res->t_logits = nullptr; // not the whole vocabulary, only the selector reads them
+    }
 }

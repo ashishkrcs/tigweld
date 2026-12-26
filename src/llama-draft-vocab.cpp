@@ -21,7 +21,8 @@ std::shared_ptr<llama_draft_vocab> llama_draft_vocab::create(const llama_model &
 
     const char * path_dirs = getenv("TIGWELD_SPLIT_HEAD");
     if (split && (path_dirs == nullptr || path_dirs[0] == 0 || !ggml_backend_buffer_is_host(output->buffer) || model.dev_output() == nullptr ||
-            output->type != GGML_TYPE_Q6_K || output->ne[0] != GGML_SPLIT_HEAD_EMBD || output->ne[1] != model.vocab.n_tokens())) {
+            output->ne[1] != model.vocab.n_tokens() ||
+            !(output->ne[0] == GGML_SPLIT_HEAD_EMBD ? output->type == GGML_TYPE_Q6_K : output->ne[0] > GGML_SPLIT_HEAD_EMBD && output->ne[0]%512 == 0 && output->type == GGML_TYPE_Q3_K))) {
         return nullptr;
     }
 
@@ -85,7 +86,7 @@ std::shared_ptr<llama_draft_vocab> llama_draft_vocab::create(const llama_model &
     }
     ggml_backend_buffer_set_usage(res->buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
     res->upload(0, res->list.size());
-    if (split && !res->create_split(path_dirs, buft)) {
+    if (split && !res->create_split(model, path_dirs, buft)) {
         return nullptr;
     }
     LLAMA_LOG_INFO("%s: the drafts use %zu of %d tokens, %zu of them follow the context\n", __func__, res->list.size(), (int) n_vocab, n_seen);
@@ -93,8 +94,8 @@ std::shared_ptr<llama_draft_vocab> llama_draft_vocab::create(const llama_model &
     return res;
 }
 
-bool llama_draft_vocab::create_split(const char * path_dirs, ggml_backend_buffer_type_t buft) {
-    std::vector<float> dirs(GGML_SPLIT_HEAD_DIRS*GGML_SPLIT_HEAD_EMBD);
+bool llama_draft_vocab::create_split(const llama_model & model, const char * path_dirs, ggml_backend_buffer_type_t buft) {
+    std::vector<float> dirs(GGML_SPLIT_HEAD_DIRS*output->ne[0]);
     FILE * f = fopen(path_dirs, "rb");
     const bool ok = f != nullptr && fread(dirs.data(), sizeof(float), dirs.size(), f) == dirs.size();
     if (f != nullptr) {
@@ -107,7 +108,10 @@ bool llama_draft_vocab::create_split(const char * path_dirs, ggml_backend_buffer
 
     const int64_t t_start_us = ggml_time_us();
     const int64_t n_vocab    = output->ne[1];
-    const llama_split_head_copy copy = llama_split_head_encode(output->data, output->type, n_vocab, dirs.data());
+    const int64_t n_embd     = output->ne[0];
+    const bool    wide       = n_embd > GGML_SPLIT_HEAD_EMBD;
+    const llama_split_head_copy copy = wide ? llama_split_head_encode_wide(output->data, output->type, n_vocab, n_embd, dirs.data()) :
+        llama_split_head_encode(output->data, output->type, n_vocab, dirs.data());
 
     ggml_init_params params = { 5*ggml_tensor_overhead(), nullptr, /*.no_alloc =*/ true };
     ctx_split.reset(ggml_init(params));
@@ -120,7 +124,7 @@ bool llama_draft_vocab::create_split(const char * path_dirs, ggml_backend_buffer
     ggml_tensor * sign   = add(copy.sign);
     ggml_tensor * d      = add(copy.dirs);
     ggml_tensor * plane1 = add(copy.plane1);
-    ggml_tensor * plane2 = add(copy.plane2);
+    ggml_tensor * plane2 = wide ? nullptr : add(copy.plane2);
     ggml_tensor * row    = add(copy.row);
     buf_split.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_split.get(), buft));
     if (!buf_split) {
@@ -132,19 +136,43 @@ bool llama_draft_vocab::create_split(const char * path_dirs, ggml_backend_buffer
         ggml_backend_tensor_set(t.first, t.second, 0, ggml_nbytes(t.first));
     }
 
+    split.n_embd  = n_embd;
     split.n_vocab = n_vocab;
     split.n_list  = list.size();
     split.rows    = output->data;
+    split.row_stride = output->nb[1];
+    if (wide) {
+        // the pages of the model file are not pinned
+        split.row_stride = GGML_PAD(output->nb[1] + 1, 128);
+        buf_rows.reset(ggml_backend_buft_alloc_buffer(ggml_backend_dev_host_buffer_type(model.dev_output()), n_vocab*split.row_stride));
+        if (!buf_rows) {
+            LLAMA_LOG_WARN("%s: no memory for the rows of the output matrix\n", __func__);
+            return false;
+        }
+        char * base = (char *) ggml_backend_buffer_get_base(buf_rows.get());
+        for (int64_t i = 0; i < n_vocab; ++i) {
+            memcpy(base + i*split.row_stride, (const char *) output->data + i*output->nb[1], output->nb[1]);
+        }
+        split.rows = base;
+    }
     split.ids     = (const int32_t *)  ids->data;
     split.listed  = (const uint32_t *) listed->data;
     split.sign    = (const uint32_t *) sign->data;
     split.dirs    = (const float *)    d->data;
     split.plane1  = (const uint32_t *) plane1->data;
-    split.plane2  = (const uint32_t *) plane2->data;
+    split.plane2  = plane2 ? (const uint32_t *) plane2->data : nullptr;
     split.row     = (const ggml_split_head_row *) row->data;
     std::copy(std::begin(copy.dir_scale), std::end(copy.dir_scale), split.dir_scale);
-    // a row is missed with a probability of 1e-9
-    split.margin  = 6.0f;
+    const auto get = [](const char * name, float def) {
+        const char * env = getenv(name);
+        return env ? (float) atof(env) : def;
+    };
+    // a row at the threshold is missed with a probability of 1e-9 or 3e-5
+    split.margin  = get("TIGWELD_SPLIT_HEAD_MARGIN", wide ? 4.0f : 6.0f);
+    split.cut     = get("TIGWELD_SPLIT_HEAD_CUT", 0.0f);
+    // the output transforms of the graph
+    split.scale   = model.arch == LLM_ARCH_MUSE_GLIMMER ? model.hparams.f_logit_scale : 0.0f;
+    split.cap     = model.arch == LLM_ARCH_MUSE_GLIMMER ? model.hparams.f_final_logit_softcapping : 0.0f;
 
     LLAMA_LOG_INFO("%s: the output matrix stays in host memory (%.1f MiB), %.1f MiB on the device, made in %.1f s\n", __func__, ggml_nbytes(output)/1048576.0,
         (ggml_backend_buffer_get_size(buf.get()) + ggml_backend_buffer_get_size(buf_split.get()))/1048576.0, (ggml_time_us() - t_start_us)/1e6);
@@ -157,7 +185,8 @@ void llama_draft_vocab::upload(size_t first, size_t last) {
         const size_t row_size = output->nb[1];
         staging.resize((last - first)*row_size);
         for (size_t i = first; i < last; ++i) {
-            memcpy(staging.data() + (i - first)*row_size, (const char *) output->data + list[i]*row_size, row_size);
+            const char * src = split.rows ? (const char *) split.rows + list[i]*split.row_stride : (const char *) output->data + list[i]*row_size;
+            memcpy(staging.data() + (i - first)*row_size, src, row_size);
         }
         ggml_backend_tensor_set(rows, staging.data(), first*row_size, staging.size());
         ggml_backend_tensor_set(listed, has.data(), 0, ggml_nbytes(listed));
