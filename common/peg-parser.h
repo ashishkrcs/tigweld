@@ -336,6 +336,7 @@ struct common_peg_ref_parser {
 
 struct common_peg_atomic_parser {
     common_peg_parser_id child;
+    std::string limit;
 };
 
 struct common_peg_tag_parser {
@@ -558,6 +559,8 @@ class common_peg_parser_builder {
     common_peg_parser json_string();
     common_peg_parser json_array();
     common_peg_parser json_number();
+    // A number that every JSON reader can hold: no exponent, at most 15 digits, a fraction only if asked for
+    common_peg_parser json_plain_number(bool fraction);
     common_peg_parser json_bool();
     common_peg_parser json_null();
 
@@ -607,7 +610,11 @@ class common_peg_parser_builder {
     // Creates an atomic parser. Atomic parsers do not create an AST node if
     // the child results in a partial parse, i.e. NEEDS_MORE_INPUT. This is
     // intended for situations where partial output is undesirable.
-    common_peg_parser atomic(const common_peg_parser & p) { return add(common_peg_atomic_parser{p}); }
+    common_peg_parser atomic(const common_peg_parser & p) { return add(common_peg_atomic_parser{p, ""}); }
+
+    // The same, but the parser also fails if the limit is in the input and the child does not end at or before its first match.
+    // An alternative that comes later in a choice can then take the input.
+    common_peg_parser atomic(const common_peg_parser & p, const std::string & limit) { return add(common_peg_atomic_parser{p, limit}); }
 
     // Tags create nodes in the generated AST for semantic purposes.
     // Unlike rules, you can tag multiple nodes with the same tag.

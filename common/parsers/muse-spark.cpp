@@ -111,7 +111,7 @@ common_chat_params common_chat_params_init_muse_spark(const common_chat_template
                             json_value |= p.json_array();
                         }
                         if (types.has(common_chat_schema::TYPE_NUMBER) || types.has(common_chat_schema::TYPE_INTEGER)) {
-                            json_value |= p.json_number();
+                            json_value |= p.json_plain_number(types.has(common_chat_schema::TYPE_NUMBER));
                         }
                         if (types.has(common_chat_schema::TYPE_BOOLEAN)) {
                             json_value |= p.json_bool();
@@ -119,7 +119,7 @@ common_chat_params common_chat_params_init_muse_spark(const common_chat_template
                         if (types.has(common_chat_schema::TYPE_NULL)) {
                             json_value |= p.json_null();
                         }
-                        value_parser = p.gbnf(p.atomic(p.tool_arg_json_value(json_value) + arg_close) | string_value, "xml-arg-string");
+                        value_parser = p.gbnf(p.atomic(p.tool_arg_json_value(json_value) + arg_close, "</atem:parameter>") | string_value, "xml-arg-string");
                     } else {
                         value_parser = p.tool_arg_json_value(
                                 p.schema(p.json(), "tool-" + std::to_string(tool_index) + "-arg-" + std::to_string(param_index) + "-schema", doc, *prop.schema))

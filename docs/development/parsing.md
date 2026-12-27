@@ -102,6 +102,7 @@ For a more complete example, see `test_example_native()` in
 - **`json_array()`** - JSON array parser
 - **`json_string()`** - JSON string parser
 - **`json_number()`** - JSON number parser
+- **`json_plain_number(fraction)`** - JSON number without exponent and with at most 15 digits, for values that can also be text
 - **`json_bool()`** - JSON boolean parser
 - **`json_null()`** - JSON null parser
 - **`json_string_content()`** - JSON string content without surrounding quotes
@@ -119,6 +120,7 @@ For a more complete example, see `test_example_native()` in
 ### AST Control
 
 - **`atomic(p)`** - Prevents AST node creation for partial parses
+- **`atomic(p, limit)`** - The same, and fails if `p` does not end at or before the first `limit` in the input
 - **`tag(tag, p)`** - Creates AST nodes with semantic tags (multiple nodes can share tags)
 
 ## Special Tokens
