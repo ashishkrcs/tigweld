@@ -2332,6 +2332,17 @@ extern "C" {
             float                 max_bias,
             float                 logit_softcap);
 
+    // same as ggml_flash_attn_ext, but each query attends only to the K/V rows of its list (only in CUDA)
+    // lists: I32 [(n_kv_max + 1)*n_batch], see ggml_lightning_indexer_lists
+    GGML_API struct ggml_tensor * ggml_flash_attn_ext_lists(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * q,
+            struct ggml_tensor  * k,
+            struct ggml_tensor  * v,
+            struct ggml_tensor  * lists,
+            int32_t               n_kv_max,
+            float                 scale);
+
     GGML_API enum ggml_prec ggml_flash_attn_ext_get_prec(
             const struct ggml_tensor * a);
 
@@ -2560,6 +2571,17 @@ extern "C" {
             struct ggml_tensor  * k,
             struct ggml_tensor  * weights,
             struct ggml_tensor  * mask);
+
+    // the n_top_k best keys of each query in place of the scores, for ggml_flash_attn_ext_lists (only in CUDA)
+    // mask:    I32 [1, n_batch]: query i sees the first mask[i] keys, ne3 == 1
+    // res:     I32 [(n_top_k + 1)*n_batch]: per query a list of n_top_k keys in increasing order, with -1 after the last one, then the number of keys in each list
+    GGML_API struct ggml_tensor * ggml_lightning_indexer_lists(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * q,
+            struct ggml_tensor  * k,
+            struct ggml_tensor  * weights,
+            struct ggml_tensor  * mask,
+            int32_t               n_top_k);
 
     // DeepSeek V4 hyper-connections (ref. https://arxiv.org/pdf/2512.24880)
     // In short these operations are replacements for the original residual connection (x = transformer(x) + x)

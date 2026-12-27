@@ -3432,6 +3432,8 @@ ggml_tensor * llm_graph_context::build_attn_mha(
         if (kv_rows) {
             cur = ggml_flash_attn_ext_rows(ctx0, q, k, v, kq_mask, kv_rows, kq_scale, hparams.f_max_alibi_bias,
                                            hparams.attn_soft_cap ? hparams.f_attn_logit_softcapping : 0.0f);
+        } else if (kq_mask && kq_mask->type == GGML_TYPE_I32 && kq_mask->ne[0] > 1) {
+            cur = ggml_flash_attn_ext_lists(ctx0, q, k, v, kq_mask, n_kv_max, kq_scale);
         } else {
             cur = ggml_flash_attn_ext(ctx0, q, k, v, kq_mask, kq_scale, hparams.f_max_alibi_bias,
                                       hparams.attn_soft_cap ? hparams.f_attn_logit_softcapping : 0.0f);

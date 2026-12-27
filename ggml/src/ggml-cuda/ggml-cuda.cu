@@ -1668,6 +1668,8 @@ static size_t ggml_backend_cuda_buffer_type_get_alloc_size(ggml_backend_buffer_t
 
     size_t size = tensor->op == GGML_OP_FLASH_ATTN_EXT
         ? ggml_cuda_flash_attn_ext_get_alloc_size(buft_ctx->device, tensor)
+        : tensor->op == GGML_OP_LIGHTNING_INDEXER
+        ? ggml_cuda_lightning_indexer_get_alloc_size(tensor)
         : ggml_nbytes(tensor);
     int64_t ne0 = tensor->ne[0];
 

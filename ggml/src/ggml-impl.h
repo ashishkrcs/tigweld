@@ -130,6 +130,11 @@ static inline bool ggml_flash_attn_ext_bias_is_indexed(const struct ggml_tensor 
     return a->src[7] != NULL;
 }
 
+// src[3] has the K/V rows of each query, see ggml_flash_attn_ext_lists
+static inline bool ggml_flash_attn_ext_has_lists(const struct ggml_tensor * a) {
+    return a->op == GGML_OP_FLASH_ATTN_EXT && a->src[3] != NULL && a->src[3]->type == GGML_TYPE_I32 && a->src[3]->ne[0] > 1;
+}
+
 static inline float ggml_compute_softplus_f32(float input) {
     return (input > 20.0f) ? input : log1pf(expf(input));
 }

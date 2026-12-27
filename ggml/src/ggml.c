@@ -5656,6 +5656,23 @@ struct ggml_tensor * ggml_flash_attn_ext_rows(
     return ggml_flash_attn_ext_impl(ctx, q, k, v, mask, kv_rows, scale, max_bias, logit_softcap);
 }
 
+struct ggml_tensor * ggml_flash_attn_ext_lists(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * q,
+        struct ggml_tensor  * k,
+        struct ggml_tensor  * v,
+        struct ggml_tensor  * lists,
+        int32_t               n_kv_max,
+        float                 scale) {
+    GGML_ASSERT(lists->type == GGML_TYPE_I32 && n_kv_max > 0);
+    GGML_ASSERT(q->ne[3] == 1 && lists->ne[0] == (n_kv_max + 1)*q->ne[1] && ggml_nrows(lists) == 1);
+
+    struct ggml_tensor * result = ggml_flash_attn_ext_impl(ctx, q, k, v, NULL, NULL, scale, 0.0f, 0.0f);
+    result->src[3] = lists;
+    ggml_flash_attn_ext_set_n_kv_max(result, n_kv_max);
+
+    return result;
+}
 
 enum ggml_prec ggml_flash_attn_ext_get_prec(
         const struct ggml_tensor * a) {
@@ -6728,6 +6745,37 @@ struct ggml_tensor * ggml_lightning_indexer(
     struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne);
 
     result->op   = GGML_OP_LIGHTNING_INDEXER;
+    result->src[0] = q;
+    result->src[1] = k;
+    result->src[2] = weights;
+    result->src[3] = mask;
+
+    return result;
+}
+
+struct ggml_tensor * ggml_lightning_indexer_lists(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * q,
+        struct ggml_tensor  * k,
+        struct ggml_tensor  * weights,
+        struct ggml_tensor  * mask,
+        int32_t               n_top_k) {
+    GGML_ASSERT(      q->type == GGML_TYPE_F32);
+    GGML_ASSERT(weights->type == GGML_TYPE_F32);
+    GGML_ASSERT(   mask->type == GGML_TYPE_I32 && ggml_is_contiguous(mask));
+    GGML_ASSERT(      q->ne[0] == k->ne[0]);
+    GGML_ASSERT(      q->ne[1] == weights->ne[0]);
+    GGML_ASSERT(      k->ne[1] == 1);
+    GGML_ASSERT(   mask->ne[0] == 1 && mask->ne[1] == q->ne[2] && ggml_nelements(mask) == q->ne[2]);
+    GGML_ASSERT(weights->ne[1] == q->ne[2] && weights->ne[2] == 1);
+    GGML_ASSERT(q->ne[3] == 1 && k->ne[3] == 1 && weights->ne[3] == 1);
+    GGML_ASSERT(n_top_k > 0);
+
+    struct ggml_tensor * result = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, (n_top_k + 1)*q->ne[2]);
+
+    ggml_set_op_params_i32(result, 0, n_top_k);
+
+    result->op     = GGML_OP_LIGHTNING_INDEXER;
     result->src[0] = q;
     result->src[1] = k;
     result->src[2] = weights;

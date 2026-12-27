@@ -418,6 +418,11 @@ ggml_tensor * llama_model_nemochonk::graph::build_indexer_mask(llm_graph_input_m
     weights = ggml_reshape_4d(ctx0, weights, heads, tokens, 1, streams);
 
     auto * mask = attn->self_attn_mask.raw;
+    if (mask->type == GGML_TYPE_I32) {
+        auto * lists = ggml_lightning_indexer_lists(ctx0, q, keys, weights, mask, hparams.indexer_top_k);
+        cb(lists, "indexer_lists", il);
+        return lists;
+    }
     auto * scores = ggml_lightning_indexer(ctx0, q, keys, weights,
             mask->type == GGML_TYPE_F16 ? mask : ggml_cast(ctx0, mask, GGML_TYPE_F16));
     cb(scores, "indexer_score", il);

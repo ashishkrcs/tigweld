@@ -8,6 +8,7 @@
 #include "fattn-tile.cuh"
 #include "fattn-vec.cuh"
 #include "fattn-gqa.cuh"
+#include "fattn-lists.cuh"
 #include "fattn.cuh"
 #include "pp.cuh"
 
@@ -1272,6 +1273,10 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
 size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * dst) {
     GGML_ASSERT(dst->op == GGML_OP_FLASH_ATTN_EXT);
 
+    if (ggml_flash_attn_ext_has_lists(dst)) {
+        return ggml_cuda_flash_attn_ext_lists_get_alloc_size(dst);
+    }
+
     const ggml_tensor * Q = dst->src[0];
     const ggml_tensor * K = dst->src[1];
     const ggml_tensor * V = dst->src[2];
@@ -1310,11 +1315,16 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
 
 // only the Q4_0 kernel takes the number of visible cells per query instead of a mask
 static bool ggml_cuda_flash_attn_ext_mask_lens(const ggml_tensor * dst) {
-    return dst->src[3] && dst->src[3]->type == GGML_TYPE_I32;
+    return dst->src[3] && dst->src[3]->type == GGML_TYPE_I32 && !ggml_flash_attn_ext_has_lists(dst);
 }
 
 void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ggml_cuda_set_device(ctx.device);
+    if (ggml_flash_attn_ext_has_lists(dst)) {
+        GGML_ASSERT(ggml_cuda_flash_attn_ext_lists_supported(ctx.device, dst));
+        ggml_cuda_flash_attn_ext_lists(ctx, dst);
+        return;
+    }
     if (ggml_cuda_flash_attn_ext_mask_lens(dst)) {
         GGML_ASSERT(ggml_cuda_flash_attn_ext_mma_q4_supported(ctx.device, dst));
         ggml_cuda_flash_attn_ext_mma_q4(ctx, dst);
@@ -1351,6 +1361,9 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
 }
 
 bool ggml_cuda_flash_attn_ext_supported(int device, const ggml_tensor * dst) {
+    if (ggml_flash_attn_ext_has_lists(dst)) {
+        return ggml_cuda_flash_attn_ext_lists_supported(device, dst);
+    }
     if (ggml_cuda_flash_attn_ext_mask_lens(dst)) {
         return ggml_cuda_flash_attn_ext_mma_q4_supported(device, dst);
     }

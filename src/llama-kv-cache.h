@@ -248,7 +248,8 @@ public:
 
     // each token of the ubatch sees exactly the first cells, up to its own: a length per token can replace the KQ mask
     // TIGWELD_MASK_LENS=1, only for Q4_0 K and V. The ubatch has to be in the cells. With reserve the cells are not checked
-    bool can_use_mask_lens(const llama_ubatch & ubatch, bool reserve) const;
+    // TIGWELD_INDEXER_LISTS=1: for the indexer of nemochonk, which gives each token the list of its cells. n_kv: cells in the graph
+    bool can_use_mask_lens(const llama_ubatch & ubatch, uint32_t n_kv, bool reserve) const;
 
     // get views of the current state of the cache
     ggml_tensor * get_k(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const;

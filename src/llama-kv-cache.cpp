@@ -2040,11 +2040,19 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
     }
 }
 
-bool llama_kv_cache::can_use_mask_lens(const llama_ubatch & ubatch, bool reserve) const {
+bool llama_kv_cache::can_use_mask_lens(const llama_ubatch & ubatch, uint32_t n_kv, bool reserve) const {
     static const bool enabled = getenv("TIGWELD_MASK_LENS") && atoi(getenv("TIGWELD_MASK_LENS")) > 0;
+    // TIGWELD_INDEXER_LISTS=1: for more than 8 tokens, =2: also for a few tokens if there are more than 8192 cells
+    static const int  lists   = getenv("TIGWELD_INDEXER_LISTS") ? atoi(getenv("TIGWELD_INDEXER_LISTS")) : 0;
 
-    if (!enabled || n_stream != 1 || swa_type != LLAMA_SWA_TYPE_NONE || hparams.use_alibi || hparams.indexer_top_k > 0 || ubatch.is_pos_2d() || ubatch.n_seqs_unq != 1 ||
-            layers.empty() || layers[0].k->type != GGML_TYPE_Q4_0 || layers[0].v->type != GGML_TYPE_Q4_0) {
+    if (n_stream != 1 || swa_type != LLAMA_SWA_TYPE_NONE || hparams.use_alibi || ubatch.is_pos_2d() || ubatch.n_seqs_unq != 1 || layers.empty()) {
+        return false;
+    }
+    if (hparams.indexer_top_k > 0) {
+        if (lists <= 0 || model.arch != LLM_ARCH_NEMOCHONK || (ubatch.n_tokens <= 8 && (lists == 1 || n_kv <= 8192)) || n_kv <= hparams.indexer_top_k) {
+            return false;
+        }
+    } else if (!enabled || layers[0].k->type != GGML_TYPE_Q4_0 || layers[0].v->type != GGML_TYPE_Q4_0) {
         return false;
     }
     if (reserve) {
@@ -3410,7 +3418,6 @@ bool llama_kv_cache_context::apply() {
     kv->apply_ubatch(sinfos[i_cur], ubatches[i_cur]);
     n_kv      = kv->get_n_kv(sinfos[i_cur]);
     n_kv_rows = kv->get_n_kv_rows(ubatches[i_cur]);
-    mask_lens = kv->can_use_mask_lens(ubatches[i_cur], false);
     if (kv->get_slots()) {
         if (!kv->slots_prepare(sinfos[i_cur], n_kv)) {
             return false;
@@ -3423,6 +3430,7 @@ bool llama_kv_cache_context::apply() {
         n_kv      = kv->get_size();
         n_kv_rows = n_kv_rows > 0 ? kv->get_size() : 0;
     }
+    mask_lens = kv->can_use_mask_lens(ubatches[i_cur], n_kv, false);
 
     return true;
 }
@@ -3446,7 +3454,7 @@ uint32_t llama_kv_cache_context::get_n_kv_rows() const {
 }
 
 bool llama_kv_cache_context::can_use_mask_lens(const llama_ubatch & ubatch) const {
-    return ubatches.empty() ? kv->can_use_mask_lens(ubatch, true) : mask_lens;
+    return ubatches.empty() ? kv->can_use_mask_lens(ubatch, n_kv, true) : mask_lens;
 }
 
 ggml_type llama_kv_cache_context::type_k() const {
