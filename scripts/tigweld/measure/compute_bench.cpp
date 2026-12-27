@@ -1,6 +1,7 @@
-// CPU compute throughput for the roofline: FP32 FMA, FP16 (via F32), INT8 dot products.
+// CPU compute throughput: FP32 FMA and INT8 dot products.
 // Measures GFLOP/s (FP32) and GiB/s weight-streaming for a matvec-like kernel, 1 thread and all.
 // Usage: compute_bench [threads]
+// Build: g++ -O3 -march=native -pthread compute_bench.cpp -o compute_bench
 #include <cstdio>
 #include <cstdlib>
 #include <chrono>

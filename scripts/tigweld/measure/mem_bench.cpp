@@ -1,7 +1,9 @@
-// DDR4 bandwidth benchmark: STREAM-like triad + read scan, thread sweep, optional CCD affinity.
-// Usage: mem_bench [threads...] [--pin-ccx N]
-//   With no args: sweeps thread counts 1,2,3,4,6,8,12,16,24.
-//   --pin-ccx N: pin thread i to the i-th CPU of L3 group N (physical cores only).
+// RAM bandwidth benchmark: STREAM-like triad + read scan, thread sweep, optional CCX affinity.
+// Usage: mem_bench [threads...] [--pin-ccx N] [--huge]
+//   Without a number of threads: 1,2,3,4,6,8,10,12,16,24.
+//   --pin-ccx N: pin thread i to the i-th CPU of L3 group N.
+//   --huge: transparent huge pages (madvise) in place of malloc.
+// Build: g++ -O3 -march=native -pthread mem_bench.cpp -o mem_bench
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -17,17 +19,13 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
-#ifndef MAP_HUGEPAGE
-#define MAP_HUGEPAGE (1 << 14)
-#endif
-
 static const size_t N = 48ull * 1024 * 1024; // doubles per array; 3 arrays -> ~1.15 GiB
 static double *A = nullptr, *B = nullptr, *C = nullptr;
 
 static double *alloc_huge(size_t bytes) {
     // 2 MiB-aligned anonymous mapping with THP forced on, like mmap'd model weights
     void *p = mmap(nullptr, bytes, PROT_READ | PROT_WRITE,
-                   MAP_PRIVATE | MAP_ANONYMOUS | (MAP_HUGEPAGE ? MAP_HUGEPAGE : 0), -1, 0);
+                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (p == MAP_FAILED) { perror("mmap"); exit(1); }
     if (madvise(p, bytes, MADV_HUGEPAGE) != 0) perror("madvise");
     return (double *)p;

@@ -2,9 +2,11 @@
 // Part 1: host<->device bandwidth (pageable vs pinned, sync vs async, ping-pong overlap).
 // Part 2: device-to-device copy bandwidth.
 // Part 3: compute throughput: FP32 SGEMM, FP16 HGEMM (tensor cores), INT8 IGEMM via cuBLAS.
-// Usage: pcie_bench [part]   (part: 1,2,3 or all; default all)
+// Usage: pcie_bench [part]   (part: 1, 2 or 3, without it all of them)
+// Build: nvcc -O3 pcie_bench.cu -o pcie_bench -lcublas
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <chrono>
 #include <cuda_runtime.h>
 #include <cublas_v2.h>
@@ -34,7 +36,7 @@ static void dev_info() {
     int memclock = dev_attr(cudaDevAttrMemoryClockRate);
     printf("GPU: %s  SMs=%d  clock=%d kHz  memClock=%d kHz  busWidth=%d bit\n",
            p.name, p.multiProcessorCount, clock, memclock, p.memoryBusWidth);
-    double bw = 2.0 * memclock * 1e3 * (p.memoryBusWidth / 8.0) * 2.0 / 1e9;
+    double bw = 2.0 * memclock * 1e3 * (p.memoryBusWidth / 8.0) / 1e9;
     printf("theoretical DRAM BW: %.1f GB/s\n", bw);
     CK(cudaFree(0));
 }
@@ -45,7 +47,7 @@ static void bench_pcie() {
     printf("\n== PCIe host<->device ==\n");
     for (size_t sz : sizes) {
         void *h_page = malloc(sz);
-        CK(cudaMemset(h_page, 1, sz));
+        memset(h_page, 1, sz);
         void *d;
         CK(cudaMalloc(&d, sz));
         CK(cudaDeviceSynchronize());
@@ -62,7 +64,7 @@ static void bench_pcie() {
 
         void *h_pin;
         CK(cudaMallocHost(&h_pin, sz));
-        CK(cudaMemset(h_pin, 1, sz));
+        memset(h_pin, 1, sz);
 
         t0 = now_s();
         CK(cudaMemcpy(d, h_pin, sz, cudaMemcpyHostToDevice));

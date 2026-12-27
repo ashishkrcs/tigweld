@@ -1,5 +1,6 @@
 // NVMe read benchmark via io_uring + O_DIRECT: sequential and random 4K, queue depths 1..64.
 // Usage: nvme_bench <file> [create]
+// Build: gcc -O2 nvme_bench.c -o nvme_bench -luring
 #define _GNU_SOURCE
 #include <stdio.h>
 #include <stdlib.h>
