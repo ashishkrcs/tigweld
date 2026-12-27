@@ -287,6 +287,7 @@ public:
         }
 
         has_shift = false;
+        n_grows   = 0;
 
         used.clear();
 
@@ -428,6 +429,7 @@ public:
             }
 
             pos[idx] = other.pos[j];
+            n_grows  = std::min(n_grows, idx);
             ext[idx] = other.ext[j];
             seq[idx] = other.seq[j];
 
@@ -459,6 +461,7 @@ public:
             }
 
             pos[idx] = other.pos[j];
+            n_grows  = std::min(n_grows, idx);
             ext[idx] = other.ext[j];
             seq[idx] = other.seq[j];
 
@@ -768,13 +771,12 @@ public:
     bool pos_grows(uint32_t n) const {
         assert(n <= pos.size());
 
-        // no early exit, so that the compiler can vectorize it
-        int32_t res = 1;
-        for (uint32_t i = 1; i < n; ++i) {
-            res &= pos[i] > pos[i - 1];
+        // only the cells that came since the last call are compared
+        while (n_grows < n && (n_grows == 0 || pos[n_grows] > pos[n_grows - 1])) {
+            ++n_grows;
         }
 
-        return res;
+        return n_grows >= n;
     }
 
     const llama_kv_cell_ext & ext_get(uint32_t i) const {
@@ -807,7 +809,8 @@ public:
         assert(pos[i] == -1);
         assert(seq[i].none());
 
-        pos[i] = p;
+        pos[i]  = p;
+        n_grows = std::min(n_grows, i);
 
         used.insert(i);
     }
@@ -828,6 +831,7 @@ public:
 
         pos[i]   += d;
         shift[i] += d;
+        n_grows   = std::min(n_grows, i);
 
         has_shift = true;
 
@@ -859,6 +863,7 @@ public:
 
         pos[i]   /= d;
         shift[i] += p_old - pos[i];
+        n_grows   = std::min(n_grows, i);
 
         seq_pos_add(i);
 
@@ -872,6 +877,9 @@ private:
     llama_cell_set used;
 
     std::vector<llama_pos> pos;
+
+    // the positions are known to grow in [0, n_grows), see pos_grows()
+    mutable uint32_t n_grows = 0;
 
     // stores extra info per cell
     std::vector<llama_kv_cell_ext> ext;

@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <numeric>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -64,6 +65,33 @@ int main() {
         cells.pos_set(20, 41);
         cells.seq_add(20, 0);
         GGML_ASSERT(cells.pos_grows(20) && !cells.pos_grows(21) && !cells.pos_grows(40));
+    }
+
+    {
+        // the answers must be those of a look at all cells
+        llama_kv_cells cells;
+        cells.resize(64);
+        std::mt19937 rng(1);
+        int n_true = 0;
+        for (int t = 0; t < 50000; ++t) {
+            const uint32_t i = rng() % 64;
+            if (cells.is_empty(i)) {
+                cells.pos_set(i, rng() % 64 ? 2*i : rng() % 128);
+                cells.seq_add(i, 0);
+            } else if (rng() % 16 == 0) {
+                cells.rm(i);
+            } else if (rng() % 64 == 0) {
+                cells.pos_add(i, 1);
+            }
+            uint32_t n = 0;
+            bool grows = true;
+            for (; n < 64 && !cells.is_empty(n); ++n) {
+                grows = grows && (n == 0 || cells.pos_get(n) > cells.pos_get(n - 1));
+            }
+            GGML_ASSERT(cells.pos_grows(n) == grows);
+            n_true += grows && n > 8;
+        }
+        GGML_ASSERT(n_true > 1000);
     }
 
     llama_backend_init();
