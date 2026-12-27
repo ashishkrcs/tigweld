@@ -85,6 +85,20 @@ def use_swa_model():
     server.no_mmproj = True
 
 
+# recurrent layers, attention that reads some of the tokens, and a layer for the drafts. make_tiny_nemochonk.py makes it
+def use_hybrid_model(monkeypatch, drafts: bool = True):
+    server.model_file = os.environ.get("TIGWELD_TINY_HYBRID_MODEL")
+    if server.model_file is None:
+        pytest.skip("TIGWELD_TINY_HYBRID_MODEL is not set")
+    server.model_hf_repo = None
+    server.override_kv = None
+    if drafts:
+        server.spec_type = "draft-mtp"
+        server.spec_draft_n_max = 2
+        monkeypatch.setenv("TIGWELD_SPEC_MERGE", "1")
+        monkeypatch.setenv("LLAMA_ARG_SPEC_DRAFT_SAMPLING", "probabilistic")
+
+
 def job(prompt=None, **kwargs) -> dict:
     return {"prompt": prompt or rand_tokens(1, 50), "n_predict": N_JOB, "ignore_eos": True, "cache_prompt": True, **kwargs}
 
@@ -136,13 +150,15 @@ def test_chat_goes_first(monkeypatch, on):
     assert all(QUIET_S <= t < QUIET_S + 2 for t in pauses)
 
 
-@pytest.mark.parametrize("model", ["llama", "swa"])
+@pytest.mark.parametrize("model", ["llama", "swa", "hybrid"])
 @pytest.mark.parametrize("kind", ["greedy", "sampled", "drafts"])
 @pytest.mark.parametrize("reading", [False, True])
-def test_same_text(model, kind, reading):
+def test_same_text(monkeypatch, model, kind, reading):
     if model == "swa":
         use_swa_model()
-    if kind == "drafts":
+    if model == "hybrid":
+        use_hybrid_model(monkeypatch, drafts=kind == "drafts")
+    elif kind == "drafts":
         # the model is its own drafter, so it needs its own state to be right
         server.spec_type = "draft-simple"
         server.model_draft = server.model_file
@@ -182,7 +198,7 @@ def test_same_text(model, kind, reading):
     # the cells of the window can have another order after a pause, so the sums are rounded in another way
     # this model has 8 bits, there it can change a token some time later
     n_same = len(full.tokens)
-    if model == "swa" and kind != "greedy":
+    if model == "swa" and (kind != "greedy" or reading):
         n_same = max(0, int(n_paused[0]) - len(data["prompt"])) + 16
     assert background.tokens[:n_same] == full.tokens[:n_same]
 
@@ -193,9 +209,12 @@ def test_same_text(model, kind, reading):
 
 
 # the job can start like the chat, or repeat all of it
+@pytest.mark.parametrize("model", ["llama", "hybrid"])
 @pytest.mark.parametrize("n_same", [0, 200, 500])
 @pytest.mark.parametrize("first", ["chat", "job"])
-def test_chat_keeps_its_state(first, n_same):
+def test_chat_keeps_its_state(monkeypatch, model, first, n_same):
+    if model == "hybrid":
+        use_hybrid_model(monkeypatch)
     server.start()
     prompt = rand_tokens(3, 500)
 
@@ -212,16 +231,19 @@ def test_chat_keeps_its_state(first, n_same):
     res = chat(prompt + rand_tokens(4, 30))
     assert background.is_alive()
     assert read_log().count("goes on after a pause") == (1 if first == "job" else 0)
-    assert res["timings"]["cache_n"] == len(prompt)
+    # a recurrent state can only go back to a checkpoint, the last one is 4 tokens before the end
+    assert res["timings"]["cache_n"] == len(prompt) - (4 if model == "hybrid" else 0)
     assert background.finish()["timings"]["predicted_n"] == N_JOB
 
 
 # a side turn has all of the chat, then the chat goes on without it
-@pytest.mark.parametrize("model", ["llama", "swa"])
+@pytest.mark.parametrize("model", ["llama", "swa", "hybrid"])
 @pytest.mark.parametrize("n_job", [0, 20, 300])
 def test_chat_goes_on_after_a_side_turn(monkeypatch, tmp_path, model, n_job):
     if model == "swa":
         use_swa_model()
+    if model == "hybrid":
+        use_hybrid_model(monkeypatch)
     monkeypatch.setenv("TIGWELD_CKPT_SYSTEM", "1024")
     server.cache_disk = str(tmp_path)
     server.start()
@@ -232,6 +254,33 @@ def test_chat_goes_on_after_a_side_turn(monkeypatch, tmp_path, model, n_job):
         Stream(job(prompt + answer + rand_tokens(1, n_job), n_predict=N_MIN)).finish()
     res = chat(prompt + answer + rand_tokens(4, 30))
     assert res["timings"]["cache_n"] >= len(prompt) + len(answer) - 2
+
+
+# the file of a chat has all of its state
+@pytest.mark.parametrize("model", ["llama", "swa", "hybrid"])
+def test_same_text_after_a_restart(monkeypatch, tmp_path, model):
+    if model == "swa":
+        use_swa_model()
+    if model == "hybrid":
+        use_hybrid_model(monkeypatch)
+    monkeypatch.setenv("TIGWELD_CKPT_SYSTEM", "1024")
+
+    texts = []
+    for restart in (False, True):
+        server.cache_disk = str(tmp_path / str(restart))
+        os.mkdir(server.cache_disk)
+        server.cache_disk_min_tokens = 0
+        server.start()
+        prompt = rand_tokens(3, 500)
+        prompt += chat(prompt, return_tokens=True, n_predict=100, ignore_eos=True)["tokens"]
+        if restart:
+            server.stop()
+            server.start()
+        res = chat(prompt + rand_tokens(4, 30), return_tokens=True, n_predict=200, ignore_eos=True)
+        assert res["timings"]["cache_n"] >= len(prompt) - 2
+        texts.append(res["tokens"])
+        server.stop()
+    assert texts[0] == texts[1]
 
 
 def test_quiet_time_before_a_new_job():
@@ -251,6 +300,18 @@ def test_quiet_time_before_a_new_job():
     third = Stream(job(rand_tokens(6, 50), n_predict=N_MIN))
     third.finish()
     assert QUIET_S - 0.5 < third.times[0] - third.t_start < QUIET_S + 2
+
+
+# some clients send a title request just before their chat
+def test_chat_just_after_a_new_job():
+    server.start()
+
+    background = Stream(job(n_predict=N_MIN))
+    time.sleep(0.05)
+    chat()
+    assert len(background.events) == 0
+    assert background.finish()["timings"]["predicted_n"] == N_MIN
+    assert "paused at" not in read_log()
 
 
 def test_two_jobs():
@@ -387,11 +448,12 @@ def test_waits_for_the_chat(monkeypatch, api, extra, is_job):
     (["Hi"], False),
     (["Hi", "<side turn> no tools"], True),
     (["Hi", "<side turn> no tools", "Write a title"], True),
+    (["Name this chat:\n\nHi"], True),
     (["Hi", "What is a <side turn>"], False),
     (["Hi", "<side turn> no tools", ANSWER, "Write a title"], False),
 ])
 def test_side_turn_of_a_chat(monkeypatch, api, texts, is_job):
-    monkeypatch.setenv("TIGWELD_BACKGROUND_START", "<side turn>")
+    monkeypatch.setenv("TIGWELD_BACKGROUND_START", "<side turn>\nName this chat:")
     assert waits_for_the_chat(api, texts, 50, {"tools": [TOOL], "prompt_cache_key": "chat"}) == is_job
 
 

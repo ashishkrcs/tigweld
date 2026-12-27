@@ -1401,13 +1401,13 @@ public:
     int32_t background_min = 0;
     int32_t background_max = INT32_MAX;
 
-    std::string background_start; // env: TIGWELD_BACKGROUND_START, the start of a message that an agent adds to its chat for a side turn
+    std::vector<std::string> background_starts; // env: TIGWELD_BACKGROUND_START, one per line, the start of a message that an agent writes for a side turn
 
     std::mutex              mutex_chat_keys;
     std::deque<std::string> chat_keys; // the cache keys of the last chats
 
-    // true if a message after the last answer starts with this text
-    static bool has_user_message(const json & messages, const std::string & start) {
+    // true if a message after the last answer starts with one of these texts
+    static bool has_user_message(const json & messages, const std::vector<std::string> & starts) {
         for (size_t i = messages.is_array() ? messages.size() : 0; i > 0; i--) {
             const json & message = messages.at(i - 1);
             if (json_value(message, "role", std::string()) != "user") {
@@ -1418,7 +1418,7 @@ public:
             const bool in_part = content.is_array() && !content.empty();
 
             const std::string text = content.is_string() ? content.get<std::string>() : in_part ? json_value(content.at(0), "text", std::string()) : "";
-            if (string_starts_with(text, start)) {
+            if (std::any_of(starts.begin(), starts.end(), [&](const auto & start) { return string_starts_with(text, start); })) {
                 return true;
             }
         }
@@ -1433,7 +1433,7 @@ public:
             return false;
         }
 
-        const bool is_side_turn = !background_start.empty() && data.contains("messages") && has_user_message(data.at("messages"), background_start);
+        const bool is_side_turn = !background_starts.empty() && data.contains("messages") && has_user_message(data.at("messages"), background_starts);
 
         const json tool_choice = json_value(data, "tool_choice", json("auto"));
         const bool must_call   = tool_choice == "required" || (tool_choice.is_object() && tool_choice.value("type", json()) == "function");
@@ -2259,7 +2259,12 @@ private:
                 sscanf(env, "%d-%d", &background_min, &background_max);
             }
             env = getenv("TIGWELD_BACKGROUND_START");
-            background_start = env ? env : "";
+            background_starts.clear();
+            for (const auto & start : string_split<std::string>(env ? env : "", '\n')) {
+                if (!start.empty()) {
+                    background_starts.push_back(start);
+                }
+            }
 
             // the state of eagle3 cannot be saved at any point
             const auto & types = params_base.speculative.types;
@@ -2825,6 +2830,11 @@ private:
     // start the next request that is not part of a chat, or go on with the paused one
     void start_background() {
         auto & slot = slots[0];
+
+        // some clients send a title request just before their chat
+        if (!background && queue_tasks.wait_for_task(300)) {
+            return;
+        }
 
         if (!store_prompt(slot)) {
             SLT_WRN(slot, "%s", "no room to save the chat, the request that waits for it stays paused\n");

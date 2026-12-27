@@ -50,6 +50,9 @@ def create_server_preset(preset):
     global server, cache_dir
     cache_dir = tempfile.mkdtemp(prefix="llama_cache_disk_")
     server = preset
+    if "TIGWELD_TINY_MODEL" in os.environ:
+        server.model_hf_repo = None
+        server.model_file = os.environ["TIGWELD_TINY_MODEL"]
     server.n_slots = 1
     server.n_ctx = 512
     server.temperature = 0.0

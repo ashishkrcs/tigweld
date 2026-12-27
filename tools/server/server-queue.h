@@ -76,6 +76,9 @@ public:
     // the tasks that still cannot start are deferred again in the same order
     void pop_deferred_tasks(int id_slot);
 
+    // called on the main thread, wait for a new task, false if none comes in this time
+    bool wait_for_task(int64_t ms);
+
     // if sleeping, request exiting sleep state and wait until it is done
     // returns immediately if not sleeping
     // the server then stays awake until the caller calls release_inflight()

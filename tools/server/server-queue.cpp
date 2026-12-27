@@ -108,6 +108,13 @@ void server_queue::pop_deferred_tasks(int id_slot) {
     notify_tasks();
 }
 
+bool server_queue::wait_for_task(int64_t ms) {
+    std::unique_lock<std::mutex> lock(mutex_tasks);
+    return condition_tasks.wait_for(lock, std::chrono::milliseconds(ms), [&]{
+        return !queue_tasks.empty() || !running;
+    });
+}
+
 void server_queue::wait_until_no_sleep() {
     std::unique_lock<std::mutex> lock(mutex_tasks);
     if (sleeping) {
