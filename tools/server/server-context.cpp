@@ -699,6 +699,19 @@ struct server_slot {
     int64_t t_print_last = 0;
     int32_t n_gen_last = 0;
 
+    // wall time in ms of the writing steps by the number of their rows, for a log line at the end of the answer
+    std::vector<std::vector<float>> t_steps;
+    int64_t t_step_last = 0;
+
+    void add_step(size_t n_rows) {
+        const int64_t t_now = ggml_time_us();
+        if (t_step_last > 0) {
+            t_steps.resize(std::max(t_steps.size(), n_rows + 1));
+            t_steps[n_rows].push_back((t_now - t_step_last)/1000.0f);
+        }
+        t_step_last = t_now;
+    }
+
     void reset() {
         SLT_DBG(*this, "%s", "\n");
 
@@ -738,6 +751,8 @@ struct server_slot {
         // note: callback_on_reset() must have run before this, see release()
         stats = {};
         n_accepted_per_pos.clear();
+        t_steps.clear();
+        t_step_last = 0;
 
         n_predict_max = -1;
 
@@ -1118,6 +1133,18 @@ struct server_slot {
                     draft_ratio, n_draft_accepted, n_draft_total, mean_acc_len);
             SLT_TRC(*this,
                     "     acc per pos = (%s)\n", acceptance_rates_per_pos.c_str());
+        }
+
+        std::string steps;
+        for (size_t i = 0; i < t_steps.size(); ++i) {
+            std::vector<float> t = t_steps[i];
+            if (!t.empty()) {
+                std::sort(t.begin(), t.end());
+                steps += string_format("%s%zu: %zu x %.1f / %.1f", steps.empty() ? "" : ", ", i, t.size(), t[t.size()/2], t[t.size()*9/10]);
+            }
+        }
+        if (!steps.empty()) {
+            SLT_INF(*this, "steps by rows, median / 90%% in ms = %s\n", steps.c_str());
         }
 
         common_speculative_print_stats(spec);
@@ -2843,6 +2870,9 @@ private:
         const int64_t t_pause = ggml_time_us() - t_background_pause;
         slot.stats.skip_time(t_pause);
         slot.t_print_last += t_pause;
+        if (slot.t_step_last > 0) {
+            slot.t_step_last += t_pause;
+        }
 
         SLT_INF(slot, "goes on after a pause of %.1f s, %d of %zu tokens are there\n", t_pause / 1e6, slot.prompt.n_tokens(), slot.preempt_tokens.size());
 
@@ -6255,6 +6285,7 @@ private:
             }
 
             slot.stats.update_gen_last();
+            slot.add_step(1);
 
             completion_token_output result;
             result.tok          = id;
@@ -6390,6 +6421,7 @@ private:
             ft.cur_acc   += n_accepted;
 
             slot.stats.update_gen_last();
+            slot.add_step(n_draft + 1);
 
             // update how many tokens out of those tested were accepted
             slot.stats.n_draft_accepted += n_accepted;
