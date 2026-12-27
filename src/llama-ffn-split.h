@@ -15,7 +15,7 @@ struct llm_graph_context;
 // splits the neurons of the SwiGLU FFNs between the device of the layer and the CPU, which compute at the same time
 // TIGWELD_FFN_CPU_MIB: the size of the weights that the device does not hold. All FFN weights must be in host memory (-ot "ffn_(gate|up|down)\.weight=CPU")
 // TIGWELD_FFN_LEND=1: some of these weights are on the device too, in the memory of the free K/V cells
-// TIGWELD_FFN_TAIL_MIB: more of these weights are at the end of the compute buffer, which only the large batches need. They are copied again after such a batch
+// TIGWELD_FFN_TAIL_MIB: up to this size of these weights is at the end of the compute buffer, which only the large batches need. They are copied again after such a batch
 // TIGWELD_FFN_RING=1: some of these weights are copied to the device in each step, into two slots, while the CPU works
 class llama_ffn_split {
 public:
@@ -38,12 +38,14 @@ public:
     void use   (uint32_t n, bool shrink);
     void detach();
 
-    // for a graph with n_tokens that is allocated and not computed yet, also of a context that shares the compute buffer
+    // for a graph that is allocated and not computed yet, also of a context that shares the compute buffer
     // range: its part of the compute buffer, nullptr: another graph can have used all of it
-    // small: it reads the weights, dirty: it writes to the other regions with row = 0
+    // n_tokens: 0 if the graph does not read the weights
+    // dirty: it writes to the other regions with row = 0
     // sync: called before the weights are copied
+    // returns false if the graph cannot run because its results would be over the weights. There is more room for the next one
     bool has_tail() const { return any_tail; }
-    void use_tail(const ggml_gallocr_graph_range * range, bool small, bool dirty, const std::function<void()> & sync);
+    bool use_tail(const ggml_gallocr_graph_range * range, int64_t n_tokens, bool dirty, const std::function<void()> & sync);
 
     ggml_tensor * build(const llm_graph_context & g, ggml_tensor * cur, int il) const;
 
@@ -85,7 +87,9 @@ private:
     void load_ring();
     void set_ring (int id);
     void set_extra(int il, int64_t n);
-    void place_tail(const ggml_gallocr_graph_range & range, bool small);
+    bool in_tail   (const layer & l) const;
+    void limit_tail(const ggml_gallocr_graph_range & range, int64_t n_tokens);
+    void place_tail(const ggml_gallocr_graph_range & range);
 
     const llama_model & model;
     const double target;
@@ -110,6 +114,7 @@ private:
     char *   tail_base   = nullptr; // nullptr until the compute buffer is known
     bool     tail_dirty  = false;
     int64_t  n_tail_load = 0;
+    int64_t  n_tail_wait = 0;     // small graphs before the tail was placed
 
     size_t   slot    = 0;
     ggml_backend_buffer_t buf_ring = nullptr;

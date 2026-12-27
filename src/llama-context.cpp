@@ -3021,12 +3021,15 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
     if (auto * split = ffn_split_tail()) {
         // the graphs of a context that shares the buffer do not read the weights
-        const bool small = !sched_child && llama_moe_cache::elastic_small(ubatch.n_tokens);
-        const bool dirty = !sched_child && !small && buf_layer_inp_lent;
-        split->use_tail(arena.range.base != nullptr ? &arena.range : nullptr, small, dirty, [this] {
+        const bool dirty = !sched_child && !llama_moe_cache::elastic_small(ubatch.n_tokens) && buf_layer_inp_lent;
+        const bool fits  = split->use_tail(arena.range.base != nullptr ? &arena.range : nullptr, sched_child ? 0 : ubatch.n_tokens, dirty, [this] {
             sched_sync_family();
             synchronize();
         });
+        if (!fits) {
+            ret = GGML_STATUS_ALLOC_FAILED;
+            return nullptr;
+        }
         tail_checked = true;
     }
 
@@ -4426,7 +4429,7 @@ ggml_status llama_context::graph_compute(
     }
 
     if (auto * split = ffn_split_tail(); split != nullptr && !tail_checked) {
-        split->use_tail(nullptr, false, false, nullptr);
+        split->use_tail(nullptr, 0, false, nullptr);
     }
     tail_checked = false;
 
