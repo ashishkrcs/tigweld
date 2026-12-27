@@ -780,6 +780,19 @@ static bool ggml_cuda_flash_attn_ext_mma_q4_supported(const int device, const gg
         K->ne[1] % FATTN_KQ_STRIDE == 0 && ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(cc, dst) == 8;
 }
 
+// tokens per tile of 16 heads, by the times of an RTX 2070
+static int ggml_cuda_flash_attn_ext_mma_q4_tile(const int64_t n_tokens, const int64_t n_cells) {
+    if (n_tokens <= 2) {
+        return n_tokens;
+    }
+    if (n_tokens <= 8) {
+        // few cells: many small tiles keep the card busy. Many cells: each tile reads all of them
+        static constexpr int64_t max_cells_2[9] = { 0, 0, 0, 14336, 14336, 22528, 40960, 8192, 8192 };
+        return n_cells <= max_cells_2[n_tokens] ? 2 : n_tokens == 5 ? 5 : 4;
+    }
+    return n_tokens < 448 ? 4 : 5;
+}
+
 static void ggml_cuda_flash_attn_ext_mma_q4(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     constexpr ggml_type type = GGML_TYPE_Q4_0;
     const int64_t n_tokens  = dst->src[0]->ne[1];
@@ -789,14 +802,8 @@ static void ggml_cuda_flash_attn_ext_mma_q4(ggml_backend_cuda_context & ctx, ggm
     static const int  mode = atoi(getenv("TIGWELD_FATTN_Q4"));
 
     if (mode > 1 && gqa_ratio > 8) {
-        // a tile costs its columns and the load of the K/V cells
-        int best = 1;
-        for (int w = 2; w <= 5; ++w) {
-            const auto cost = [&](const int w) { return (n_tokens + w - 1)/w*(w + 1); };
-            best = cost(w) <= cost(best) ? w : best;
-        }
         // 11 to 15: always tiles of 1 to 5 tokens
-        switch (mode > 10 ? mode - 10 : best) {
+        switch (mode > 10 ? mode - 10 : ggml_cuda_flash_attn_ext_mma_q4_tile(n_tokens, dst->src[1]->ne[1])) {
             case 1: ggml_cuda_flash_attn_ext_mma_f16_case<128, 128, 1, 16, type, type>(ctx, dst); return;
             case 2: ggml_cuda_flash_attn_ext_mma_f16_case<128, 128, 2, 16, type, type>(ctx, dst); return;
             case 3: ggml_cuda_flash_attn_ext_mma_f16_case<128, 128, 3, 16, type, type>(ctx, dst); return;
