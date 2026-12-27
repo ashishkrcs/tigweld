@@ -1082,14 +1082,15 @@ static bool ggml_cuda_match_moe_weighted_reduction(
     return true;
 }
 
-// TIGWELD_MOE_RELU=1: the experts of a MoE layer without a gate as two kernels, up, relu(c*tanh(x/c))^2 or relu(x)^2, down and the weighted sum
+// TIGWELD_MOE_RELU=<bits>: the experts of a MoE layer without a gate in one operation, up, relu(c*tanh(x/c))^2 or relu(x)^2, down and the weighted sum
+// 1: for a few tokens, two kernels. 2: for larger batches if the host knows how many rows each expert has, see ggml-moe-rows.h
 static int ggml_cuda_try_fuse_moe_relu(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const int i) {
-    static const bool enabled = [] {
+    static const int enabled = [] {
         const char * env = getenv("TIGWELD_MOE_RELU");
-        return env != nullptr && atoi(env) != 0;
+        return env != nullptr ? atoi(env) : 0;
     }();
     const ggml_tensor * up = cgraph->nodes[i];
-    if (!enabled || up->op != GGML_OP_MUL_MAT_ID) {
+    if (enabled == 0 || up->op != GGML_OP_MUL_MAT_ID) {
         return 0;
     }
     ggml_op ops[31];
@@ -1160,8 +1161,12 @@ static int ggml_cuda_try_fuse_moe_relu(ggml_backend_cuda_context * cuda_ctx, ggm
     };
     const int64_t n_slots  = ids->ne[0];
     const int64_t n_tokens = ids->ne[1];
-    if (!dense_rows(m_up) || !dense_rows(m_down) || m_down->ne[0] != m_up->ne[1] || m_down->ne[1] != m_up->ne[0] ||
-            !ggml_cuda_moe_relu_supported(m_up->type, m_down->type, m_up->ne[0], m_up->ne[1], n_slots, n_tokens)) {
+    if (!dense_rows(m_up) || !dense_rows(m_down) || m_down->ne[0] != m_up->ne[1] || m_down->ne[1] != m_up->ne[0]) {
+        return 0;
+    }
+    const bool few = (enabled & 1) != 0 && ggml_cuda_moe_relu_supported(m_up->type, m_down->type, m_up->ne[0], m_up->ne[1], n_slots, n_tokens);
+    const ggml_moe_rows * rows = few || (enabled & 2) == 0 ? nullptr : ggml_moe_rows_get(ids);
+    if (!few && rows == nullptr) {
         return 0;
     }
 
@@ -1183,6 +1188,30 @@ static int ggml_cuda_try_fuse_moe_relu(ggml_backend_cuda_context * cuda_ctx, ggm
     p.n_slots     = n_slots;
     p.n_tokens    = n_tokens;
     p.clamp       = clamp;
+    if (!few) {
+        // the hidden units have memory of their own, without the part that the result may have
+        uintptr_t mem     = (uintptr_t) up->data;
+        uintptr_t mem_end = mem + ggml_nbytes(up);
+        const uintptr_t out_0 = (uintptr_t) dst->data;
+        const uintptr_t out_1 = out_0 + ggml_nbytes(dst);
+        if (out_0 < mem_end && out_1 > mem) {
+            if (out_0 > mem && out_0 - mem > (out_1 < mem_end ? mem_end - out_1 : 0)) {
+                mem_end = out_0;
+            } else {
+                mem = std::min(out_1, mem_end);
+            }
+        }
+        for (const ggml_tensor * t : { x, ids, sum.weights }) {
+            if ((uintptr_t) t->data < mem_end && (uintptr_t) t->data + ggml_nbytes(t) > mem) {
+                return 0;
+            }
+        }
+        if (!ggml_cuda_moe_relu_pp_supported(p, m_up->ne[0], m_up->ne[1]) || mem_end - mem < ggml_cuda_moe_relu_pp_mem(m_up->ne[0], m_up->ne[1], n_tokens)) {
+            return 0;
+        }
+        ggml_cuda_moe_relu_pp(*cuda_ctx, p, *rows, m_up->ne[0], m_up->ne[1], m_up->ne[2], (void *) mem, mem_end - mem);
+        return n - 1;
+    }
     static bool said = false;
     if (!said) {
         said = true;

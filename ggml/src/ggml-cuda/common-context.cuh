@@ -276,10 +276,12 @@ struct ggml_backend_cuda_context {
 
     ~ggml_backend_cuda_context();
 
+    int stream_priority = 0; // of new streams, less than 0: the blocks of its kernels go first
+
     cudaStream_t stream(int device, int stream) {
         if (streams[device][stream] == nullptr) {
             ggml_cuda_set_device(device);
-            CUDA_CHECK(cudaStreamCreateWithFlags(&streams[device][stream], cudaStreamNonBlocking));
+            CUDA_CHECK(cudaStreamCreateWithPriority(&streams[device][stream], cudaStreamNonBlocking, stream_priority));
         }
         return streams[device][stream];
     }

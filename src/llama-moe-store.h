@@ -13,15 +13,27 @@ struct llama_model;
 // the others are read from the model file when an op needs them. Only for experts without a gate (see ggml_cpu_moe_relu)
 //
 // TIGWELD_MOE_STORE_MIB=<n>:       memory for the experts of all layers, the store is off without it
-// TIGWELD_MOE_STORE_KEEP_MIB=<n>:  memory of the system that stays available, the store gets smaller when there is less, 0 (off) by default
-// TIGWELD_MOE_STORE_THREADS=<n>:   threads that read, 4 by default
+// TIGWELD_MOE_STORE_KEEP_MIB=<n>:  memory of the system that stays available, the store gives memory back when there is less, 0 (off) by default
+// TIGWELD_MOE_STORE_CHUNK_MIB=<n>: it gets and gives back memory in chunks of this size, 256 by default
+// TIGWELD_MOE_STORE_THREADS=<n>:   threads that read, 8 by default
+// TIGWELD_MOE_STORE_PART_KIB=<n>:  size of a read, 320 by default
 // TIGWELD_MOE_STORE_HALF_LIFE=<n>: tokens after which a use counts half, 1024 by default
+// TIGWELD_MOE_STORE_AHEAD=<n>:     large ubatches use the layers in turn: the experts of the next n layers that the ubatch may use come from the file before
+//                                       it is their turn, those whose next turn is far away leave, 0 (off) by default
+// TIGWELD_MOE_STORE_AHEAD_MIN=<n>: tokens of a large ubatch, 512 by default
+// TIGWELD_MOE_STORE_AHEAD_CHANCE=<x>: an expert comes early if the chance that the ubatch uses it is more than this, 0.2 by default
 // TIGWELD_MOE_STORE_HEAT=<file>:   how often the experts were used: read at the start, to fill the memory, and written at the end
 // TIGWELD_MOE_STORE_TWICE=<n>:     experts that can be in the memory of the device and in host memory, 256 by default
 // TIGWELD_MOE_STORE_LOCK=1:        the memory cannot go to the swap
+// TIGWELD_MOE_STORE_CHECK=1:       for tests: compares the experts that came back from the device with the file at the end
+// TIGWELD_MOE_STORE_TRACE=<file>:  the tokens and the selected experts of each ubatch, I32: -1, type of graph, n, tokens; layer, tokens, n, experts
+// TIGWELD_MOE_STORE_LOG=<file>:    a line for each op: layer, tokens, experts, those not in memory, start (us), time to the last of these and to the end of the op, rows
 struct llama_moe_store {
     // true if the experts of a model that is loaded now shall not be loaded, because a store reads them
     static bool enabled();
+
+    // the most memory that a store can have
+    static size_t max_size();
 
     // nullptr if it is off or cannot serve the model
     static std::unique_ptr<llama_moe_store> create(const llama_model & model);
@@ -45,18 +57,53 @@ struct llama_moe_store {
     // the selected experts of n_tokens tokens. After the first call for a layer its ops do not count their experts any more
     void count(int32_t il, const int32_t * ids, size_t n_ids, int64_t n_tokens);
 
+    // for TIGWELD_MOE_STORE_TRACE
+    void trace(int32_t type, const int32_t * tokens, size_t n) const;
+
+    // around the computation of each graph. The store pins memory and gives it back only between two graphs: these calls wait for the device
+    // graph_end(false): true if the store waits until the device has done the graph too, then graph_end(true) follows
+    void graph_begin();
+    bool graph_end(bool done);
+
     // the uses per token of each expert
     std::vector<float> rates(int32_t il) const;
 
     // the device has the expert from now on or lost it. Host memory needs only the experts that the device does not have
     void on_device(int32_t il, int32_t e, bool there);
 
-    // a thread of the store writes an expert to stage as it is in the model file: stage_size() bytes, page aligned
-    // left is 0 when all of it is there, before that the store uses both
-    size_t       stage_size(int32_t il) const;
-    void         copy(int32_t il, int32_t e, void * stage, std::atomic<int32_t> & left);
-    const void * stage_up  (int32_t il, const void * stage) const;
-    const void * stage_down(int32_t il, const void * stage) const;
+    // true for the experts that are in host memory now
+    std::vector<uint8_t> in_memory(int32_t il) const;
+
+    // before fill(): the device reads the memory of the store after pin(). batch_done: true if the device has done a batch of uploads, called by the threads of the store
+    struct device_functions {
+        bool (*pin)  (void * mem, size_t size) = nullptr;
+        void (*unpin)(void * mem)              = nullptr;
+        bool (*batch_done)(void * data, uint64_t batch) = nullptr;
+        void * data = nullptr;
+    };
+    void set_device(const device_functions & f);
+    void end_device(); // all uploads are done and there are no more
+
+    // an expert on its way to the device. The store uses all of it from copy() until left is 0
+    struct expert_copy {
+        std::atomic<int32_t> left{ 0 };
+        uint8_t *    stage = nullptr; // stage_size() bytes, page aligned
+        const void * up    = nullptr; // in the stage, as in the model file
+        const void * down  = nullptr;
+        bool         stays = false;   // the device keeps it, so it does not come into the memory of the store if it is not there
+        bool         held  = false;   // after set_device(): both are in the memory of the store until release(), down is by columns, see ggml_cpu_moe_relu_to_columns
+    };
+    size_t stage_size(int32_t il) const;
+    void   copy   (int32_t il, int32_t e, expert_copy & c);
+    void   release(int32_t il, int32_t e, uint64_t batch); // the device does not need it any more after this batch of uploads, 0: now
+
+    // the way back: the device loses the expert. True if the store wants its weights from the device, which then writes them to c.up and c.down as they are
+    // in the model file and calls arrives(). The store needs the stage until left is 0
+    bool take_back(int32_t il, int32_t e, expert_copy & c);
+    void arrives  (int32_t il, int32_t e, expert_copy & c, uint64_t batch); // they are there after this batch of the device
+
+    // for tests: the rows of up and down that are not the same as in the model file
+    void compare(int32_t il, int32_t e, const void * up, const void * down, std::vector<int32_t> & bad_up, std::vector<int32_t> & bad_down) const;
 
     struct impl;
 

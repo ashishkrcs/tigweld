@@ -1253,8 +1253,9 @@ static MOE_RELU_INLINE void write_block(block_iq3_s & w, const parts & x, int r,
 }
 
 // a down matrix with nr rows (a multiple of 32) of n weights, as in the model file -> by columns
+// src has the rows from r_first on, those before r_last are converted. Both are multiples of 32
 template <ggml_type T>
-static void to_columns(const void * src, uint8_t * dst, int64_t nr, int64_t n) {
+static void to_columns(const void * src, uint8_t * dst, int64_t nr, int64_t n, int64_t r_first, int64_t r_last) {
     typedef typename block_of<T>::type block;
     constexpr form f = form_of<T>::f;
     const int64_t nb         = n/QK_K;
@@ -1263,11 +1264,11 @@ static void to_columns(const void * src, uint8_t * dst, int64_t nr, int64_t n) {
     parts x, y;
     for (int64_t b = 0; b < nb; ++b) {
         uint8_t * p = dst + b*f.block(nr);
-        for (int64_t r0 = 0; r0 < nr; r0 += 32) {
+        for (int64_t r0 = r_first; r0 < r_last; r0 += 32) {
             uint8_t sc[32][8];
             const uint8_t * ps[32];
             for (int r = 0; r < 32; ++r) {
-                const block & w = ((const block *) src)[(r0 + r)*nb + b];
+                const block & w = ((const block *) src)[(r0 - r_first + r)*nb + b];
                 _mm_prefetch((const char *) (&w + nb*16), _MM_HINT_T0);
                 memcpy(p + 2*(r0 + r), &w.d, 2);
                 read_block(w, x, r, sc[r]);
@@ -1312,14 +1313,14 @@ static void to_columns(const void * src, uint8_t * dst, int64_t nr, int64_t n) {
 
 // and back, the same bytes as in the model file
 template <ggml_type T>
-static void to_rows(const uint8_t * src, void * dst, int64_t nr, int64_t n) {
+static void to_rows(const uint8_t * src, void * dst, int64_t nr, int64_t n, int64_t r_first, int64_t r_last) {
     typedef typename block_of<T>::type block;
     constexpr form f = form_of<T>::f;
     const int64_t nb         = n/QK_K;
     const int64_t size_group = f.group(nr);
     const int     n_sc       = QK_K/f.scale_group/2;
     parts x, y;
-    for (int64_t r0 = 0; r0 < nr; r0 += 32) {
+    for (int64_t r0 = r_first; r0 < r_last; r0 += 32) {
         for (int64_t b = 0; b < nb; ++b) {
             const uint8_t * p = src + b*f.block(nr);
             for (int g = 0; g < 32; ++g) {
@@ -1355,7 +1356,7 @@ static void to_rows(const uint8_t * src, void * dst, int64_t nr, int64_t n) {
             }
             scales_to_rows(p + f.scales(nr) + r0/2, nr/2, ps, n_sc);
             for (int r = 0; r < 32; ++r) {
-                block & w = ((block *) dst)[(r0 + r)*nb + b];
+                block & w = ((block *) dst)[(r0 - r_first + r)*nb + b];
                 memcpy(&w.d, p + 2*(r0 + r), 2);
                 write_block(w, x, r, sc[r]);
             }

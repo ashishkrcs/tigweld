@@ -2926,34 +2926,37 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 
     ggml_build_forward_expand(gf, experts);
 
-    ggml_tensor * cur_experts[LLAMA_MAX_EXPERTS] = { nullptr };
-
     assert(n_expert_used > 0);
 
-    // order the views before the adds
     // Use per-layer n_expert_used to bound the graph even during warmup (avoids
     // the large-add-nodes issue for uniform arches; for Puzzle the per-layer
     // value is correct). ref: https://github.com/ggml-org/llama.cpp/pull/14753
     const uint32_t n_expert_used_il = hparams.n_expert_used(il);
-    for (uint32_t i = 0; i < n_expert_used_il; ++i) {
-        cur_experts[i] = ggml_view_2d(ctx0, experts, n_embd, n_tokens, experts->nb[2], i*experts->nb[1]);
-
-        ggml_build_forward_expand(gf, cur_experts[i]);
-    }
 
     // aggregate experts
-    ggml_tensor * moe_out = cur_experts[0];
+    const auto sum_experts = [&](ggml_tensor * experts) {
+        ggml_tensor * cur_experts[LLAMA_MAX_EXPERTS] = { nullptr };
 
-    for (uint32_t i = 1; i < n_expert_used_il; ++i) {
-        moe_out = ggml_add(ctx0, moe_out, cur_experts[i]);
+        // order the views before the adds
+        for (uint32_t i = 0; i < n_expert_used_il; ++i) {
+            cur_experts[i] = ggml_view_2d(ctx0, experts, n_embd, n_tokens, experts->nb[2], i*experts->nb[1]);
 
-        ggml_build_forward_expand(gf, moe_out);
-    }
+            ggml_build_forward_expand(gf, cur_experts[i]);
+        }
 
-    if (n_expert_used_il == 1) {
+        ggml_tensor * sum = cur_experts[0];
+
+        for (uint32_t i = 1; i < n_expert_used_il; ++i) {
+            sum = ggml_add(ctx0, sum, cur_experts[i]);
+
+            ggml_build_forward_expand(gf, sum);
+        }
+
         // avoid returning a non-contiguous tensor
-        moe_out = ggml_cont(ctx0, moe_out);
-    }
+        return n_expert_used_il == 1 ? ggml_cont(ctx0, sum) : sum;
+    };
+
+    ggml_tensor * moe_out = sum_experts(experts);
 
     if (host_sum != nullptr) {
         cb(moe_out, "ffn_moe_out_cached", il);
@@ -2961,16 +2964,21 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         if (moe_side) {
             moe_side();
         }
-        ggml_build_forward_expand(gf, host_sum);
+        const bool scratch_first = in_store && moe_cache->scratch_first();
+        if (!scratch_first) {
+            ggml_build_forward_expand(gf, host_sum);
+        }
         if (ggml_tensor * slots = in_store ? moe_cache->build_scratch(*this, cache) : nullptr) {
             // the second pass: the experts that the device got while the host computed
             scratch = true;
             experts = ggml_mul(ctx0, build_experts(cur, selected_experts, slots, true), weights);
             cb(experts, "ffn_moe_weighted", il);
             ggml_build_forward_expand(gf, experts);
-            for (uint32_t i = 0; i < n_expert_used_il; ++i) {
-                moe_out = ggml_add(ctx0, moe_out, ggml_view_2d(ctx0, experts, n_embd, n_tokens, experts->nb[2], i*experts->nb[1]));
-            }
+            moe_out = ggml_add(ctx0, moe_out, sum_experts(experts)); // the same nodes as above, so that a backend can fuse them
+        }
+        if (scratch_first) {
+            ggml_build_forward_expand(gf, moe_out);
+            ggml_build_forward_expand(gf, host_sum);
         }
         moe_out = ggml_add(ctx0, moe_out, host_sum);
     }

@@ -499,18 +499,21 @@ static int wide_blocks(const int64_t nrows, const int npass) {
 
 bool ggml_cuda_mul_mat_vec_q_wide_supported(
         const ggml_type type, const void * x, const int64_t ncols_x, const int64_t nrows, const int64_t ncols) {
-    static const bool enabled = [] {
+    static const int enabled = [] {
         const char * env = getenv("TIGWELD_MMVQ_WIDE");
-        return env != nullptr && atoi(env) != 0;
+        return env != nullptr ? atoi(env) : 0;
     }();
     if (ggml_cuda_mul_mat_vec_q_lane_supported(type, x, ncols_x, nrows, ncols)) {
         return true;
     }
-    if (!enabled || ncols > wide_cols_max(type) || ggml_cuda_info().devices[ggml_cuda_get_device()].cc != GGML_CUDA_CC_TURING) {
+    if (enabled == 0 || ncols > wide_cols_max(type) || ggml_cuda_info().devices[ggml_cuda_get_device()].cc != GGML_CUDA_CC_TURING) {
         return false;
     }
     // few rows do not pay for the grid
     const bool k_quant = type == GGML_TYPE_Q2_K || type == GGML_TYPE_Q3_K;
+    if (enabled >= 2 && ncols_x == 3072 && !k_quant) {
+        return nrows >= 1024 && (uintptr_t) x % 8 == 0;
+    }
     return ncols_x >= 4096 && ncols_x % 512 == 0 && nrows >= (k_quant ? 1024 : 2048) && (uintptr_t) x % 8 == 0;
 }
 
@@ -535,7 +538,7 @@ bool ggml_cuda_mul_mat_vec_q_wide_try(
     const int nchunks = ncols_x/512;
     // the warps of a block wait for the one with the most chunks. The K quants need more registers per lane, two blocks of 13 warps do not have them
     const int more   = k_quant || ncols/npass >= 4 ? 7 : 13;
-    const int nwarps = 8*((nchunks + 7)/8) < more*((nchunks + more - 1)/more) ? 8 : more;
+    const int nwarps = nchunks == 6 && !k_quant ? 6 : 8*((nchunks + 7)/8) < more*((nchunks + more - 1)/more) ? 8 : more;
 
     const auto launch = [&](auto t, auto nc, auto nw) {
         constexpr int n  = decltype(nc)::value;
@@ -557,6 +560,11 @@ bool ggml_cuda_mul_mat_vec_q_wide_try(
     const auto launch_nw = [&](auto t, auto nc) {
         constexpr ggml_type tt = decltype(t)::value;
         constexpr int more = tt == GGML_TYPE_Q2_K || tt == GGML_TYPE_Q3_K || decltype(nc)::value >= 4 ? 7 : 13;
+        if constexpr (tt != GGML_TYPE_Q2_K && tt != GGML_TYPE_Q3_K) {
+            if (nwarps == 6) {
+                return launch(t, nc, std::integral_constant<int, 6>{});
+            }
+        }
         return nwarps == 8 ? launch(t, nc, std::integral_constant<int, 8>{}) : launch(t, nc, std::integral_constant<int, more>{});
     };
     const auto launch_nc = [&](auto t) {

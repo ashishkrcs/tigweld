@@ -187,8 +187,9 @@ extern "C" {
     GGML_BACKEND_API void ggml_cpu_moe_relu_set(struct ggml_cpu_moe_relu * layer, int32_t expert, const void * up, const void * down);
     GGML_BACKEND_API bool ggml_cpu_moe_relu_has(const struct ggml_cpu_moe_relu * layer, int32_t expert);
     // a down projection with n_rows rows of n weights, by rows as in the model file <-> by columns
-    GGML_BACKEND_API void ggml_cpu_moe_relu_to_columns(enum ggml_type type, const void * rows, void * columns, int64_t n_rows, int64_t n);
-    GGML_BACKEND_API void ggml_cpu_moe_relu_to_rows   (enum ggml_type type, const void * columns, void * rows, int64_t n_rows, int64_t n);
+    // rows: only those from first to last - 1, multiples of 32. columns: the whole matrix
+    GGML_BACKEND_API void ggml_cpu_moe_relu_to_columns(enum ggml_type type, const void * rows, void * columns, int64_t n_rows, int64_t n, int64_t first, int64_t last);
+    GGML_BACKEND_API void ggml_cpu_moe_relu_to_rows   (enum ggml_type type, const void * columns, void * rows, int64_t n_rows, int64_t n, int64_t first, int64_t last);
     GGML_BACKEND_API void ggml_cpu_moe_relu_compute(struct ggml_tensor * dst, int ith, int nth, void * userdata);
 
     // some neurons of a SwiGLU FFN (without bias), packed for the CPU and computed as a ggml_custom_4d op with GGML_N_TASKS_MAX and the ggml_cpu_ffn as its data

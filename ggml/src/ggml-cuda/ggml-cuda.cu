@@ -40,6 +40,7 @@
 #include "ggml-cuda/split-head.cuh"
 #include "ggml-cuda/mm.cuh"
 #include "ggml-cuda/mmvf.cuh"
+#include "ggml-cuda/moe-relu-op.cuh"
 #include "ggml-cuda/norm.cuh"
 #include "ggml-cuda/opt-step-adamw.cuh"
 #include "ggml-cuda/opt-step-sgd.cuh"
@@ -2754,6 +2755,7 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
 
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
 
+    ggml_cuda_moe_before_copy(*cuda_ctx);
     if (ggml_cuda_try_kernel_copy(cuda_ctx, (char *) tensor->data + offset, data, data, size)) {
         return;
     }
@@ -2767,6 +2769,7 @@ static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggm
 
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
 
+    ggml_cuda_moe_before_copy(*cuda_ctx);
     if (ggml_cuda_try_kernel_copy(cuda_ctx, data, (const char *) tensor->data + offset, data, size)) {
         return;
     }
@@ -2781,6 +2784,7 @@ static void ggml_backend_cuda_set_tensor_2d_async(ggml_backend_t backend, struct
 
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
 
+    ggml_cuda_moe_before_copy(*cuda_ctx);
     CUDA_CHECK(cudaMemcpy2DAsync(
         (char *) tensor->data + offset, stride_tensor, data, stride_data, size, n_copies, cudaMemcpyHostToDevice, cuda_ctx->stream()));
 }
@@ -2792,6 +2796,7 @@ static void ggml_backend_cuda_get_tensor_2d_async(ggml_backend_t backend, const 
 
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
 
+    ggml_cuda_moe_before_copy(*cuda_ctx);
     CUDA_CHECK(cudaMemcpy2DAsync(
         data, stride_data, (const char *) tensor->data + offset, stride_tensor, size, n_copies, cudaMemcpyDeviceToHost, cuda_ctx->stream()));
 }
@@ -2915,6 +2920,16 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
     }
 
     return use_cuda_graph;
+}
+
+// the experts of a prompt batch are computed with a plan of the host for this batch, a record would keep the plan of an older one
+static bool ggml_cuda_graph_has_host_plan(const ggml_cgraph * cgraph) {
+    for (int i = 0; i < cgraph->n_nodes; i++) {
+        if (cgraph->nodes[i]->op == GGML_OP_MUL_MAT_ID && ggml_moe_rows_get(cgraph->nodes[i]->src[2]) != nullptr) {
+            return true;
+        }
+    }
+    return false;
 }
 
 static const void * ggml_cuda_graph_get_key(ggml_cgraph * cgraph) {
@@ -3393,7 +3408,7 @@ static __global__ void ggml_cuda_kernel_signal(uint32_t * flag) {
 static bool ggml_backend_cuda_record_supports(ggml_backend_t backend, ggml_cgraph * cgraph) {
     ggml_backend_cuda_context * ctx = (ggml_backend_cuda_context *) backend->context;
     return ggml_cuda_info().devices[ctx->device].cc >= GGML_CUDA_CC_VOLTA && ggml_cuda_graph().is_enabled() && ctx->internal_async->requests.empty() &&
-        ctx->stream_context().concurrent_events.empty() && ggml_cuda_graph_check_compability(cgraph);
+        ctx->stream_context().concurrent_events.empty() && ggml_cuda_graph_check_compability(cgraph) && !ggml_cuda_graph_has_host_plan(cgraph);
 }
 
 static void ggml_backend_cuda_record_begin(ggml_backend_t backend) {
@@ -3516,7 +3531,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
         // graph->uid is set only for a compatible graph (see ggml_cuda_graph_update_required), so a reused graph needs no new check
         const bool graph_reused     = cgraph->uid != 0 && cgraph->uid == graph->uid;
         const bool graph_compatible = graph_reused || ggml_cuda_graph_check_compability(cgraph);
-        if (graph_compatible) {
+        if (graph_compatible && !ggml_cuda_graph_has_host_plan(cgraph)) {
             const bool properties_changed = ggml_cuda_graph_update_required(cuda_ctx, cgraph);
 
             if (!graph->warmup_complete) {
@@ -3973,6 +3988,50 @@ static void ggml_backend_cuda_wait_weight(ggml_backend_t backend, const ggml_ten
     cuda_ctx->wait_event  = (cudaEvent_t) event->context;
 }
 
+// the next work of the backend turns down matrices of experts from the form of the host by columns into the form of the model file, see moe-relu-rows.cu
+static bool ggml_backend_cuda_moe_down_to_rows(ggml_backend_t backend, ggml_type type, int64_t n_rows, int64_t n, int count, const void * const * src, void * const * dst) {
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    ggml_cuda_set_device(cuda_ctx->device);
+    return ggml_cuda_moe_down_to_rows(cuda_ctx->stream(), type, n_rows, n, count, src, dst);
+}
+
+// a number that the queue of one backend writes and that of another one waits for (see ggml_moe_rows::number), also if the write is not in the first one yet, unlike an event.
+// nullptr if the device cannot do it
+static void * ggml_backend_cuda_queue_number(ggml_backend_t backend) {
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    ggml_cuda_set_device(cuda_ctx->device);
+    void * res = nullptr;
+    if (cudaHostAlloc(&res, sizeof(uint32_t), cudaHostAllocMapped) != cudaSuccess) {
+        return nullptr;
+    }
+    *(volatile uint32_t *) res = 0;
+    if (cuStreamWaitValue32(cuda_ctx->stream(), (CUdeviceptr) res, 0, CU_STREAM_WAIT_VALUE_GEQ) != CUDA_SUCCESS) {
+        cudaFreeHost(res);
+        return nullptr;
+    }
+    return res;
+}
+
+static void ggml_backend_cuda_queue_number_free(void * number) {
+    CUDA_CHECK(cudaFreeHost(number));
+}
+
+static void ggml_backend_cuda_queue_number_write(ggml_backend_t backend, void * number, uint32_t value) {
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    ggml_cuda_set_device(cuda_ctx->device);
+    CU_CHECK(cuStreamWriteValue32(cuda_ctx->stream(), (CUdeviceptr) number, value, CU_STREAM_WRITE_VALUE_DEFAULT));
+}
+
+// true if the work before the event is done, does not wait
+static bool ggml_backend_cuda_event_done(ggml_backend_event_t event) {
+    const cudaError_t err = cudaEventQuery((cudaEvent_t) event->context);
+    if (err == cudaErrorNotReady) {
+        return false;
+    }
+    CUDA_CHECK(err);
+    return true;
+}
+
 bool ggml_backend_is_cuda(ggml_backend_t backend) {
     return backend != NULL && ggml_guid_matches(backend->guid, ggml_backend_cuda_guid());
 }
@@ -4036,6 +4095,23 @@ bool ggml_backend_cuda_register_host_buffer(void * buffer, size_t size) {
     GGML_UNUSED(size);
     return false;
 #endif // CUDART_VERSION >= 11010 || defined(GGML_USE_MUSA)
+}
+
+// host memory of the caller for copies that the device does itself, in both directions
+static bool ggml_backend_cuda_pin_memory(void * mem, size_t size) {
+    const cudaError_t err = cudaHostRegister(mem, size, cudaHostRegisterPortable);
+    if (err != cudaSuccess) {
+        (void)cudaGetLastError();
+        GGML_LOG_WARN("%s: %.1f MiB: %s\n", __func__, size/1024.0/1024.0, cudaGetErrorString(err));
+        return false;
+    }
+    return true;
+}
+
+static void ggml_backend_cuda_unpin_memory(void * mem) {
+    if (cudaHostUnregister(mem) != cudaSuccess) {
+        (void)cudaGetLastError();
+    }
 }
 
 void ggml_backend_cuda_unregister_host_buffer(void * buffer) {
@@ -4222,10 +4298,14 @@ static void ggml_backend_cuda_device_get_props(ggml_backend_dev_t dev, ggml_back
     };
 }
 
+// params: "priority" for a queue whose kernels go before those of the other queues
 static ggml_backend_t ggml_backend_cuda_device_init_backend(ggml_backend_dev_t dev, const char * params) {
-    GGML_UNUSED(params);
     ggml_backend_cuda_device_context * ctx = (ggml_backend_cuda_device_context *)dev->context;
-    return ggml_backend_cuda_init(ctx->device);
+    ggml_backend_t backend = ggml_backend_cuda_init(ctx->device);
+    if (backend != nullptr && params != nullptr && strcmp(params, "priority") == 0) {
+        ((ggml_backend_cuda_context *) backend->context)->stream_priority = -1;
+    }
+    return backend;
 }
 
 static ggml_backend_buffer_type_t ggml_backend_cuda_device_get_buffer_type(ggml_backend_dev_t dev) {
@@ -4824,7 +4904,7 @@ static bool ggml_backend_cuda_device_offload_op(ggml_backend_dev_t dev, const gg
 
     if (op->op == GGML_OP_MUL_MAT_ID) {
         // the MoE cache of libllama serves these batches
-        static const int64_t mid_batch = getenv("TIGWELD_MID_BATCH") ? std::min(atoi(getenv("TIGWELD_MID_BATCH")), 2048) : 0;
+        static const int64_t mid_batch = getenv("TIGWELD_MID_BATCH") ? std::min(atoi(getenv("TIGWELD_MID_BATCH")), 8192) : 0;
         if (get_op_batch_size(op) <= mid_batch) {
             return false;
         }
@@ -5041,6 +5121,27 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_wait_weight") == 0) {
         return (void *)ggml_backend_cuda_wait_weight;
+    }
+    if (strcmp(name, "ggml_backend_pin_memory") == 0) {
+        return (void *)ggml_backend_cuda_pin_memory;
+    }
+    if (strcmp(name, "ggml_backend_unpin_memory") == 0) {
+        return (void *)ggml_backend_cuda_unpin_memory;
+    }
+    if (strcmp(name, "ggml_backend_moe_down_to_rows") == 0) {
+        return (void *)ggml_backend_cuda_moe_down_to_rows;
+    }
+    if (strcmp(name, "ggml_backend_queue_number") == 0) {
+        return (void *)ggml_backend_cuda_queue_number;
+    }
+    if (strcmp(name, "ggml_backend_queue_number_free") == 0) {
+        return (void *)ggml_backend_cuda_queue_number_free;
+    }
+    if (strcmp(name, "ggml_backend_queue_number_write") == 0) {
+        return (void *)ggml_backend_cuda_queue_number_write;
+    }
+    if (strcmp(name, "ggml_backend_event_done") == 0) {
+        return (void *)ggml_backend_cuda_event_done;
     }
     if (strcmp(name, "ggml_backend_cuda_host_call_waiting") == 0) {
         return (void *)ggml_backend_cuda_host_call_waiting;

@@ -108,6 +108,12 @@ public:
     // their slots [n_expert_used, n_tokens], -1 for the other experts, or nullptr if there is no second pass
     ggml_tensor * build_scratch(const llm_graph_context & g, const llama_moe_cache_lookup & lookup) const;
 
+    // true if the second pass comes before the host sum in the graph
+    bool scratch_first() const;
+
+    // after the computation of each graph, ok: it had no error. False if the device did not get all experts in time, then the results are wrong
+    bool scratch_done(bool ok);
+
     // the experts of w that these slots are for
     ggml_tensor * get_scratch(const ggml_tensor * w, int32_t il) const;
 
@@ -180,6 +186,9 @@ public:
 
     // the largest ubatch that reads its experts from the pools, and from the host experts on the CPU
     uint32_t elastic_max_tokens() const;
+
+    // ubatches up to this size get a plan of their own in the compute buffer, the experts in the rest of it stay
+    uint32_t elastic_mid_plan() const;
 
     // a tensor of the owner: fixed bytes that are always in use, then row bytes per cell. The owner uses all of it until the first elastic_use
     void elastic_add(const void * owner, ggml_tensor * t, size_t fixed, size_t row);

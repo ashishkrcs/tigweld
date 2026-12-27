@@ -2521,14 +2521,24 @@ static void ggml_backend_sched_want_results(ggml_backend_sched_t sched, int spli
 // are copied before this split computes, so that the next split waits for these copies instead of this split. Without the event the caller waits for them
 // e.g. a CPU split runs while a GPU split computes, if it reads only the results of the earlier splits
 static void ggml_backend_sched_prefetch_inputs(ggml_backend_sched_t sched, int split_id, bool event = true) {
-    sched->n_prefetched = 0;
     if (split_id + 1 >= sched->n_splits) {
+        sched->n_prefetched = 0;
         return;
     }
     struct ggml_backend_sched_split * split = &sched->splits[split_id];
-    struct ggml_backend_sched_split * next  = &sched->splits[split_id + 1];
     const int backend_id = split->backend_id;
     ggml_backend_t backend = sched->backends[backend_id];
+
+    // with two splits of this backend in a row, the inputs of the split after them do not wait for the first one either
+    int next_id = split_id + 1;
+    if (event && next_id + 1 < sched->n_splits && sched->splits[next_id].backend_id == backend_id && sched->splits[next_id + 1].backend_id != backend_id) {
+        next_id++;
+    }
+    struct ggml_backend_sched_split * next = &sched->splits[next_id];
+    if (!event || sched->prefetch_split != next_id) {
+        sched->n_prefetched = 0;
+    }
+    const int n_before = sched->n_prefetched;
     if (backend->iface.get_tensor_async == NULL) {
         return;
     }
@@ -2537,16 +2547,25 @@ static void ggml_backend_sched_prefetch_inputs(ggml_backend_sched_t sched, int s
         // only results of earlier splits, the copy callback of this split runs later
         struct ggml_tensor * input     = next->inputs[i].tensor;
         struct ggml_tensor * input_cpy = ggml_backend_sched_host_copy(sched, next, i, backend_id);
-        if (input_cpy == NULL) {
+        if (input_cpy == NULL || std::find(sched->prefetched, sched->prefetched + n_before, input) != sched->prefetched + n_before) {
             continue;
         }
 
-        // not if this split computes or writes the input
+        // not if this split or the one between computes or writes the input, or the one between reads the memory of the copy
         const struct ggml_tensor * base = input->view_src ? input->view_src : input;
         bool written = false;
-        for (int j = 0; j < split->graph.n_nodes && !written; j++) {
-            const struct ggml_tensor * node = split->graph.nodes[j];
-            written = !ggml_is_view_op(node->op) && (node == base || node->view_src == base);
+        for (int k = split_id; k < next_id; k++) {
+            const struct ggml_cgraph * graph = &sched->splits[k].graph;
+            for (int j = 0; j < graph->n_nodes && !written; j++) {
+                const struct ggml_tensor * node = graph->nodes[j];
+                written = !ggml_is_view_op(node->op) && (node == base || node->view_src == base);
+            }
+        }
+        for (int j = 0; next_id > split_id + 1 && j < split[1].n_inputs && !written; j++) {
+            struct ggml_tensor * other = split[1].inputs[j].tensor;
+            const char * data = (const char *) other->data;
+            const char * copy = (const char *) input_cpy->data;
+            written = tensor_backend_id(other) != backend_id && data < copy + ggml_nbytes(input_cpy) && copy < data + ggml_nbytes(other);
         }
         if (written) {
             continue;
@@ -2566,8 +2585,8 @@ static void ggml_backend_sched_prefetch_inputs(ggml_backend_sched_t sched, int s
         sched->prefetched[sched->n_prefetched++] = input;
     }
 
-    if (event && sched->n_prefetched > 0) {
-        sched->prefetch_split      = split_id + 1;
+    if (event && sched->n_prefetched > n_before) {
+        sched->prefetch_split      = next_id;
         sched->prefetch_backend_id = backend_id;
         ggml_backend_event_record(sched->prefetch_events[backend_id], backend);
     }
@@ -3107,6 +3126,8 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
 
     int prev_backend_id = -1;
     sched->host_read_backend_id = -1;
+    sched->n_prefetched   = 0;
+    sched->prefetch_split = 0;
 
     if (ggml_backend_sched_use_record(sched)) {
         return ggml_backend_sched_compute_record(sched);

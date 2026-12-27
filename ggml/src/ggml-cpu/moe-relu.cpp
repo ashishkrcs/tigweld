@@ -230,26 +230,26 @@ bool ggml_cpu_moe_relu_has(const ggml_cpu_moe_relu * l, int32_t expert) {
     return l->has(expert);
 }
 
-void ggml_cpu_moe_relu_to_columns(ggml_type type, const void * rows, void * columns, int64_t n_rows, int64_t n) {
+void ggml_cpu_moe_relu_to_columns(ggml_type type, const void * rows, void * columns, int64_t n_rows, int64_t n, int64_t first, int64_t last) {
     uint8_t * dst = (uint8_t *) columns;
     switch (type) {
-        case GGML_TYPE_IQ2_XXS: moe_relu::to_columns<GGML_TYPE_IQ2_XXS>(rows, dst, n_rows, n); break;
-        case GGML_TYPE_IQ2_XS:  moe_relu::to_columns<GGML_TYPE_IQ2_XS >(rows, dst, n_rows, n); break;
-        case GGML_TYPE_IQ2_S:   moe_relu::to_columns<GGML_TYPE_IQ2_S  >(rows, dst, n_rows, n); break;
-        case GGML_TYPE_IQ3_XXS: moe_relu::to_columns<GGML_TYPE_IQ3_XXS>(rows, dst, n_rows, n); break;
-        case GGML_TYPE_IQ3_S:   moe_relu::to_columns<GGML_TYPE_IQ3_S  >(rows, dst, n_rows, n); break;
+        case GGML_TYPE_IQ2_XXS: moe_relu::to_columns<GGML_TYPE_IQ2_XXS>(rows, dst, n_rows, n, first, last); break;
+        case GGML_TYPE_IQ2_XS:  moe_relu::to_columns<GGML_TYPE_IQ2_XS >(rows, dst, n_rows, n, first, last); break;
+        case GGML_TYPE_IQ2_S:   moe_relu::to_columns<GGML_TYPE_IQ2_S  >(rows, dst, n_rows, n, first, last); break;
+        case GGML_TYPE_IQ3_XXS: moe_relu::to_columns<GGML_TYPE_IQ3_XXS>(rows, dst, n_rows, n, first, last); break;
+        case GGML_TYPE_IQ3_S:   moe_relu::to_columns<GGML_TYPE_IQ3_S  >(rows, dst, n_rows, n, first, last); break;
         default: GGML_ABORT("no columns for type %s", ggml_type_name(type));
     }
 }
 
-void ggml_cpu_moe_relu_to_rows(ggml_type type, const void * columns, void * rows, int64_t n_rows, int64_t n) {
+void ggml_cpu_moe_relu_to_rows(ggml_type type, const void * columns, void * rows, int64_t n_rows, int64_t n, int64_t first, int64_t last) {
     const uint8_t * src = (const uint8_t *) columns;
     switch (type) {
-        case GGML_TYPE_IQ2_XXS: moe_relu::to_rows<GGML_TYPE_IQ2_XXS>(src, rows, n_rows, n); break;
-        case GGML_TYPE_IQ2_XS:  moe_relu::to_rows<GGML_TYPE_IQ2_XS >(src, rows, n_rows, n); break;
-        case GGML_TYPE_IQ2_S:   moe_relu::to_rows<GGML_TYPE_IQ2_S  >(src, rows, n_rows, n); break;
-        case GGML_TYPE_IQ3_XXS: moe_relu::to_rows<GGML_TYPE_IQ3_XXS>(src, rows, n_rows, n); break;
-        case GGML_TYPE_IQ3_S:   moe_relu::to_rows<GGML_TYPE_IQ3_S  >(src, rows, n_rows, n); break;
+        case GGML_TYPE_IQ2_XXS: moe_relu::to_rows<GGML_TYPE_IQ2_XXS>(src, rows, n_rows, n, first, last); break;
+        case GGML_TYPE_IQ2_XS:  moe_relu::to_rows<GGML_TYPE_IQ2_XS >(src, rows, n_rows, n, first, last); break;
+        case GGML_TYPE_IQ2_S:   moe_relu::to_rows<GGML_TYPE_IQ2_S  >(src, rows, n_rows, n, first, last); break;
+        case GGML_TYPE_IQ3_XXS: moe_relu::to_rows<GGML_TYPE_IQ3_XXS>(src, rows, n_rows, n, first, last); break;
+        case GGML_TYPE_IQ3_S:   moe_relu::to_rows<GGML_TYPE_IQ3_S  >(src, rows, n_rows, n, first, last); break;
         default: GGML_ABORT("no columns for type %s", ggml_type_name(type));
     }
 }
@@ -490,8 +490,8 @@ ggml_cpu_moe_relu * ggml_cpu_moe_relu_new(const ggml_cpu_moe_relu_params *, ggml
 void ggml_cpu_moe_relu_free(ggml_cpu_moe_relu *) {}
 void ggml_cpu_moe_relu_set(ggml_cpu_moe_relu *, int32_t, const void *, const void *) {}
 bool ggml_cpu_moe_relu_has(const ggml_cpu_moe_relu *, int32_t) { return false; }
-void ggml_cpu_moe_relu_to_columns(ggml_type, const void *, void *, int64_t, int64_t) { GGML_ABORT("not supported"); }
-void ggml_cpu_moe_relu_to_rows(ggml_type, const void *, void *, int64_t, int64_t) { GGML_ABORT("not supported"); }
+void ggml_cpu_moe_relu_to_columns(ggml_type, const void *, void *, int64_t, int64_t, int64_t, int64_t) { GGML_ABORT("not supported"); }
+void ggml_cpu_moe_relu_to_rows(ggml_type, const void *, void *, int64_t, int64_t, int64_t, int64_t) { GGML_ABORT("not supported"); }
 void ggml_cpu_moe_relu_compute(ggml_tensor *, int, int, void *) { GGML_ABORT("not supported"); }
 
 #endif

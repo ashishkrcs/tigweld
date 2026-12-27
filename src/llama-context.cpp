@@ -2936,6 +2936,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         return nullptr;
     }
 
+    if (const llama_moe_store * store = moe_store_graph()) {
+        store->trace((int32_t) gtype, ubatch.token, ubatch.n_tokens);
+    }
+
     auto & arena = get_gf_res_prev(graph_params(nullptr, ubatch, mctx, gtype, nullptr));
 
     // large ubatches use the main scheduler with the plan of the reserved graph: a plan made for a part of an ubatch can need more memory
@@ -2944,6 +2948,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     uint32_t n_main = 32;
     if (moe_cache_elastic() != nullptr && moe_cache_elastic()->elastic_max_tokens() > n_main) {
         n_main = moe_cache_elastic()->elastic_max_tokens() + 1; // these graphs copy no experts, so they are not like the reserved one
+    }
+    if (moe_cache_elastic() != nullptr) {
+        n_main = std::max(n_main, moe_cache_elastic()->elastic_mid_plan() + 1);
     }
     n_main = std::min(cparams.n_ubatch, n_main);
     bool on_main = !gf_res_scheds || ubatch.n_tokens >= n_main || (moe_cache && moe_cache->borrow_active());
@@ -4492,11 +4499,24 @@ ggml_status llama_context::graph_compute(
 
     copy_experts.reset();
 
+    llama_moe_store * store = moe_store_graph();
+    if (store != nullptr) {
+        store->graph_begin();
+    }
+
     auto status = ggml_backend_sched_graph_compute_async(sched, gf);
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_async failed with error %d\n", __func__, status);
     }
     llama_moe_cache::graph_end();
+    if (llama_moe_cache * cache = moe_cache_graph(); cache != nullptr && !cache->scratch_done(status == GGML_STATUS_SUCCESS)) {
+        status = GGML_STATUS_FAILED;
+    }
+
+    if (store != nullptr && store->graph_end(false)) {
+        ggml_backend_sched_synchronize(sched);
+        store->graph_end(true);
+    }
 
     if (ctx_parent != nullptr && !sched_child) {
         // the parent does not know this context, so it cannot wait for it (see sched_sync_family)

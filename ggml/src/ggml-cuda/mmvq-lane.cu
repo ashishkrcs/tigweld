@@ -39,7 +39,19 @@ static int lane_chunks(const int64_t ncols_x, const int64_t ncols) {
     return 0;
 }
 
-bool ggml_cuda_mul_mat_vec_q_lane_supported(
+// which kernel is faster on a RTX 2070: the general one reaches the memory bandwidth with one column of IQ4_XS,
+// and the wide one is better for more columns and for short matrices with 3 bits
+static bool lane_is_best(const ggml_type type, const int64_t ncols_x, const int64_t nrows, const int64_t ncols) {
+    if (type == GGML_TYPE_IQ4_XS) {
+        return ncols > 1;
+    }
+    if (ncols_x < 3072 || nrows >= 8192) {
+        return ncols < 3 || ncols_x < 3072;
+    }
+    return ncols == 1 && (ncols_x != 3072 || (type != GGML_TYPE_IQ3_S && type != GGML_TYPE_IQ3_XXS));
+}
+
+static bool lane_possible(
         const ggml_type type, const void * x, const int64_t ncols_x, const int64_t nrows, const int64_t ncols) {
     static const bool enabled = [] {
         const char * env = getenv("TIGWELD_MMVQ_WIDE");
@@ -52,35 +64,44 @@ bool ggml_cuda_mul_mat_vec_q_lane_supported(
         lane_chunks(ncols_x, ncols) != 0;
 }
 
+bool ggml_cuda_mul_mat_vec_q_lane_supported(
+        const ggml_type type, const void * x, const int64_t ncols_x, const int64_t nrows, const int64_t ncols) {
+    return lane_possible(type, x, ncols_x, nrows, ncols) && lane_is_best(type, ncols_x, nrows, ncols);
+}
+
 bool ggml_cuda_mul_mat_vec_q_lane_try(
         const ggml_type type, const void * x, const void * y, float * dst, const int64_t ncols_x, const int64_t nrows, const int64_t ncols,
         const size_t row_size, const int64_t stride_col_y, const int64_t stride_col_dst, cudaStream_t stream, const int32_t * list) {
-    if (!ggml_cuda_mul_mat_vec_q_lane_supported(type, x, ncols_x, nrows, ncols)) {
-        return false;
-    }
     // only the output matrix has a list of rows
-    if (list != nullptr && (type != GGML_TYPE_IQ4_XS || ncols != 1)) {
+    if (list != nullptr ? type != GGML_TYPE_IQ4_XS || ncols != 1 || !lane_possible(type, x, ncols_x, nrows, ncols) :
+            !ggml_cuda_mul_mat_vec_q_lane_supported(type, x, ncols_x, nrows, ncols)) {
         return false;
     }
-    constexpr int nwarps = 12;
     const int nchunks = lane_chunks(ncols_x, ncols);
+    const int nwarps  = ncols == 1 && nchunks == 4 ? 8 : 12;
     const int nlanes  = ncols_x/lane_values(ncols)/nchunks;
     const int nblocks = ggml_cuda_info().devices[ggml_cuda_get_device()].nsm;
     const ggml_cuda_kernel_launch_params params = ggml_cuda_kernel_launch_params(dim3(nblocks, 1, 1), dim3(WARP_SIZE, nwarps, 1), 0, stream);
 
     const auto launch = [&](auto t, auto nc) {
         constexpr int n = decltype(nc)::value;
-        const auto run = [&](auto listed) {
-            ggml_cuda_kernel_launch(mul_mat_vec_q_lane<decltype(t)::value, n, n == 1 ? 256 : 128, nwarps, 1, decltype(listed)::value>, params,
+        const auto run = [&](auto listed, auto nw) {
+            ggml_cuda_kernel_launch(mul_mat_vec_q_lane<decltype(t)::value, n, n == 1 ? 256 : 128, decltype(nw)::value, 1, decltype(listed)::value>, params,
                 (const char *) x, (const block_q8_1 *) y, dst, list, (int) nrows, nchunks, nlanes, (uint32_t) row_size, (uint32_t) stride_col_y, (uint32_t) stride_col_dst);
         };
         if constexpr (decltype(t)::value == GGML_TYPE_IQ4_XS && n == 1) {
             if (list != nullptr) {
-                run(std::true_type{});
+                nwarps == 8 ? run(std::true_type{}, std::integral_constant<int, 8>{}) : run(std::true_type{}, std::integral_constant<int, 12>{});
                 return true;
             }
         }
-        run(std::false_type{});
+        if constexpr (n == 1) {
+            if (nwarps == 8) {
+                run(std::false_type{}, std::integral_constant<int, 8>{});
+                return true;
+            }
+        }
+        run(std::false_type{}, std::integral_constant<int, 12>{});
         return true;
     };
     const auto launch_nc = [&](auto t) {
