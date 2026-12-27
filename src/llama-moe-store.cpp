@@ -1008,11 +1008,13 @@ struct llama_moe_store::impl {
     }
 
     // the uses per token and byte that the pool gets with the places of the chunk, or that it loses without them
-    double worth_of(const pool & p, const chunk & c, bool gets) const {
+    // n_less: places that the pool loses before
+    double worth_of(const pool & p, const chunk & c, bool gets, size_t n_less = 0) const {
         std::vector<float> rates;
-        size_t n = c.n;
+        size_t n = n_less + c.n;
         if (!gets) {
-            n -= std::min(n, p.free.size());
+            n      -= std::min(n,      p.free.size());
+            n_less -= std::min(n_less, p.free.size());
         }
         for (int32_t il : p.layers) {
             const layer & l = layers[il];
@@ -1031,7 +1033,7 @@ struct llama_moe_store::impl {
             std::partial_sort(rates.begin(), rates.begin() + n, rates.end());
         }
         double sum = 0.0;
-        for (size_t i = 0; i < n; ++i) {
+        for (size_t i = n_less; i < n; ++i) {
             sum += rates[i];
         }
         return sum/c.size;
@@ -1049,33 +1051,59 @@ struct llama_moe_store::impl {
             return;
         }
         drop_holds();
-        if (!leaving && avail < keep && budget > 1024ull*1024*1024) {
-            // the last chunk of the pool that loses the least
-            pool * best  = nullptr;
-            size_t i_best = 0;
-            double least = infinity;
-            for (auto & p : pools) {
-                size_t i = p.chunks.size();
-                while (i > 0 && p.chunks[i - 1].mem == nullptr) {
-                    i--;
+        if (!leaving && avail < keep) {
+            // each time the last chunk of the pool that loses the least, as many as are missing at once: another program can take a lot of memory in a second
+            struct last_chunk {
+                size_t i      = 0; // + 1, 0: none
+                size_t n_less = 0; // places that leave already
+                double worth  = 0.0;
+            };
+            std::vector<last_chunk> lasts(pools.size());
+            const auto find_last = [&](size_t k) {
+                const pool & p = pools[k];
+                last_chunk & t = lasts[k];
+                t.i = p.chunks.size();
+                while (t.i > 0 && (p.chunks[t.i - 1].mem == nullptr || p.chunks[t.i - 1].leaving)) {
+                    t.i--;
                 }
-                if (i == 0 || p.n_places - p.chunks[i - 1].n < 64) {
-                    continue;
+                if (t.i > 0 && p.n_places < (int32_t) t.n_less + p.chunks[t.i - 1].n + 64) {
+                    t.i = 0;
                 }
-                const double v = worth_of(p, p.chunks[i - 1], false);
-                if (best == nullptr || v < least) {
-                    best   = &p;
-                    i_best = i - 1;
-                    least  = v;
+                if (t.i > 0) {
+                    t.worth = worth_of(p, p.chunks[t.i - 1], false, t.n_less);
                 }
+            };
+            for (size_t k = 0; k < pools.size(); ++k) {
+                find_last(k);
             }
-            if (best != nullptr) {
-                best->chunks[i_best].leaving = true;
-                best->free.erase(std::remove_if(best->free.begin(), best->free.end(), [&](int32_t k) { return best->chunk_of[k] == (int32_t) i_best; }), best->free.end());
-                leaving = true;
+            size_t rest = budget;
+            for (size_t missing = keep - avail; missing > 0 && rest > 1024ull*1024*1024;) {
+                size_t best = pools.size();
+                for (size_t k = 0; k < pools.size(); ++k) {
+                    if (lasts[k].i > 0 && (best == pools.size() || lasts[k].worth < lasts[best].worth)) {
+                        best = k;
+                    }
+                }
+                if (best == pools.size()) {
+                    break;
+                }
+                pool & p = pools[best];
+                const int32_t i = (int32_t) lasts[best].i - 1;
+                chunk & c = p.chunks[i];
+                c.leaving = true;
+                leaving   = true;
+                rest     -= std::min(rest, c.size);
+                missing  -= std::min(missing, c.size);
+                lasts[best].n_less += c.n;
+                find_last(best);
+            }
+            for (auto & p : pools) {
+                p.free.erase(std::remove_if(p.free.begin(), p.free.end(), [&](int32_t k) { return p.chunks[p.chunk_of[k]].leaving; }), p.free.end());
             }
         }
         if (leaving) {
+            std::vector<std::pair<pool *, chunk *>> gone;
+            bool pinned = false;
             for (auto & p : pools) {
                 for (auto & c : p.chunks) {
                     if (!c.leaving || c.mem == nullptr) {
@@ -1099,28 +1127,40 @@ struct llama_moe_store::impl {
                         }
                     }
                     if (empty) {
-                        if (c.pinned && !begin_idle(lock)) {
-                            return;
-                        }
-                        p.n_places -= c.n;
-                        budget     -= c.size;
-                        stats.budget = std::min(stats.budget, budget);
-                        chunk old = c;
-                        c.mem    = nullptr;
-                        c.pinned = false;
-                        if (old.pinned) {
-                            lock.unlock();
-                            unpin(old.mem);
-                            old.pinned = false;
-                            lock.lock();
-                            end_idle();
-                        }
-                        lock.unlock();
-                        free_chunk(old);
-                        lock.lock();
+                        gone.push_back({ &p, &c });
+                        pinned = pinned || c.pinned;
                     }
                 }
             }
+            if (pinned && !begin_idle(lock)) {
+                return;
+            }
+            std::vector<chunk> olds;
+            for (auto & g : gone) {
+                chunk & c = *g.second;
+                g.first->n_places -= c.n;
+                budget            -= c.size;
+                olds.push_back(c);
+                c.mem    = nullptr;
+                c.pinned = false;
+            }
+            stats.budget = std::min(stats.budget, budget);
+            if (pinned) {
+                lock.unlock();
+                for (auto & c : olds) {
+                    if (c.pinned) {
+                        unpin(c.mem);
+                        c.pinned = false;
+                    }
+                }
+                lock.lock();
+                end_idle();
+            }
+            lock.unlock();
+            for (auto & c : olds) {
+                free_chunk(c);
+            }
+            lock.lock();
             cv.notify_all();
             return;
         }
