@@ -2923,6 +2923,17 @@ struct common_pinned_pool {
     std::vector<block>         blocks;
     ggml_backend_buffer_type_t buft = nullptr;
 
+    // the thread of the first call is the one that decodes, only this thread pins and unpins memory: both can wait for the device,
+    // and the device can wait for copies of another thread that need the same lock of the driver
+    std::thread::id owner;
+
+    bool is_owner() {
+        if (owner == std::thread::id()) {
+            owner = std::this_thread::get_id();
+        }
+        return owner == std::this_thread::get_id();
+    }
+
     common_pinned_pool() {
         const char * env = getenv("TIGWELD_PIN_STATE");
         if (env == nullptr || atoi(env) <= 0) {
@@ -2950,7 +2961,7 @@ struct common_pinned_pool {
                 best = &cur;
             }
         }
-        if (best != nullptr) {
+        if (best != nullptr || !is_owner()) {
             return best;
         }
         while (total + size > total_max && drop_free()) {
@@ -2975,7 +2986,9 @@ struct common_pinned_pool {
             return nullptr;
         }
         cur->used = true;
-        return cur->base;
+        void * res = cur->base;
+        trim();
+        return res;
     }
 
     bool reserve(size_t size) {
@@ -2988,6 +3001,12 @@ struct common_pinned_pool {
         std::lock_guard<std::mutex> lock(mutex);
 
         return std::any_of(blocks.begin(), blocks.end(), [&](const block & cur) { return cur.base == ptr; });
+    }
+
+    // blocks that another thread has freed wait here for the owner
+    void trim() {
+        while (is_owner() && std::count_if(blocks.begin(), blocks.end(), [](const block & cur) { return !cur.used; }) > n_free_max && drop_free()) {
+        }
     }
 
     // the oldest free block goes, its size may no longer be in use
@@ -3010,11 +3029,7 @@ struct common_pinned_pool {
             return false;
         }
         it->used = false;
-
-        const auto n_free = std::count_if(blocks.begin(), blocks.end(), [](const block & cur) { return !cur.used; });
-        if (n_free > n_free_max) {
-            drop_free();
-        }
+        trim();
         return true;
     }
 
