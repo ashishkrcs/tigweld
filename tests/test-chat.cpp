@@ -9826,6 +9826,67 @@ static void test_qwen4_chat_session() {
     }
 }
 
+// tool results without a name: the Muse templates take the name of the call with the same id
+static void test_muse_tool_names() {
+    LOG_DBG("%s\n", __func__);
+    const auto result = [](const std::string & id, const std::string & name) {
+        common_chat_msg msg;
+        msg.role         = "tool";
+        msg.tool_call_id = id;
+        msg.tool_name    = name;
+        msg.content      = "ok";
+        return msg;
+    };
+    const auto calls = [](const std::vector<common_chat_tool_call> & tool_calls) {
+        common_chat_msg msg;
+        msg.role       = "assistant";
+        msg.tool_calls = tool_calls;
+        return msg;
+    };
+
+    for (const char * path : { "models/templates/muse-spark.jinja", "models/templates/muse-glimmer.jinja" }) {
+        auto tmpls = read_templates(path);
+        const auto render = [&](const std::vector<common_chat_msg> & messages) {
+            common_chat_templates_inputs inputs;
+            inputs.messages = messages;
+            return common_chat_templates_apply(tmpls.get(), inputs).prompt.str();
+        };
+
+        const auto two = calls({ { "read", "{}", "a" }, { "write", "{}", "b" } });
+        assert_equals(render({ message_user, two, result("b", "write"), result("a", "read") }),
+                      render({ message_user, two, result("b", ""),      result("a", "") }));
+
+        // an id that is used twice: the last call counts, also for the first result
+        const auto one = calls({ { "read", "{}", "a" } });
+        const auto again = calls({ { "write", "{}", "a" } });
+        assert_equals(render({ message_user, one, result("a", "write"), again, result("a", "write") }),
+                      render({ message_user, one, result("a", ""),      again, result("a", "") }));
+
+        // an id without a call is the name itself
+        assert_equals(render({ message_user, one, result("x", "x") }), render({ message_user, one, result("x", "") }));
+
+        // a name that is there stays
+        assert_contains(render({ message_user, one, result("a", "other") }), "<tool_output name=\"other\">");
+
+        // no search over all messages for each result
+        const auto time_ms = [&](bool named) {
+            std::vector<common_chat_msg> messages = { message_user };
+            for (int i = 0; i < 400; i++) {
+                const std::string id = "call_" + std::to_string(i);
+                messages.push_back(calls({ { "read", "{}", id } }));
+                messages.push_back(result(id, named ? "read" : ""));
+            }
+            const int64_t t0 = ggml_time_us();
+            render(messages);
+            return (ggml_time_us() - t0) / 1000.0;
+        };
+        const double t_named = time_ms(true);
+        const double t_ids   = time_ms(false);
+        LOG_DBG("%s: 400 results with names %.1f ms, with ids only %.1f ms\n", path, t_named, t_ids);
+        assert_equals(true, t_ids < 5*t_named + 50);
+    }
+}
+
 static void test_chat_json_depth() {
     LOG_DBG("%s\n", __func__);
     const auto arrays = [](size_t n) {
@@ -10164,6 +10225,7 @@ int main(int argc, char ** argv) {
         test_chat_session();
         test_qwen4_chat_session();
         test_chat_json_depth();
+        test_muse_tool_names();
         test_reasoning_budget_tokens_per_request();
         test_reasoning_budget_message_per_request();
         test_template_output_peg_parsers(detailed_debug);
