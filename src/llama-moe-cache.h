@@ -203,6 +203,9 @@ public:
     bool spare_active() const;
     void spare_release();
 
+    // memory of the device that has no data until the next graph, nullptr if there is none. No graph may be running
+    void * lend(ggml_backend_dev_t dev, size_t & size);
+
     // the compute buffer for a graph of n_tokens tokens that is about to run, nullptr before the buffer can be allocated again
     // draft: the graph runs on the queue of the draft context
     void elastic_compute(const ggml_gallocr_graph_range * range, uint32_t n_tokens, bool draft);

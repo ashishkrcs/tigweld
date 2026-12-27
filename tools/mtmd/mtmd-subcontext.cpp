@@ -7,6 +7,7 @@
 #include "ggml-cpp.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
+#include "ggml-backend-first.h"
 #include "ggml-cpu.h"
 
 #include "../src/llama-ext.h"
@@ -844,6 +845,20 @@ bool mtmd_subcontext::encode_batch(int n_threads, const mtmd_image_f32_batch * i
         return encode(&params);
     }
 
+    ggml_backend_dev_t dev = ggml_backend_get_device(backends.backend);
+
+    // the compute buffer can be in memory that the text model does not use now
+    struct lent_memory {
+        ggml_backend_dev_t dev;
+        void * base = nullptr;
+        size_t size = 0;
+        ~lent_memory() {
+            if (base) {
+                ggml_backend_dev_lend(dev, nullptr, 0);
+            }
+        }
+    } lent { dev };
+
     struct release_guard {
         mtmd_subcontext & sctx;
         ~release_guard() {
@@ -855,9 +870,12 @@ bool mtmd_subcontext::encode_batch(int n_threads, const mtmd_image_f32_batch * i
 
     if (held.empty()) {
         llama_release_spare_memory();
+        // with held weights the compute buffer stays from one image to the next
+        lent.base = mtmd_weights_hold() ? nullptr : llama_lend_device_memory(dev, &lent.size);
+        if (lent.base && !ggml_backend_dev_lend(dev, lent.base, lent.size)) {
+            lent.base = nullptr;
+        }
     }
-
-    ggml_backend_dev_t dev = ggml_backend_get_device(backends.backend);
 
     // a failed allocation within a device op aborts, so check first
     // for the input of the ops (36 MiB) and for other programs, an allocation can fail with 90 MiB free
@@ -881,7 +899,12 @@ bool mtmd_subcontext::encode_batch(int n_threads, const mtmd_image_f32_batch * i
                 weight_max = std::max(weight_max, ggml_nelements(t)*sizeof(float));
             }
         }
-        need += plan() + weight_max;
+        const size_t n_plan = plan();
+        if (lent.base && n_plan > lent.size) {
+            ggml_backend_dev_lend(dev, nullptr, 0);
+            lent.base = nullptr;
+        }
+        need += (lent.base ? 0 : n_plan) + weight_max;
         // the first query is from before the plan, which can make a stream
         ggml_backend_dev_memory(dev, &free, &total);
         if (mtmd_weights_hold() && held.empty() && free >= need + held_size()) {
@@ -919,8 +942,8 @@ bool mtmd_subcontext::encode_batch(int n_threads, const mtmd_image_f32_batch * i
         backends.new_sched(true);
         ok = encode(&params);
     }
-    LOG_INF("%s: %s, %zu MiB free, %zu MiB needed, %" PRId64 " ms\n", __func__,
-            on_cpu ? "CPU" : held.empty() ? "device, weights in host memory" : "device", free >> 20, need >> 20, ggml_time_ms() - t_start);
+    LOG_INF("%s: %s, %zu MiB free, %zu MiB needed%s, %" PRId64 " ms\n", __func__,
+            on_cpu ? "CPU" : held.empty() ? "device, weights in host memory" : "device", free >> 20, need >> 20, lent.base ? " next to lent memory" : "", ggml_time_ms() - t_start);
     return ok;
 }
 

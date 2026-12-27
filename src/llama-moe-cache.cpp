@@ -4322,6 +4322,17 @@ struct llama_moe_cache::impl {
         }
     }
 
+    // the scratch memory holds nothing that a later graph needs, the next graph gives it to the slots or to the misses again
+    void * lend(ggml_backend_dev_t dev, size_t & size) {
+        if (scratch.size == 0 || ggml_backend_get_device(devices[0].backend) != dev) {
+            return nullptr;
+        }
+        elastic_use(&scratch, UINT32_MAX, true);
+        ggml_backend_synchronize(devices[0].backend);
+        size = scratch.size;
+        return ggml_backend_buffer_get_base(scratch.buf.get());
+    }
+
     bool spare_active() const {
         return std::any_of(spare.parts.begin(), spare.parts.end(), [](const spare_part & p) { return p.on; });
     }
@@ -7236,6 +7247,10 @@ bool llama_moe_cache::spare_active() const {
 void llama_moe_cache::spare_release() {
     pimpl->spare_release();
     pimpl->spare.next = pimpl->el.n_small + 1;
+}
+
+void * llama_moe_cache::lend(ggml_backend_dev_t dev, size_t & size) {
+    return pimpl->lend(dev, size);
 }
 
 void llama_moe_cache::elastic_use(const void * owner, uint32_t n_rows, bool shrink) {

@@ -288,6 +288,10 @@ LLAMA_API void llama_prefetch_tokens(struct llama_context * ctx, const llama_tok
 // no context may compute at the same time
 LLAMA_API void llama_release_spare_memory();
 
+// memory of the device that no context needs before its next llama_decode(), NULL if there is none. For the buffer of another model, see ggml_backend_dev_lend()
+// no context may compute at the same time
+LLAMA_API void * llama_lend_device_memory(ggml_backend_dev_t dev, size_t * size);
+
 // TIGWELD_DEVICE_TOP_K=n: small batches get their largest logits from the device, the full logits stay there until llama_get_logits*() asks for them
 struct llama_token_logit {
     llama_token id;

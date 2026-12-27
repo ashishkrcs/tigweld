@@ -133,6 +133,9 @@ ggml_tensor * mtmd_graph::build_vit(
         cb(inpL, "pre_ln", -1);
     }
 
+    // with the weights in host memory the graph is made for little device memory
+    const bool save_memory = mtmd_weights_on_host() && proj_type == PROJECTOR_TYPE_PIXTRAL;
+
     // loop over layers
     for (int il = 0; il < n_layer; il++) {
         auto & layer = model.layers[il];
@@ -253,6 +256,14 @@ ggml_tensor * mtmd_graph::build_vit(
                 cb(Vcur, "Vcur_normed", il);
             }
 
+            if (save_memory && !layer.qkv_w && flash_attn_type == MTMD_FLASH_ATTN_TYPE_ENABLED) {
+                // finish K and V as F16 one after the other, before Q: less is alive at once
+                Kcur = ggml_cast(ctx0, Kcur, GGML_TYPE_F16);
+                ggml_build_forward_expand(gf, Kcur);
+                Vcur = ggml_cast(ctx0, Vcur, GGML_TYPE_F16);
+                ggml_build_forward_expand(gf, Vcur);
+            }
+
             // build_attn returns a flat 2D [n_embd, n_pos*B]
             cur = build_attn(layer.o_w, layer.o_b,
                 Qcur, Kcur, Vcur, attn_mask, kq_scale, il);
@@ -283,6 +294,24 @@ ggml_tensor * mtmd_graph::build_vit(
         // layernorm2 (pre-ffn norm)
         cur = build_norm(cur, layer.ln_2_w, layer.ln_2_b, norm_t, eps, il);
         cb(cur, "ffn_inp_normed", il);
+
+        const int64_t n_part = weights_held ? 4096 : 1024;
+        if (save_memory && n_pos * B > 2*n_part) {
+            GGML_ASSERT(!layer.ff_gate_exps_w && !layer.ff_post_norm_w && !layer.ls_2_w && !layer.ls_out_w);
+            // in parts, each added to the residual in place: the wide tensors are the largest of the graph
+            for (int64_t i = 0; i < n_pos * B; i += n_part) {
+                ggml_tensor * part = build_ffn(
+                    ggml_view_2d(ctx0, cur, n_embd, std::min(n_part, n_pos * B - i), cur->nb[1], i * cur->nb[1]),
+                    layer.ff_up_w, layer.ff_up_b,
+                    layer.ff_gate_w, layer.ff_gate_b,
+                    layer.ff_down_w, layer.ff_down_b,
+                    ffn_t, il);
+                inpL = ggml_acc_inplace(ctx0, inpL, part, inpL->nb[1], inpL->nb[2], inpL->nb[3], i * inpL->nb[1]);
+                ggml_build_forward_expand(gf, inpL);
+            }
+            cb(inpL, "layer_out", il);
+            continue;
+        }
 
         // ffn
         cur = layer.ff_gate_exps_w

@@ -1213,6 +1213,15 @@ void llama_context::moe_cache_release_spare() {
     }
 }
 
+void * llama_context::moe_cache_lend(ggml_backend_dev_t dev, size_t & size) {
+    if (!moe_cache) {
+        return nullptr;
+    }
+    ggml_backend_sched_synchronize(sched.get());
+    sched_sync_family();
+    return moe_cache->lend(dev, size);
+}
+
 void llama_context::moe_cache_elastic_drop() {
     if (auto * cache = moe_cache_elastic()) {
         cache->elastic_compute(nullptr, 0, sched_child);
@@ -6351,6 +6360,16 @@ void llama_release_spare_memory() {
     for (llama_context * ctx : g_moe_cache_ctxs) {
         ctx->moe_cache_release_spare();
     }
+}
+
+void * llama_lend_device_memory(ggml_backend_dev_t dev, size_t * size) {
+    std::lock_guard<std::mutex> lock(g_moe_cache_mutex);
+    for (llama_context * ctx : g_moe_cache_ctxs) {
+        if (void * res = ctx->moe_cache_lend(dev, *size)) {
+            return res;
+        }
+    }
+    return nullptr;
 }
 
 const llama_token_logit * llama_get_logits_top_ith(llama_context * ctx, int32_t i, int32_t k, size_t * n) {

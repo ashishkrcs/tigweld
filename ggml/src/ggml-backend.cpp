@@ -908,6 +908,16 @@ void ggml_backend_loan_give(ggml_backend_t backend) {
     }
 }
 
+bool ggml_backend_dev_lend(ggml_backend_dev_t dev, void * base, size_t size) {
+    typedef void (*lend_t)(ggml_backend_dev_t dev, void * base, size_t size);
+    lend_t fn = (lend_t) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "ggml_backend_dev_lend");
+    if (fn == NULL) {
+        return false;
+    }
+    fn(dev, base, size);
+    return true;
+}
+
 enum ggml_status ggml_backend_graph_compute_first(ggml_backend_t backend, struct ggml_cgraph * graph, int n) {
     GGML_ASSERT(n > 0 && n < graph->n_nodes);
     struct ggml_cgraph first = ggml_graph_view(graph, 0, n);

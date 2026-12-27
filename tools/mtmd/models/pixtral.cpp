@@ -1,4 +1,5 @@
 #include "models.h"
+#include "mtmd-subcontext.h"
 
 ggml_tensor * mtmd_graph_pixtral::build_mm(ggml_tensor * w, ggml_tensor * x) const {
     ggml_tensor * cur = ggml_mul_mat(ctx0, w, x);
@@ -17,6 +18,14 @@ ggml_cgraph * mtmd_graph_pixtral::build() {
     ggml_tensor * pos_w = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_patches);
     ggml_set_name(pos_w, "pos_w");
     ggml_set_input(pos_w);
+
+    if (mtmd_weights_on_host()) {
+        // they live until the last layer: make them the first tensors of the device buffer, else they split a gap that a large tensor needs
+        pos_h = ggml_cont(ctx0, pos_h);
+        ggml_build_forward_expand(gf, pos_h);
+        pos_w = ggml_cont(ctx0, pos_w);
+        ggml_build_forward_expand(gf, pos_w);
+    }
 
     auto add_pos = [&](ggml_tensor * cur, const mtmd_layer &) {
         return build_rope_2d(ctx0, cur, pos_h, pos_w, hparams.rope_theta, true);

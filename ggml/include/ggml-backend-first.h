@@ -22,6 +22,10 @@ extern "C" {
     GGML_API void * ggml_backend_loan_take(ggml_backend_t backend, size_t offs, size_t size);
     GGML_API void   ggml_backend_loan_give(ggml_backend_t backend);
 
+    // Device memory whose owner does not need it for now: the next buffer of the default type that fits is made there, one at a time
+    // NULL ends it, the buffer must be gone then. Returns false if the backend cannot do it
+    GGML_API bool ggml_backend_dev_lend(ggml_backend_dev_t dev, void * base, size_t size);
+
     // TIGWELD_ONE_LAUNCH=1: all the work of a device for a graph is one launch, also if CPU splits run in between. The device waits for the host itself, at flags in pinned host memory
     // a backend that can do this has these functions at the proc address "ggml_backend_record_i"
     struct ggml_backend_record_i {

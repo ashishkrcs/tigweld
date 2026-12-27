@@ -101,8 +101,9 @@ struct llama_context {
 
     void prefetch_tokens(const llama_token * tokens, int32_t n_prev, int32_t n_tokens);
 
-    // see llama_release_spare_memory
-    void moe_cache_release_spare();
+    // see llama_release_spare_memory and llama_lend_device_memory
+    void   moe_cache_release_spare();
+    void * moe_cache_lend(ggml_backend_dev_t dev, size_t & size);
 
     float * get_embeddings();
     float * get_embeddings_ith(int32_t i);

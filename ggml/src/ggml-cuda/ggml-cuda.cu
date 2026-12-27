@@ -1273,11 +1273,25 @@ struct ggml_cuda_one_range {
 #endif
 };
 
+// see ggml_backend_dev_lend
+struct ggml_cuda_lent_memory {
+    std::mutex mutex;
+    void * base = nullptr;
+    size_t size = 0;
+    bool   used = false; // a buffer is there
+
+    static ggml_cuda_lent_memory & get(int device) {
+        static ggml_cuda_lent_memory lent[GGML_CUDA_MAX_DEVICES];
+        return lent[device];
+    }
+};
+
 struct ggml_backend_cuda_buffer_context {
     int device;
     void * dev_ptr = nullptr;
     std::string name;
     bool mapped = false; // pinned host memory
+    bool lent   = false; // the memory has another owner
 
 #ifdef GGML_USE_HIP
     // hipMemcpyAsync() from pageable memory keeps the source range mapped for DMA.
@@ -1369,6 +1383,12 @@ struct ggml_backend_cuda_buffer_context {
 #endif // GGML_USE_HIP
         if (mapped) {
             CUDA_CHECK(cudaFreeHost(dev_ptr));
+            return;
+        }
+        if (lent) {
+            auto & mem = ggml_cuda_lent_memory::get(device);
+            std::lock_guard<std::mutex> lock(mem.mutex);
+            mem.used = false;
             return;
         }
         ggml_cuda_one_range * range = ggml_cuda_one_range::get(device);
@@ -1642,6 +1662,17 @@ static ggml_backend_buffer_t ggml_backend_cuda_buffer_type_alloc_buffer(ggml_bac
     ggml_backend_cuda_buffer_type_context * buft_ctx = (ggml_backend_cuda_buffer_type_context *)buft->context;
 
     ggml_cuda_set_device(buft_ctx->device);
+
+    {
+        auto & mem = ggml_cuda_lent_memory::get(buft_ctx->device);
+        std::lock_guard<std::mutex> lock(mem.mutex);
+        if (mem.base != nullptr && !mem.used && size <= mem.size) {
+            mem.used = true;
+            ggml_backend_cuda_buffer_context * ctx = new ggml_backend_cuda_buffer_context(buft_ctx->device, mem.base);
+            ctx->lent = true;
+            return ggml_backend_buffer_init(buft, ggml_backend_cuda_buffer_interface, ctx, size);
+        }
+    }
 
     ggml_cuda_one_range * range = ggml_cuda_one_range::get(buft_ctx->device);
     void * dev_ptr = range != nullptr ? range->alloc(size, buft_ctx->device) : nullptr;
@@ -5051,6 +5082,15 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t 
     GGML_UNUSED(reg);
 }
 
+// see ggml_backend_dev_lend
+static void ggml_backend_cuda_dev_lend(ggml_backend_dev_t dev, void * base, size_t size) {
+    auto & mem = ggml_cuda_lent_memory::get(((ggml_backend_cuda_device_context *) dev->context)->device);
+    std::lock_guard<std::mutex> lock(mem.mutex);
+    GGML_ASSERT(!mem.used && "a buffer is still in the lent memory");
+    mem.base = base;
+    mem.size = size;
+}
+
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
     if (strcmp(name, "ggml_backend_graph_continues") == 0) {
@@ -5090,6 +5130,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_loan_give") == 0) {
         return (void *) ggml_backend_cuda_loan_give;
+    }
+    if (strcmp(name, "ggml_backend_dev_lend") == 0) {
+        return (void *) ggml_backend_cuda_dev_lend;
     }
 #ifdef USE_CUDA_GRAPH
     if (strcmp(name, "ggml_backend_record_i") == 0) {
