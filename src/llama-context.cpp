@@ -457,6 +457,7 @@ llama_context::llama_context(
     }
 
     // TIGWELD_GRAPH_ARENAS=n: keep the graphs of the last n ubatch shapes, 0 or unset: only the last graph can be reused
+    // ref: https://github.com/ggml-org/llama.cpp/pull/31156
     {
         const char * env = getenv("TIGWELD_GRAPH_ARENAS");
         const int n = env ? atoi(env) : 0;

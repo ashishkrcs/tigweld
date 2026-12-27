@@ -1707,7 +1707,7 @@ public:
     }
 };
 
-static float ft_env_float(const char * name, float def) {
+static float spec_env_float(const char * name, float def) {
     const char * e = getenv(name);
     return e ? (float) atof(e) : def;
 }
@@ -1717,7 +1717,7 @@ static float ft_env_float(const char * name, float def) {
 // P comes from the top prob of the draft head, scaled per prob bin by the acceptance seen in the last steps
 // only the top prob of the draft distribution is used, never the prob of a sampled draft token: so the choice to verify
 // position m does not depend on the token drafted at m, and sampling with temp > 0 keeps the target distribution
-struct ft_spec_adaptive {
+struct spec_adaptive {
     static constexpr int N_BIN = 10;
 
     bool  on       = false;
@@ -1745,12 +1745,12 @@ struct ft_spec_adaptive {
         if (!on) {
             return;
         }
-        t_tok    = ft_env_float("TIGWELD_SPEC_ADAPTIVE_T_TOK",    t_tok);
-        t_verify = ft_env_float("TIGWELD_SPEC_ADAPTIVE_T_VERIFY", t_verify);
-        t_draft  = ft_env_float("TIGWELD_SPEC_ADAPTIVE_T_DRAFT",  t_draft);
-        decay    = ft_env_float("TIGWELD_SPEC_ADAPTIVE_DECAY",    decay);
-        prior    = std::max(1e-3f, ft_env_float("TIGWELD_SPEC_ADAPTIVE_PRIOR", prior));
-        margin   = ft_env_float("TIGWELD_SPEC_ADAPTIVE_MARGIN", margin);
+        t_tok    = spec_env_float("TIGWELD_SPEC_ADAPTIVE_T_TOK",    t_tok);
+        t_verify = spec_env_float("TIGWELD_SPEC_ADAPTIVE_T_VERIFY", t_verify);
+        t_draft  = spec_env_float("TIGWELD_SPEC_ADAPTIVE_T_DRAFT",  t_draft);
+        decay    = spec_env_float("TIGWELD_SPEC_ADAPTIVE_DECAY",    decay);
+        prior    = std::max(1e-3f, spec_env_float("TIGWELD_SPEC_ADAPTIVE_PRIOR", prior));
+        margin   = spec_env_float("TIGWELD_SPEC_ADAPTIVE_MARGIN", margin);
         const char * c = getenv("TIGWELD_SPEC_ADAPTIVE_CURVE");
         for (; c != nullptr && *c != 0; c = strchr(c, ',') ? strchr(c, ',') + 1 : nullptr) {
             curve.push_back((float) atof(c));
@@ -1884,7 +1884,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
     std::vector<int64_t>      dflash2_seed;
 
     // TIGWELD_SPEC_ADAPTIVE: the draft ends where the next token is not expected to pay for its verify row
-    ft_spec_adaptive ad;
+    spec_adaptive ad;
     std::vector<std::vector<float>> draft_p; // the top probs of the last draft
 
     common_speculative_impl_draft_dflash2(const common_params_speculative & params, uint32_t n_seq)
@@ -2275,7 +2275,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     std::vector<int32_t>     stash_skip; // [n_seq] 1 if the stash starts after the kept row
     std::vector<int32_t>     stash_row0; // [n_seq] device row of the first h of the stash, also of pending_h after them. -1 if they are on the host
 
-    ft_spec_adaptive ad;
+    spec_adaptive ad;
     std::vector<float>              draft_q; // [n_seq] estimated joint acceptance of the kept drafts
     std::vector<std::vector<float>> draft_p; // [n_seq] top prob of each kept draft token
     std::vector<std::vector<float>> draft_x; // [n_seq] prob of the kept draft token itself, for the log
@@ -3172,9 +3172,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 for (size_t j = 0; j < dpv.size() && j <= n_accepted; ++j) {
                     ad.observe(dpv[j], j < n_accepted);
                 }
-                static const bool log = ft_env_float("TIGWELD_SPEC_LOG", 0.0f) != 0.0f;
+                static const bool log = spec_env_float("TIGWELD_SPEC_LOG", 0.0f) != 0.0f;
                 if (log) {
-                    std::string line = string_format("[ft-draft] %d", (int) n_accepted);
+                    std::string line = string_format("[draft] %d", (int) n_accepted);
                     for (size_t j = 0; j < dpv.size(); ++j) {
                         line += string_format(" %.4f/%.4f", dpv[j], j < draft_x[seq_id].size() ? draft_x[seq_id][j] : -1.0f);
                     }

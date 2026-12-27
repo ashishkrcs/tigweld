@@ -5193,7 +5193,7 @@ struct llama_moe_cache::impl {
             if (st.n == 0) {
                 continue;
             }
-            fprintf(stderr, "[ft-moe] host rows=%zu calls=%" PRId64 " cpu=%.1f us gap=%.1f us experts=%.2f MB=%.2f GB/s=%.2f",
+            fprintf(stderr, "[moe-cache] host rows=%zu calls=%" PRId64 " cpu=%.1f us gap=%.1f us experts=%.2f MB=%.2f GB/s=%.2f",
                 i + 1, st.n, st.cpu_us/st.n, st.n_gap > 0 ? st.gap_us/st.n_gap : 0.0, st.experts/st.n, st.bytes/st.n/1e6,
                 st.cpu_us > 0.0 ? st.bytes/st.cpu_us/1e3 : 0.0);
             if (hp.pf.k > 0) {
@@ -5206,7 +5206,7 @@ struct llama_moe_cache::impl {
         }
         if (el.level > 0) {
             for (const group & g : groups) {
-                fprintf(stderr, "[ft-moe] elastic slots=%d active=%d filled=%d dropped=%" PRId64 " compute=%.1f of %.1f MiB\n",
+                fprintf(stderr, "[moe-cache] elastic slots=%d active=%d filled=%d dropped=%" PRId64 " compute=%.1f of %.1f MiB\n",
                     g.n_slots, g.lru.n_active, g.lru.n_filled, el.n_drop, el.used_small()/1024.0/1024.0, el.buf.size/1024.0/1024.0);
             }
         }

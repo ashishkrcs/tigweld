@@ -2623,83 +2623,83 @@ static void ggml_backend_sched_prefetch_inputs(ggml_backend_sched_t sched, int s
 // every graph computation, in graph order, to stderr, up to TIGWELD_TRACE_MOE_MAX
 // graphs (default 1500), at most 32 tokens per node.
 // Both are off by default. The counters are global; the server runs a single context.
-static const bool FT_TRACE     = getenv("TIGWELD_TRACE") != nullptr;
-static const bool FT_TRACE_MOE = getenv("TIGWELD_TRACE_MOE") != nullptr;
-static const long FT_PRINT_EVERY = getenv("TIGWELD_TRACE_EVERY") ? atol(getenv("TIGWELD_TRACE_EVERY")) : 100;
-static const long FT_MOE_MAX     = getenv("TIGWELD_TRACE_MOE_MAX") ? atol(getenv("TIGWELD_TRACE_MOE_MAX")) : 1500;
-static const int  FT_MOE_MAX_TOK = 32;
-static const int  FT_MAX_BACKENDS = 8;
+static const bool TRACE_TIMES   = getenv("TIGWELD_TRACE") != nullptr;
+static const bool TRACE_MOE     = getenv("TIGWELD_TRACE_MOE") != nullptr;
+static const long TRACE_EVERY   = getenv("TIGWELD_TRACE_EVERY") ? atol(getenv("TIGWELD_TRACE_EVERY")) : 100;
+static const long TRACE_MOE_MAX = getenv("TIGWELD_TRACE_MOE_MAX") ? atol(getenv("TIGWELD_TRACE_MOE_MAX")) : 1500;
+static const int  TRACE_MOE_MAX_TOK  = 32;
+static const int  TRACE_MAX_BACKENDS = 8;
 
-static double ftw_total = 0.0;               // wall time of compute_splits, current window
-static double ftw_tail  = 0.0;               // wall time of sched_synchronize
-static double ftw_copy  = 0.0;               // input copies, incl. host weights
-static double ftw_compute[FT_MAX_BACKENDS] = {0}; // graph_compute_async time per backend id
-static double ftw_wait[FT_MAX_BACKENDS]    = {0}; // wait for the previous split's backend
-static long   ftw_n       = 0;               // graph computations in the current window
+static double trace_win_total = 0.0;               // wall time of compute_splits, current window
+static double trace_win_tail  = 0.0;               // wall time of sched_synchronize
+static double trace_win_copy  = 0.0;               // input copies, incl. host weights
+static double trace_win_compute[TRACE_MAX_BACKENDS] = {0}; // graph_compute_async time per backend id
+static double trace_win_wait[TRACE_MAX_BACKENDS]    = {0}; // wait for the previous split's backend
+static long   trace_win_n       = 0;               // graph computations in the current window
 
-static double ftc_total = 0.0;               // cumulative
-static double ftc_tail  = 0.0;
-static double ftc_copy  = 0.0;
-static double ftc_compute[FT_MAX_BACKENDS] = {0};
-static double ftc_wait[FT_MAX_BACKENDS]    = {0};
-static long   ftc_n       = 0;
-static long   ft_moe_n   = 0;
+static double trace_sum_total = 0.0;               // cumulative
+static double trace_sum_tail  = 0.0;
+static double trace_sum_copy  = 0.0;
+static double trace_sum_compute[TRACE_MAX_BACKENDS] = {0};
+static double trace_sum_wait[TRACE_MAX_BACKENDS]    = {0};
+static long   trace_sum_n       = 0;
+static long   trace_moe_n       = 0;
 
-static double ft_ms(std::chrono::steady_clock::time_point t0) {
+static double trace_ms(std::chrono::steady_clock::time_point t0) {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 }
 
-static void ft_fold_window() {
-    ftc_total += ftw_total;
-    ftc_tail  += ftw_tail;
-    ftc_copy  += ftw_copy;
-    for (int i = 0; i < FT_MAX_BACKENDS; i++) {
-        ftc_compute[i] += ftw_compute[i];
-        ftc_wait[i]    += ftw_wait[i];
+static void trace_fold_window() {
+    trace_sum_total += trace_win_total;
+    trace_sum_tail  += trace_win_tail;
+    trace_sum_copy  += trace_win_copy;
+    for (int i = 0; i < TRACE_MAX_BACKENDS; i++) {
+        trace_sum_compute[i] += trace_win_compute[i];
+        trace_sum_wait[i]    += trace_win_wait[i];
     }
-    ftc_n += ftw_n;
-    ftw_total = ftw_tail = ftw_copy = 0.0;
-    for (int i = 0; i < FT_MAX_BACKENDS; i++) ftw_compute[i] = ftw_wait[i] = 0.0;
-    ftw_n = 0;
+    trace_sum_n += trace_win_n;
+    trace_win_total = trace_win_tail = trace_win_copy = 0.0;
+    for (int i = 0; i < TRACE_MAX_BACKENDS; i++) trace_win_compute[i] = trace_win_wait[i] = 0.0;
+    trace_win_n = 0;
 }
 
-static void ft_print_window(ggml_backend_sched_t sched) {
-    fprintf(stderr, "[ft] window graphs=%ld total=%.2fms copy=%.2fms tail=%.2fms",
-            ftw_n, ftw_total, ftw_copy, ftw_tail);
-    for (int i = 0; i < FT_MAX_BACKENDS; i++) {
-        if (ftw_compute[i] > 0.0 || ftw_wait[i] > 0.0) {
+static void trace_print_window(ggml_backend_sched_t sched) {
+    fprintf(stderr, "[trace] window graphs=%ld total=%.2fms copy=%.2fms tail=%.2fms",
+            trace_win_n, trace_win_total, trace_win_copy, trace_win_tail);
+    for (int i = 0; i < TRACE_MAX_BACKENDS; i++) {
+        if (trace_win_compute[i] > 0.0 || trace_win_wait[i] > 0.0) {
             const char * name = (sched && i < sched->n_backends && sched->backends[i])
                 ? ggml_backend_name(sched->backends[i]) : "?";
-            fprintf(stderr, " | b%d(%s) compute=%.2fms wait=%.2fms", i, name, ftw_compute[i], ftw_wait[i]);
+            fprintf(stderr, " | b%d(%s) compute=%.2fms wait=%.2fms", i, name, trace_win_compute[i], trace_win_wait[i]);
         }
     }
     fprintf(stderr, "\n");
-    ft_fold_window();
+    trace_fold_window();
 }
 
-static void ft_atexit_summary() {
-    if (!FT_TRACE) return;
-    fprintf(stderr, "[ft] cumulative graphs=%ld total=%.2fms copy=%.2fms tail=%.2fms moe_graphs=%ld",
-            ftc_n, ftc_total, ftc_copy, ftc_tail, ft_moe_n);
-    for (int i = 0; i < FT_MAX_BACKENDS; i++) {
-        if (ftc_compute[i] > 0.0 || ftc_wait[i] > 0.0) {
-            fprintf(stderr, " | b%d compute=%.2fms wait=%.2fms", i, ftc_compute[i], ftc_wait[i]);
+static void trace_atexit_summary() {
+    if (!TRACE_TIMES) return;
+    fprintf(stderr, "[trace] cumulative graphs=%ld total=%.2fms copy=%.2fms tail=%.2fms moe_graphs=%ld",
+            trace_sum_n, trace_sum_total, trace_sum_copy, trace_sum_tail, trace_moe_n);
+    for (int i = 0; i < TRACE_MAX_BACKENDS; i++) {
+        if (trace_sum_compute[i] > 0.0 || trace_sum_wait[i] > 0.0) {
+            fprintf(stderr, " | b%d compute=%.2fms wait=%.2fms", i, trace_sum_compute[i], trace_sum_wait[i]);
         }
     }
     fprintf(stderr, "\n");
 }
 
-struct ft_atexit_reg {
-    ft_atexit_reg() {
-        if (FT_TRACE) atexit(ft_atexit_summary);
+struct trace_atexit_reg {
+    trace_atexit_reg() {
+        if (TRACE_TIMES) atexit(trace_atexit_summary);
     }
 };
-static ft_atexit_reg ft_atexit_reg_instance;
+static trace_atexit_reg trace_atexit_reg_instance;
 
 // dump the ids tensor (src[2], [n_expert_used, n_tokens] i32) of every mul_mat_id node
-static void ft_moe_dump(struct ggml_cgraph * graph) {
-    if (!FT_TRACE_MOE || ft_moe_n >= FT_MOE_MAX) return;
-    ft_moe_n++;
+static void trace_moe_dump(struct ggml_cgraph * graph) {
+    if (!TRACE_MOE || trace_moe_n >= TRACE_MOE_MAX) return;
+    trace_moe_n++;
     for (int i = 0; i < graph->n_nodes; i++) {
         struct ggml_tensor * node = graph->nodes[i];
         if (node->op != GGML_OP_MUL_MAT_ID || node->src[2] == nullptr) continue;
@@ -2708,13 +2708,13 @@ static void ft_moe_dump(struct ggml_cgraph * graph) {
         const int64_t m = ids->ne[1];
         // ids is a strided view (row stride = full n_expert row), so read row by row
         // at each row's byte offset instead of one contiguous get.
-        const int64_t dump_m = m < FT_MOE_MAX_TOK ? m : FT_MOE_MAX_TOK;
+        const int64_t dump_m = m < TRACE_MOE_MAX_TOK ? m : TRACE_MOE_MAX_TOK;
         std::vector<int32_t> buf((size_t) k * dump_m);
         for (int64_t t = 0; t < dump_m; t++) {
             ggml_backend_tensor_get(ids, buf.data() + (size_t) t * k, (size_t) t * ids->nb[1],
                                     (size_t) k * sizeof(int32_t));
         }
-        fprintf(stderr, "[ftmoe] g=%ld node=%d name=%s k=%ld m=%ld ids=", ft_moe_n, i,
+        fprintf(stderr, "[trace-moe] g=%ld node=%d name=%s k=%ld m=%ld ids=", trace_moe_n, i,
                 ids->name[0] ? ids->name : "?", (long) k, (long) m);
         for (int64_t t = 0; t < dump_m; t++) {
             for (int64_t e = 0; e < k; e++) {
@@ -3032,7 +3032,7 @@ static void ggml_backend_sched_make_record(ggml_backend_sched_t sched) {
 }
 
 static bool ggml_backend_sched_use_record(ggml_backend_sched_t sched) {
-    if (!ggml_backend_sched_one_launch() || sched->callback_record == NULL || sched->callback_eval != NULL || ggml_backend_router_host() > 1 || FT_TRACE || FT_TRACE_MOE || sched->n_splits == 0) {
+    if (!ggml_backend_sched_one_launch() || sched->callback_record == NULL || sched->callback_eval != NULL || ggml_backend_router_host() > 1 || TRACE_TIMES || TRACE_MOE || sched->n_splits == 0) {
         return false;
     }
     if (sched->record == NULL) {
@@ -3163,7 +3163,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
 
         // ensure the previous split's async work has completed before we start
         // this split, the allocator may have reused buffer regions across splits
-        auto ft_t_wait = FT_TRACE ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        auto trace_t_wait = TRACE_TIMES ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         if (split->n_inputs == 0 && prev_backend_id >= 0 && prev_backend_id != split_backend_id) {
             if (sched->events[prev_backend_id][sched->cur_copy] != NULL) {
                 ggml_backend_event_synchronize(sched->events[prev_backend_id][sched->cur_copy]);
@@ -3171,13 +3171,13 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                 ggml_backend_synchronize(sched->backends[prev_backend_id]);
             }
         }
-        if (FT_TRACE && prev_backend_id >= 0 && prev_backend_id < FT_MAX_BACKENDS) {
-            ftw_wait[prev_backend_id] += ft_ms(ft_t_wait);
+        if (TRACE_TIMES && prev_backend_id >= 0 && prev_backend_id < TRACE_MAX_BACKENDS) {
+            trace_win_wait[prev_backend_id] += trace_ms(trace_t_wait);
         }
 
         // copy the input tensors to the split backend
         // the weights in host memory are copied last, so that the copy callback can read the other inputs of the split
-        auto ft_t_copy = FT_TRACE ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        auto trace_t_copy = TRACE_TIMES ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         bool host_read_pending = false;
         for (int input_id = 0; input_id < split->n_inputs; input_id++) {
             struct ggml_tensor * input = split->inputs[input_id].tensor;
@@ -3205,7 +3205,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                 ggml_backend_sched_copy_input(sched, split, input_id, &graph);
             }
         }
-        if (FT_TRACE) ftw_copy += ft_ms(ft_t_copy);
+        if (TRACE_TIMES) trace_win_copy += trace_ms(trace_t_copy);
 
         // this split can write the host memory that the other backend reads
         if (sched->host_read_backend_id >= 0 && sched->host_read_backend_id != split_backend_id) {
@@ -3215,10 +3215,10 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
 
         if (!sched->callback_eval) {
             ggml_backend_sched_want_results(sched, split_id);
-            auto ft_t_comp = FT_TRACE ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+            auto trace_t_comp = TRACE_TIMES ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &graph);
-            if (FT_TRACE && split_backend_id >= 0 && split_backend_id < FT_MAX_BACKENDS) {
-                ftw_compute[split_backend_id] += ft_ms(ft_t_comp);
+            if (TRACE_TIMES && split_backend_id >= 0 && split_backend_id < TRACE_MAX_BACKENDS) {
+                trace_win_compute[split_backend_id] += trace_ms(trace_t_comp);
             }
             if (ec != GGML_STATUS_SUCCESS) {
                 return ec;
@@ -3542,18 +3542,18 @@ enum ggml_status ggml_backend_sched_graph_compute_async(ggml_backend_sched_t sch
         }
     }
 
-    auto ft_t0 = FT_TRACE ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    auto trace_t0 = TRACE_TIMES ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     enum ggml_status st = ggml_backend_sched_compute_splits(sched);
-    if (FT_TRACE_MOE) {
+    if (TRACE_MOE) {
         // ids may come from async GPU splits; wait so the dump sees this graph's ids
         ggml_backend_sched_synchronize(sched);
-        ft_moe_dump(graph);
+        trace_moe_dump(graph);
     }
-    if (FT_TRACE) {
-        ftw_total += ft_ms(ft_t0);
-        ftw_n++;
-        if (ftw_n >= FT_PRINT_EVERY) {
-            ft_print_window(sched);
+    if (TRACE_TIMES) {
+        trace_win_total += trace_ms(trace_t0);
+        trace_win_n++;
+        if (trace_win_n >= TRACE_EVERY) {
+            trace_print_window(sched);
         }
     }
     return st;
@@ -3561,11 +3561,11 @@ enum ggml_status ggml_backend_sched_graph_compute_async(ggml_backend_sched_t sch
 
 void ggml_backend_sched_synchronize(ggml_backend_sched_t sched) {
     GGML_ASSERT(sched);
-    auto ft_t0 = FT_TRACE ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    auto trace_t0 = TRACE_TIMES ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     for (int i = 0; i < sched->n_backends; i++) {
         ggml_backend_synchronize(sched->backends[i]);
     }
-    if (FT_TRACE) ftw_tail += ft_ms(ft_t0);
+    if (TRACE_TIMES) trace_win_tail += trace_ms(trace_t0);
     if (!sched->is_alloc) {
         // if the graph is not already allocated, always use copy 0 after a synchronization
         // this ensures that during generation the same copy is used every time,
