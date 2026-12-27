@@ -1106,6 +1106,9 @@ struct llama_model {
     // graph size budget: max graph nodes per model tensor
     virtual uint32_t graph_nodes_per_tensor() const { return 8; }
 
+    // more nodes on top of that if the graph computes an ubatch of this size in parts
+    virtual uint32_t graph_nodes_parts(uint32_t /*n_ubatch*/) const { return 0; }
+
     // start to read what tokens[n_prev..n_prev + n_tokens) need from the disk, see llama_prefetch_tokens
     virtual void prefetch_tokens(const llama_token * /*tokens*/, int32_t /*n_prev*/, int32_t /*n_tokens*/) const {}
 

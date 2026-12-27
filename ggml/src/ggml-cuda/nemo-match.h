@@ -103,6 +103,17 @@ struct nemo_run {
     bool closed() const {
         return ok && ggml_can_fuse_subgraph_ext(graph, idxs, n, ops, outs, n_outs);
     }
+
+    // fn(node) for the nodes that only this run reads. The run must be closed
+    template <typename F>
+    void inner(F && fn) const {
+        for (int k = 0; k < n; ++k) {
+            ggml_tensor * node = graph->nodes[idxs[k]];
+            if (node->view_src == nullptr && !nemo_is_view(node) && std::find(outs, outs + n_outs, idxs[k]) == outs + n_outs) {
+                fn(node);
+            }
+        }
+    }
 };
 
 static inline bool nemo_is(const ggml_tensor * t, const ggml_unary_op op) {
@@ -405,6 +416,7 @@ static inline bool nemo_gdp_match(const ggml_cgraph * graph, const int i, nemo_g
 
 //
 // one step of the residual streams: [y = a + b,] streams = mix*streams + w*y, then norm(r*streams)*gamma for one or two readers r
+// the new streams can go over the old ones, with a copy
 //
 
 struct nemo_mix_nodes {
@@ -419,6 +431,8 @@ struct nemo_mix_nodes {
     const ggml_tensor * gamma[2];
     ggml_tensor *       out  [2];
     float eps;
+    ggml_tensor *       inner[9]; // the nodes that only these nodes read
+    int n_inner;
 };
 
 static inline bool nemo_mix_match(const ggml_cgraph * graph, const int i, nemo_mix_nodes & m, int & line) {
@@ -443,10 +457,20 @@ static inline bool nemo_mix_match(const ggml_cgraph * graph, const int i, nemo_m
         return false;
     }
     const ggml_tensor * mixed   = run.next(GGML_OP_MUL_MAT);
-    const ggml_tensor * next    = run.next(GGML_OP_ADD, true);
+    const ggml_tensor * total   = run.next(GGML_OP_ADD);
     if (!run.ok) {
         return no(__LINE__);
     }
+    const ggml_tensor * next    = total;
+    {
+        nemo_run more = run;
+        const ggml_tensor * moved = more.next(GGML_OP_CPY);
+        if (more.ok && moved->src[0] == total && moved->src[1] == mixed->src[1] && nemo_same(moved, moved->src[1])) {
+            next = moved;
+            run  = more;
+        }
+    }
+    run.output(run.end);
     const ggml_tensor * update = written->src[1];
     const int64_t nt = written->ne[1]/E;
     m.w       = written->src[0];
@@ -456,7 +480,7 @@ static inline bool nemo_mix_match(const ggml_cgraph * graph, const int i, nemo_m
     m.y[0]    = add ? sum->src[0] : update->view_src != nullptr ? update->src[0] : update;
     m.y[1]    = add ? sum->src[1] : nullptr;
     if (!nemo_rows(m.w, 1, S) || !nemo_rows(m.mix, S, S) || !nemo_rows(m.streams, S, E*nt) || !nemo_rows(update, 1, E*nt) || (add && !nemo_same(update, sum)) || !nemo_rows(m.y[0], E, nt) || (add && !nemo_rows(m.y[1], E, nt)) ||
-            next->src[0] != written || next->src[1] != mixed || !nemo_rows(next, S, E*nt) || (!add && !nemo_same(update, m.y[0]))) {
+            total->src[0] != written || total->src[1] != mixed || !nemo_rows(total, S, E*nt) || !nemo_rows(next, S, E*nt) || (!add && !nemo_same(update, m.y[0]))) {
         return no(__LINE__);
     }
 
@@ -479,10 +503,12 @@ static inline bool nemo_mix_match(const ggml_cgraph * graph, const int i, nemo_m
         m.end      = more.end;
         run        = more;
     }
-    if (m.n_reads == 0) {
+    if (m.n_reads == 0 || !run.closed()) {
         return no(__LINE__);
     }
-    return run.closed() || no(__LINE__);
+    m.n_inner = 0;
+    run.inner([&](ggml_tensor * t) { m.inner[m.n_inner++] = t; });
+    return true;
 }
 
 //

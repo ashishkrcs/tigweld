@@ -3343,6 +3343,10 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 GGML_UNUSED(integrated);
 #endif  // NDEBUG
 
+                if (node->data == GGML_BACKEND_NO_MEMORY) {
+                    GGML_ABORT("%s (%s) has no memory and no fused kernel has taken it, TIGWELD_NO_MEMORY=0 turns this off\n", node->name, ggml_op_name(node->op));
+                }
+
                 bool ok = ggml_cuda_compute_forward(*cuda_ctx, node);
                 if (!ok) {
                     GGML_LOG_ERROR("%s: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
@@ -3740,11 +3744,16 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
     if (!ggml_cuda_fusion_disabled()) {
         // add alloc deps for performance positive fusions. This may increase the overall compute buffer size.
         // TODO: consolidate fusion paths in graph_optimize and graph_compute
-        ggml_cuda_fusion_add_alloc_deps(cuda_ctx, cgraph, params);
+        ggml_backend_graph_optimize_params fusion_params = *params;
+        if (enable_graph_optimization) {
+            fusion_params.set_no_memory = nullptr; // the nodes of a fusion can move apart
+        }
+        ggml_cuda_fusion_add_alloc_deps(cuda_ctx, cgraph, &fusion_params);
 
         // the concurrent-stream reordering can move the matmuls past the end of the scratch lifetime
         if (!enable_graph_optimization) {
             ggml_cuda_convert_add_scratch(cgraph, params);
+            ggml_cuda_moe_relu_no_memory(cgraph, params);
         }
     }
 

@@ -1777,6 +1777,7 @@ struct llama_model_nemochonk : public llama_model_base {
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
     memory_layers get_memory_layers(const llama_memory_params & params, const llama_cparams & cparams) const override;
+    uint32_t graph_nodes_parts(uint32_t n_ubatch) const override;
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
 
     struct graph : public llm_build_delta_net_base {
@@ -1784,11 +1785,18 @@ struct llama_model_nemochonk : public llama_model_base {
         ggml_tensor * build_trunk(llm_graph_input_mem_hybrid * inp);
         // ids: the output rows, the result can have only these
         ggml_tensor * build_mtp(llm_graph_input_mem_hybrid * inp, ggml_tensor * ids);
-        ggml_tensor * build_mqa(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il);
+        // ids: all rows of x go to the memory, only these rows get a result
+        ggml_tensor * build_mqa(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il, ggml_tensor * ids = nullptr);
         // shared: builds the input of the shared expert, called once
         ggml_tensor * build_moe(const std::function<ggml_tensor * ()> & shared, ggml_tensor * routed, int il);
-        ggml_tensor * build_indexer_mask(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il);
+        void build_indexer_keys(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il);
+        ggml_tensor * build_indexer_mask(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, ggml_tensor * mask, int il);
+        ggml_tensor * build_dense(ggml_tensor * x, int il);
         ggml_tensor * build_gdp(llm_graph_input_rs * inp, ggml_tensor * x, int il);
+        // the tokens of x up to the output matrix. gate: their gates, can be null
+        ggml_tensor * build_gdp_part(llm_graph_input_rs * inp, ggml_tensor * x, ggml_tensor * gate, int il);
+
+        llm_graph_input_rs * inp_rs_cont = nullptr; // for the later parts of an ubatch
     };
 };
 

@@ -2223,40 +2223,6 @@ public:
     std::vector<llama_pos> data;
 };
 
-// the recurrent states for the later parts of an ubatch: they are in its cells, no pending token is left
-class llm_graph_input_rs_cont : public llm_graph_input_rs {
-public:
-    llm_graph_input_rs_cont(const llm_graph_input_rs & first) : llm_graph_input_rs(first) {
-        cont = true;
-    }
-    virtual ~llm_graph_input_rs_cont() = default;
-
-    void set_input(const llama_ubatch * ubatch) override {
-        GGML_UNUSED(ubatch);
-
-        const auto fill = [&](ggml_tensor * t, const auto & value) {
-            if (t == nullptr || t->buffer == nullptr) {
-                return;
-            }
-            data.resize(ggml_nelements(t));
-            for (int64_t i = 0; i < (int64_t) data.size(); ++i) {
-                data[i] = value(i);
-            }
-            ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
-        };
-        fill(s_copy,   [&](int64_t i) { return (int32_t) (head + i); });
-        fill(rep_n,    [&](int64_t  ) { return 0; });
-        fill(rep_cols, [&](int64_t i) { return (int32_t) (i % n_conv); });
-    }
-
-    bool can_reuse(const llm_graph_params & params) override {
-        mctx = static_cast<const llama_memory_hybrid_context *>(params.mctx)->get_recr();
-        return s_copy->ne[0] == params.ubatch.n_seqs && head == mctx->get_head();
-    }
-
-    std::vector<int32_t> data;
-};
-
 // the tokens [t0, t0 + n) of an ubatch, with a graph object that builds only these
 struct llama_model_qwen4exp::graph::part {
     int64_t t0 = 0;
@@ -2305,35 +2271,7 @@ void llama_model_qwen4exp::graph::build_parts(const llm_graph_params & params, i
     llm_graph_input_rs *      inp_rs   = inp->get_recr();
     GGML_ASSERT(inp_attn->self_v_idxs->ne[0] == n_tokens);
 
-    // the same tensors with constant values
-    llm_graph_input_rs * inp_cont = nullptr;
-    {
-        auto cont = std::make_unique<llm_graph_input_rs_cont>(*inp_rs);
-        const int64_t n_seqs = ubatch.n_seqs;
-
-        cont->s_copy = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_seqs);
-        ggml_set_input(cont->s_copy);
-        ggml_set_name(cont->s_copy, "rs_s_copy_cont");
-        cont->s_copy_main = ggml_view_1d(ctx0, cont->s_copy, n_seqs, 0);
-        cont->s_copy_tail = ggml_view_1d(ctx0, cont->s_copy, n_seqs - 1, cont->s_copy->nb[0]);
-        cont->s_copy_rows = ggml_view_1d(ctx0, cont->s_copy, 0, 0);
-
-        if (cont->has_rep) {
-            cont->rep_cols = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, cont->n_conv, n_seqs);
-            ggml_set_input(cont->rep_cols);
-            ggml_set_name(cont->rep_cols, "rs_rep_cols_cont");
-            for (ggml_tensor ** t : { &cont->rep_cols_r, &cont->rep_cols_p }) {
-                if (*t != nullptr) {
-                    *t = (*t)->ne[0] == cont->n_conv ? cont->rep_cols : ggml_view_2d(ctx0, cont->rep_cols, (*t)->ne[0], n_seqs, cont->rep_cols->nb[1], 0);
-                }
-            }
-
-            cont->rep_n = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_seqs);
-            ggml_set_input(cont->rep_n);
-            ggml_set_name(cont->rep_n, "rs_rep_n_cont");
-        }
-        inp_cont = (llm_graph_input_rs *) res->add_input(std::move(cont));
-    }
+    llm_graph_input_rs * inp_cont = build_rs_inp_cont(inp_rs);
 
     // the columns [t0, t0 + n) of a matrix, or the elements of a vector
     const auto cols = [&](ggml_tensor * t, const part & pt) {

@@ -2132,7 +2132,19 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
             return t;
         },
         /* .user_data     = */ &opt_state,
+        /* .set_no_memory = */ [](void *, ggml_tensor * tensor) {
+            GGML_ASSERT(tensor->view_src == NULL && tensor->buffer == NULL && (tensor->flags & GGML_TENSOR_FLAG_OUTPUT) == 0);
+            tensor->data = GGML_BACKEND_NO_MEMORY;
+        },
     };
+    if (sched->callback_eval != NULL) {
+        opt_params.set_no_memory = NULL; // the nodes are computed one by one
+    }
+    for (int i = 0; i < graph->n_nodes; i++) {
+        if (graph->nodes[i]->data == GGML_BACKEND_NO_MEMORY) {
+            graph->nodes[i]->data = NULL; // the graph was split before
+        }
+    }
 
     for (int i = 0; i < sched->n_splits; i++) {
         struct ggml_backend_sched_split * split = &sched->splits[i];

@@ -6996,6 +6996,9 @@ ggml_tensor * llama_moe_cache::build_host_sum(const llm_graph_context & g, const
             return nullptr;
         }
         pimpl->layers[lookup.il].host_sum = true;
+        if (lookup.sel->ne[1] > impl::max_batch) {
+            ggml_moe_rows_promise(lookup.slots); // see in_store in copy()
+        }
         ggml_tensor * res = pimpl->store->build_sum(g.ctx0, lookup.il, cur, lookup.sel, weights, lookup.cpu_map);
         g.cb(res, "ffn_moe_host_sum", lookup.il);
         return res;
@@ -7056,6 +7059,7 @@ ggml_tensor * llama_moe_cache::build_scratch(const llm_graph_context & g, const 
     ggml_tensor * slots = ggml_get_rows(g.ctx0, pimpl->scratch.layers[lookup.il].map, ids);
     ggml_backend_sched_set_tensor_backend(g.sched, slots, pimpl->backend(g, lookup.il));
     g.cb(slots, "ffn_moe_slots_scratch", lookup.il);
+    ggml_moe_rows_promise(slots); // see scratch_copy()
     ggml_build_forward_expand(g.gf, slots);
     return ggml_reshape_2d(g.ctx0, slots, lookup.sel->ne[0], lookup.sel->ne[1]);
 }

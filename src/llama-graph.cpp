@@ -633,6 +633,29 @@ void llm_graph_input_rs::set_input_rep(const llama_memory_recurrent_context * mc
     }
 }
 
+void llm_graph_input_rs_cont::set_input(const llama_ubatch * ubatch) {
+    GGML_UNUSED(ubatch);
+
+    const auto fill = [&](ggml_tensor * t, const auto & value) {
+        if (t == nullptr || t->buffer == nullptr) {
+            return;
+        }
+        data.resize(ggml_nelements(t));
+        for (int64_t i = 0; i < (int64_t) data.size(); ++i) {
+            data[i] = value(i);
+        }
+        ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
+    };
+    fill(s_copy,   [&](int64_t i) { return (int32_t) (head + i); });
+    fill(rep_n,    [&](int64_t  ) { return 0; });
+    fill(rep_cols, [&](int64_t i) { return (int32_t) (i % n_conv); });
+}
+
+bool llm_graph_input_rs_cont::can_reuse(const llm_graph_params & params) {
+    mctx = static_cast<const llama_memory_hybrid_context *>(params.mctx)->get_recr();
+    return s_copy->ne[0] == params.ubatch.n_seqs && head == mctx->get_head();
+}
+
 bool llm_graph_input_rs::can_reuse(const llm_graph_params & params) {
     const auto * mctx = static_cast<const llama_memory_recurrent_context *>(params.mctx);
 
@@ -3715,12 +3738,15 @@ ggml_tensor * llm_graph_context::build_attn(
             int64_t   n_kv_max) const {
     GGML_ASSERT(v_mla == nullptr);
 
+    const bool store = k_cur != nullptr;
+    GGML_ASSERT(store == (v_cur != nullptr) && (store || !cparams.training));
+
     if (inp->self_k_rot[il]) {
-        q_cur = llama_mul_mat_hadamard(ctx0, q_cur, inp->self_k_rot[il]);
-        k_cur = llama_mul_mat_hadamard(ctx0, k_cur, inp->self_k_rot[il]);
+        q_cur = q_cur ? llama_mul_mat_hadamard(ctx0, q_cur, inp->self_k_rot[il]) : nullptr;
+        k_cur = store ? llama_mul_mat_hadamard(ctx0, k_cur, inp->self_k_rot[il]) : nullptr;
     }
 
-    if (inp->self_v_rot[il]) {
+    if (inp->self_v_rot[il] && store) {
         v_cur = llama_mul_mat_hadamard(ctx0, v_cur, inp->self_v_rot[il]);
     }
 
@@ -3731,9 +3757,13 @@ ggml_tensor * llm_graph_context::build_attn(
     // these nodes are added to the graph together so that they are not reordered
     // by doing so, the number of splits in the graph is reduced
     // expand k later to enable rope fusion which directly writes into k-v cache
-    ggml_build_forward_expand(gf, q_cur);
-    ggml_build_forward_expand(gf, v_cur);
-    ggml_build_forward_expand(gf, k_cur);
+    if (q_cur) {
+        ggml_build_forward_expand(gf, q_cur);
+    }
+    if (store) {
+        ggml_build_forward_expand(gf, v_cur);
+        ggml_build_forward_expand(gf, k_cur);
+    }
 
     ggml_tensor * q = q_cur;
     ggml_tensor * k;
@@ -3745,12 +3775,15 @@ ggml_tensor * llm_graph_context::build_attn(
         k = k_cur;
         v = v_cur;
     } else {
-        {
+        if (store) {
             const auto & k_idxs = inp->get_k_idxs();
             const auto & v_idxs = inp->get_v_idxs();
 
             ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, k_cur, k_idxs, il));
             ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il));
+        }
+        if (q == nullptr) {
+            return nullptr;
         }
 
         k = mctx_cur->get_k(ctx0, il);
@@ -4509,6 +4542,34 @@ llm_graph_input_rs * llm_graph_context::build_rs_inp() const {
     auto inp = build_rs_inp_impl(ctx0, ubatch, hparams, cparams, mctx_cur);
 
     return (llm_graph_input_rs *) res->add_input(std::move(inp));
+}
+
+llm_graph_input_rs * llm_graph_context::build_rs_inp_cont(const llm_graph_input_rs * first) const {
+    auto cont = std::make_unique<llm_graph_input_rs_cont>(*first);
+    const int64_t n_seqs = ubatch.n_seqs;
+
+    cont->s_copy = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_seqs);
+    ggml_set_input(cont->s_copy);
+    ggml_set_name(cont->s_copy, "rs_s_copy_cont");
+    cont->s_copy_main = ggml_view_1d(ctx0, cont->s_copy, n_seqs, 0);
+    cont->s_copy_tail = ggml_view_1d(ctx0, cont->s_copy, n_seqs - 1, cont->s_copy->nb[0]);
+    cont->s_copy_rows = ggml_view_1d(ctx0, cont->s_copy, 0, 0);
+
+    if (cont->has_rep) {
+        cont->rep_cols = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, cont->n_conv, n_seqs);
+        ggml_set_input(cont->rep_cols);
+        ggml_set_name(cont->rep_cols, "rs_rep_cols_cont");
+        for (ggml_tensor ** t : { &cont->rep_cols_r, &cont->rep_cols_p }) {
+            if (*t != nullptr) {
+                *t = (*t)->ne[0] == cont->n_conv ? cont->rep_cols : ggml_view_2d(ctx0, cont->rep_cols, (*t)->ne[0], n_seqs, cont->rep_cols->nb[1], 0);
+            }
+        }
+
+        cont->rep_n = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_seqs);
+        ggml_set_input(cont->rep_n);
+        ggml_set_name(cont->rep_n, "rs_rep_n_cont");
+    }
+    return (llm_graph_input_rs *) res->add_input(std::move(cont));
 }
 
 ggml_tensor * llm_graph_context::build_rs(

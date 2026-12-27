@@ -38,16 +38,39 @@ static inline void ggml_moe_rows_set(struct ggml_tensor * table, const struct gg
     memcpy(table->op_params, &p, sizeof(p));
 }
 
-// ids: the values of the table for a batch, a GET_ROWS or a view of it
-static inline const struct ggml_moe_rows * ggml_moe_rows_get(const struct ggml_tensor * ids) {
+// the lookup of ids: a GET_ROWS from a table, ids can be a view of it
+static inline const struct ggml_tensor * ggml_moe_rows_lookup(const struct ggml_tensor * ids) {
     while (ids != nullptr && (ids->op == GGML_OP_RESHAPE || ids->op == GGML_OP_VIEW)) {
         ids = ids->src[0];
     }
-    if (ids == nullptr || ids->op != GGML_OP_GET_ROWS || ids->src[0]->op != GGML_OP_NONE) {
+    return ids != nullptr && ids->op == GGML_OP_GET_ROWS && ids->src[0]->op == GGML_OP_NONE ? ids : nullptr;
+}
+
+// ids: the values of the table for a batch
+static inline const struct ggml_moe_rows * ggml_moe_rows_get(const struct ggml_tensor * ids) {
+    const ggml_tensor * lookup = ggml_moe_rows_lookup(ids);
+    if (lookup == nullptr) {
         return nullptr;
     }
     ggml_moe_rows_param p;
-    memcpy(&p, ids->src[0]->op_params, sizeof(p));
+    memcpy(&p, lookup->src[0]->op_params, sizeof(p));
     return p.magic == GGML_MOE_ROWS_MAGIC ? p.rows : nullptr;
+}
+
+// the owner of the table sets the rows before each launch of this lookup: the plan of the graph can rely on them
+static inline void ggml_moe_rows_promise(const struct ggml_tensor * ids) {
+    ggml_tensor * lookup = (ggml_tensor *) ggml_moe_rows_lookup(ids);
+    GGML_ASSERT(lookup != nullptr);
+    const int32_t magic = GGML_MOE_ROWS_MAGIC;
+    memcpy(lookup->op_params, &magic, sizeof(magic));
+}
+
+static inline bool ggml_moe_rows_promised(const struct ggml_tensor * ids) {
+    const ggml_tensor * lookup = ggml_moe_rows_lookup(ids);
+    int32_t magic = 0;
+    if (lookup != nullptr) {
+        memcpy(&magic, lookup->op_params, sizeof(magic));
+    }
+    return magic == GGML_MOE_ROWS_MAGIC;
 }
 #endif

@@ -135,7 +135,15 @@ extern "C" {
         struct ggml_tensor * (*add_scratch)(void * user_data, size_t nbytes, struct ggml_tensor * first, struct ggml_tensor * last);
 
         void * user_data;
+
+        // `tensor` gets no memory, its data is GGML_BACKEND_NO_MEMORY: a node that the backend computes only as a part of another operation
+        // nothing can read or write its data then, also not through a view
+        // NULL if each node needs its data, e.g. for the eval callback
+        void (*set_no_memory)(void * user_data, struct ggml_tensor * tensor);
     };
+
+    // not NULL, so the allocator takes it as memory of somebody else. No buffer has this address
+    #define GGML_BACKEND_NO_MEMORY ((void *) 0x100)
 
     struct ggml_backend_i {
         const char * (*get_name)(ggml_backend_t backend);

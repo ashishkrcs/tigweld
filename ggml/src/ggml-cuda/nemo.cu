@@ -2,6 +2,7 @@
 #include "common-launch.cuh"
 #include "fusion.cuh"
 #include "nemo.cuh"
+#include "no-memory.h"
 #include "nemo-pp.cuh"
 #include "q8-share.cuh"
 
@@ -118,6 +119,7 @@ static bool nemo_batch_ok(const nemo_found & f) {
 }
 
 void ggml_cuda_nemo_add_alloc_deps(ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
+    const bool no_memory = ggml_cuda_no_memory_part() > 0 && params->set_no_memory != nullptr;
     for (int i = 0; i < cgraph->n_nodes; ++i) {
         nemo_found f;
         if (!nemo_find(cgraph, i, f) || !nemo_batch_ok(f)) {
@@ -134,7 +136,11 @@ void ggml_cuda_nemo_add_alloc_deps(ggml_cgraph * cgraph, ggml_backend_graph_opti
         for (int k = 0; k + 1 < f.n_out; ++k) {
             params->add_alloc_dep(params->user_data, f.out[k], last);
         }
-        if (f.kind == NEMO_KIND_MIX && f.mix.y[1] != nullptr) {
+        if (f.kind == NEMO_KIND_MIX && f.n_tokens >= 32 && no_memory) {
+            for (int k = 0; k < f.mix.n_inner; ++k) {
+                params->set_no_memory(params->user_data, f.mix.inner[k]);
+            }
+        } else if (f.kind == NEMO_KIND_MIX && f.mix.y[1] != nullptr) {
             // the kernel starts behind the sum if a matmul has taken it
             params->add_alloc_dep(params->user_data, cgraph->nodes[i], last);
         }
@@ -281,7 +287,8 @@ int ggml_cuda_try_fuse_nemo(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * 
     }
     for (int k = 0; k < f.n_out; ++k) {
         for (int j = 0; j < f.n_in; ++j) {
-            const bool in_place = f.kind == NEMO_KIND_RELU && f.in[j]->data == f.out[k]->data;
+            // the new streams can lie over the old ones, but not shifted
+            const bool in_place = (f.kind == NEMO_KIND_RELU || (f.kind == NEMO_KIND_MIX && f.in[j] == f.mix.streams && k == 0)) && f.in[j]->data == f.out[k]->data;
             if (!in_place && ggml_cuda_tensors_overlap(f.in[j], f.out[k])) {
                 return nemo_no(name, __LINE__);
             }
@@ -313,7 +320,8 @@ int ggml_cuda_try_fuse_nemo(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * 
         }
         for (int j = 0; j < f.n_in + f.n_out; ++j) {
             if (ggml_cuda_tensors_overlap(scratch[k], j < f.n_in ? f.in[j] : f.out[j - f.n_in])) {
-                return nemo_no(name, __LINE__);
+                q8[k] = nullptr; // the next matmul converts them
+                break;
             }
         }
     }

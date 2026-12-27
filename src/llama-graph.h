@@ -380,6 +380,21 @@ public:
     bool cont = false;
 };
 
+// the recurrent states of a hybrid memory for the later parts of an ubatch: they are in its cells, no pending token is left
+class llm_graph_input_rs_cont : public llm_graph_input_rs {
+public:
+    llm_graph_input_rs_cont(const llm_graph_input_rs & first) : llm_graph_input_rs(first) {
+        cont = true;
+    }
+    virtual ~llm_graph_input_rs_cont() = default;
+
+    void set_input(const llama_ubatch * ubatch) override;
+
+    bool can_reuse(const llm_graph_params & params) override;
+
+    std::vector<int32_t> data;
+};
+
 class llm_graph_input_cross_embd : public llm_graph_input_i {
 public:
     llm_graph_input_cross_embd(
@@ -1445,6 +1460,8 @@ struct llm_graph_context {
 
     llm_graph_input_attn_kv * build_attn_inp_kv() const;
 
+    // without q_cur: only writes K and V into the memory
+    // without k_cur and v_cur: they are in the memory already
     ggml_tensor * build_attn(
             llm_graph_input_attn_kv * inp,
             ggml_tensor * wo,
@@ -1582,6 +1599,9 @@ struct llm_graph_context {
                    bool   from_cache = true) const;
 
     llm_graph_input_rs * build_rs_inp() const;
+
+    // the same inputs for the later parts of the ubatch
+    llm_graph_input_rs * build_rs_inp_cont(const llm_graph_input_rs * first) const;
 
     // the returned states can be a view of the cache, so callers must follow 2 rules:
     // - expand every reader of the returned tensor before the store into s (the rwkv token shift gets this only from the expand order)

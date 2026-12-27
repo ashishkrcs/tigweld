@@ -149,13 +149,13 @@ ggml_tensor * llm_build_delta_net_base::build_conv_state_replay(
 
     const int64_t n_hist       = n_conv + cparams.n_rs_seq + 1;
     const int64_t n_seqs       = ubatch.n_seqs;
-    const int64_t n_seq_tokens = ubatch.n_seq_tokens;
+    const int64_t n_seq_tokens = x->ne[1]; // less than the ubatch has if it is computed in parts
 
     GGML_ASSERT(conv_states_all->ne[0] % (channels*n_hist) == 0);
     const int64_t n_blk = conv_states_all->ne[0] / (channels*n_hist);
 
     GGML_ASSERT(blk >= 0 && blk < n_blk);
-    GGML_ASSERT(x->ne[0] == channels && x->ne[1] == n_seq_tokens && x->ne[2] == n_seqs);
+    GGML_ASSERT(x->ne[0] == channels && x->ne[1] <= ubatch.n_seq_tokens && x->ne[2] == n_seqs);
     GGML_ASSERT(n_conv <= inp->n_conv);
 
     if (hist_rows == nullptr) {
@@ -184,7 +184,7 @@ ggml_tensor * llm_build_delta_net_base::build_conv_state_replay(
     cb(conv_input, "conv_input", il);
 
     // keep: the new tokens stay pending behind the committed window, else commit the last n_conv columns
-    const int64_t n_dst = rs_replay_keep(cparams, n_seq_tokens) ? n_conv + n_seq_tokens : n_conv;
+    const int64_t n_dst = rs_replay_keep(cparams, ubatch.n_seq_tokens) ? n_conv + n_seq_tokens : n_conv;
 
     ggml_tensor * tail = ggml_view_3d(ctx0, cols, channels, n_dst, n_seqs, cols->nb[1], cols->nb[2],
             (n_conv + n_seq_tokens - n_dst)*cols->nb[1]);
@@ -211,8 +211,7 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(
 
     const auto kv_head = mctx_cur->get_head();
 
-    const int64_t n_seqs       = ubatch.n_seqs;
-    const int64_t n_seq_tokens = ubatch.n_seq_tokens;
+    const int64_t n_seqs = ubatch.n_seqs;
 
     const int64_t S_k = k->ne[0];
     const int64_t H_k = k->ne[1];
@@ -226,7 +225,7 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(
     const int64_t n_tokens = v->ne[2];
     const int64_t n_pend   = (cparams.n_rs_seq + 1)*n_steps;
 
-    GGML_ASSERT(n_tokens == n_seq_tokens*n_steps);
+    GGML_ASSERT(n_tokens <= ubatch.n_seq_tokens*n_steps); // less if the ubatch is computed in parts
 
     // the pending inputs of the cells: k [S_k, H_k, n_pend], v [S_v, H_v, n_pend], gb [g0, H_v, 2*n_pend] (the gates,
     // then the betas). The views of the ubatch cells keep the strides of these 4D views, so that -sm tensor can split
@@ -248,13 +247,13 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(
     ggml_tensor * pv  = gather(spv,  cv);
     ggml_tensor * pgb = gather(spgb, cgb);
 
-    const bool keep = rs_replay_keep(cparams, n_seq_tokens);
+    const bool keep = rs_replay_keep(cparams, ubatch.n_seq_tokens);
 
     ggml_tensor * state_dst = ggml_view_2d(ctx0, ssm_states_all, hparams.n_embd_s(), n_seqs, ssm_states_all->nb[1], kv_head*row_size);
 
     // store the inputs of the new tokens as pending; only used when keep, a longer ubatch stores its first n_pend tokens
     const auto store_inputs = [&]() {
-        const int64_t n_st = std::min(n_seq_tokens*n_steps, n_pend);
+        const int64_t n_st = std::min(n_tokens, n_pend);
 
         const auto store = [&](ggml_tensor * x, ggml_tensor * c, int64_t t0) {
             ggml_tensor * x_st = ggml_view_4d(ctx0, x, x->ne[0], x->ne[1], n_st, n_seqs, x->nb[1], x->nb[2], x->nb[3], 0);
