@@ -2423,6 +2423,54 @@ static void test_lfm2_parser(const std::string & template_path, bool detailed_de
         .run();
 }
 
+// arguments of tools whose schema allows text and other types, the same for both Muse formats
+static void test_muse_union_args(peg_tester & tst) {
+    // an open quote in the last argument - the close tag still ends the value
+    tst.test(" to=set_union<|message|><atem:function_calls>\n"
+             "<atem:invoke name=\"set_union\">\n"
+             "<atem:parameter name=\"amount\">42</atem:parameter>\n"
+             "<atem:parameter name=\"value\">{\"a</atem:parameter>\n"
+             "</atem:invoke>\n"
+             "</atem:function_calls>")
+        .tools({ string_union_tool })
+        .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+        .expect_tool_calls({ { "set_union", R"({"amount": 42, "value": "{\"a"})", {} } })
+        .run();
+
+    // text that only looks like a number, or that a client cannot hold as one, stays text
+    const struct {
+        std::string type;
+        std::string text;
+        std::string json;
+    } amounts[] = {
+        { "integer", "42",                  "42"                      },
+        { "integer", "-7",                  "-7"                      },
+        { "integer", "007",                 "\"007\""                 },
+        { "integer", "1.5",                 "\"1.5\""                 },
+        { "integer", "12e4567",             "\"12e4567\""             },
+        { "integer", "1234567890123456789", "\"1234567890123456789\"" },
+        { "number",  "42",                  "42"                      },
+        { "number",  "-0.25",               "-0.25"                   },
+        { "number",  "1.2.3",               "\"1.2.3\""               },
+        { "number",  "-1234567890.12345",   "-1234567890.12345"       },
+        { "number",  "123456789012.123456", "\"123456789012.123456\"" },
+    };
+    for (const auto & amount : amounts) {
+        auto tool = string_union_tool;
+        string_replace_all(tool.parameters, "integer", amount.type);
+        tst.test(" to=set_union<|message|><atem:function_calls>\n"
+                 "<atem:invoke name=\"set_union\">\n"
+                 "<atem:parameter name=\"value\">{\"a\": 1}</atem:parameter>\n"
+                 "<atem:parameter name=\"amount\">" + amount.text + "</atem:parameter>\n"
+                 "</atem:invoke>\n"
+                 "</atem:function_calls>")
+            .tools({ tool })
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect_tool_calls({ { "set_union", R"({"value": {"a": 1}, "amount": )" + amount.json + "}", {} } })
+            .run();
+    }
+}
+
 static void test_template_output_peg_parsers(bool detailed_debug) {
     LOG_DBG("%s\n", __func__);
 
@@ -7918,6 +7966,8 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .expect_tool_calls({ { "set_union", R"({"value": "{not valid json", "amount": 42})", {} } })
             .run();
 
+        test_muse_union_args(tst);
+
         // Structured output, straight to the final answer
         tst.test(" to=user<|message|>" R"({"amount": 123.45, "date": "2025-12-03"})")
             .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
@@ -8077,6 +8127,8 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
             .expect_tool_calls({ { "set_union", R"({"value": "{not valid json", "amount": 42})", {} } })
             .run();
+
+        test_muse_union_args(tst);
 
         // Structured output, straight to the final answer
         tst.test(" to=user<|message|>" R"({"amount": 123.45, "date": "2025-12-03"})")

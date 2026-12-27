@@ -985,6 +985,12 @@ struct parser_executor {
 
     common_peg_parse_result operator()(const common_peg_atomic_parser & p) {
         auto result = arena.parse(p.child, ctx, start_pos);
+        if (!p.limit.empty() && !result.fail()) {
+            auto pos = ctx.input.find(p.limit, start_pos);
+            if (pos != std::string::npos && (result.need_more_input() || result.end > pos + p.limit.size())) {
+                return common_peg_parse_result(COMMON_PEG_PARSE_RESULT_FAIL, start_pos);
+            }
+        }
         if (result.need_more_input()) {
             // Clear nodes so they don't propagate up.
             result.nodes.clear();
@@ -1513,6 +1519,18 @@ common_peg_parser common_peg_parser_builder::json_number() {
         // This prevents premature commits of partial numbers (e.g. "3" when "3.14" is incoming).
         auto not_number_continuation = negate(chars("[0-9.eE+-]", 1, 1));
         return sequence({ optional(literal("-")), int_part, optional(frac), optional(exp), not_number_continuation });
+    });
+}
+
+common_peg_parser common_peg_parser_builder::json_plain_number(bool fraction) {
+    return rule(fraction ? "json-plain-number" : "json-plain-integer", [this, fraction]() {
+        auto number = optional(literal("-")) + (literal("0") | (chars("[1-9]", 1, 1) + chars("[0-9]", 0, 14)));
+        if (fraction) {
+            // 15 digits and the point at most
+            auto too_long = optional(literal("-")) + chars("[0-9.]", 17, 17);
+            number = negate(too_long) + number + optional(literal(".") + chars("[0-9]", 1, 14));
+        }
+        return number + negate(chars("[0-9.eE+-]", 1, 1));
     });
 }
 
