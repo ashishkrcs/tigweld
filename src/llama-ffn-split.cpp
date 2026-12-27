@@ -1091,18 +1091,41 @@ void llama_ffn_split::use(uint32_t n_used, bool shrink) {
     }
 }
 
-void llama_ffn_split::use_tail(const ggml_gallocr_graph_range * range, bool small, bool dirty, const std::function<void()> & sync) {
+bool llama_ffn_split::use_tail(const ggml_gallocr_graph_range * range, int64_t n_tokens, bool dirty, const std::function<void()> & sync) {
     if (range == nullptr) {
         tail_dirty = true;
-        return;
+        return true;
     }
+    const bool small = n_tokens > 0 && n_tokens <= MAX_CPU_TOKENS;
     tail_dirty = tail_dirty || dirty;
-    // the first graphs can have a smaller buffer
-    if (tail_size > 0 && (tail_base != nullptr || (small && range->size >= range->used + tail_size + 128))) {
-        place_tail(*range, small);
+    if (tail_base != nullptr) {
+        place_tail(*range);
+    } else if (tail_size > 0 && small && (range->size >= range->used + tail_size + 128 || ++n_tail_wait > 64)) {
+        // the first graphs can have a smaller buffer
+        limit_tail(*range, n_tokens);
+        place_tail(*range);
+    }
+    if (tail_base != nullptr && (char *) range->base + range->used > tail_base) {
+        if (small) {
+            LLAMA_LOG_ERROR("%s: a batch of %d tokens needs %.1f of the %.1f MiB of the compute buffer, the FFN weights need %.1f MiB\n", __func__,
+                    (int) n_tokens, range->used/1024.0/1024.0, range->size/1024.0/1024.0, tail_size/1024.0/1024.0);
+            this->sync();
+            for (int il = 0; il < (int) layers.size(); ++il) {
+                if (layers[il].n_extra > 0 && in_tail(layers[il])) {
+                    set_extra(il, 0);
+                }
+            }
+            limit_tail(*range, n_tokens);
+            for (const region & t : tail) {
+                t.tensor->buffer = nullptr;
+            }
+            tail_base = nullptr;
+            return false;
+        }
+        tail_dirty = true;
     }
     if (!small || !tail_dirty) {
-        return;
+        return true;
     }
     const int64_t t_start = ggml_time_us();
     sync();
@@ -1114,40 +1137,63 @@ void llama_ffn_split::use_tail(const ggml_gallocr_graph_range * range, bool smal
     }
     tail_dirty = false;
     LLAMA_LOG_DEBUG("%s: load %d of the weights in the memory of the large batches: %.1f ms\n", __func__, (int) ++n_tail_load, (ggml_time_us() - t_start)/1e3);
+    return true;
 }
 
-void llama_ffn_split::place_tail(const ggml_gallocr_graph_range & range, bool small) {
-    const size_t start = (range.size - std::min(range.size, tail_size))/128*128;
-    char * base = (char *) range.base + start;
-    if (base != tail_base || range.gen != tail_gen) {
-        size_t offs = 0;
-        for (const region & t : tail) {
-            t.tensor->buffer = range.buffer;
-            t.tensor->data   = base + offs;
-            offs += ggml_nbytes(t.tensor);
+bool llama_ffn_split::in_tail(const layer & l) const {
+    return std::any_of(tail.begin(), tail.end(), [&](const region & t) { return t.tensor == l.reg.tensor; });
+}
+
+// the results of a small graph are in front of the weights: keep room for the largest one, this one can have fewer tokens
+void llama_ffn_split::limit_tail(const ggml_gallocr_graph_range & range, int64_t n_tokens) {
+    int64_t n_extra = 0;
+    for (const layer & l : layers) {
+        if (in_tail(l)) {
+            n_extra = std::max(n_extra, l.max_extra);
         }
-        for (layer & l : layers) {
-            const bool in_tail = std::any_of(tail.begin(), tail.end(), [&](const region & t) { return t.tensor == l.reg.tensor; });
-            if (l.n_extra > 0 && in_tail) {
-                size_t pos = l.start;
-                for (ggml_tensor * t : { l.extra.gate, l.extra.up, l.extra.down }) {
-                    t->buffer = range.buffer;
-                    t->data   = (char *) l.reg.tensor->data + pos;
-                    pos += GGML_PAD(ggml_nbytes(t), 128);
-                }
+    }
+    // this graph does not have the neurons in the tail yet: gate, up and their product
+    const size_t need = (range.used/n_tokens + 3*sizeof(float)*n_extra)*MAX_CPU_TOKENS + 1024*1024;
+    const size_t left = range.size - std::min(range.size, need);
+    if (tail_size <= left) {
+        return;
+    }
+    LLAMA_LOG_WARN("%s: %.1f of the %.1f MiB of the compute buffer are for batches of up to %d tokens, so only %.1f of %.1f MiB are for FFN weights\n", __func__,
+            need/1024.0/1024.0, range.size/1024.0/1024.0, (int) MAX_CPU_TOKENS, left/1024.0/1024.0, tail_size/1024.0/1024.0);
+    for (const region & t : tail) {
+        const size_t size = ggml_nbytes(t.tensor);
+        const size_t cut  = tail_size > left ? std::min(size, GGML_PAD(tail_size - left, 4096)) : 0;
+        t.tensor->ne[0] = size - cut;
+        t.tensor->nb[1] = t.tensor->nb[2] = t.tensor->nb[3] = size - cut;
+        tail_size -= cut;
+    }
+}
+
+void llama_ffn_split::place_tail(const ggml_gallocr_graph_range & range) {
+    char * base = (char *) range.base + (range.size - std::min(range.size, tail_size))/128*128;
+    if (base == tail_base && range.gen == tail_gen) {
+        return;
+    }
+    size_t offs = 0;
+    for (const region & t : tail) {
+        t.tensor->buffer = range.buffer;
+        t.tensor->data   = base + offs;
+        offs += ggml_nbytes(t.tensor);
+    }
+    for (layer & l : layers) {
+        if (l.n_extra > 0 && in_tail(l)) {
+            size_t pos = l.start;
+            for (ggml_tensor * t : { l.extra.gate, l.extra.up, l.extra.down }) {
+                t->buffer = range.buffer;
+                t->data   = (char *) l.reg.tensor->data + pos;
+                pos += GGML_PAD(ggml_nbytes(t), 128);
             }
         }
-        LLAMA_LOG_INFO("%s: %.0f of the %.0f MiB of the compute buffer are for FFN weights\n", __func__, tail_size/1024.0/1024.0, range.size/1024.0/1024.0);
-        tail_base  = base;
-        tail_gen   = range.gen;
-        tail_dirty = true;
     }
-    if (range.used > start) {
-        if (small) {
-            GGML_ABORT("TIGWELD_FFN_TAIL_MIB is too large: a small batch needs %zu of the %zu bytes of the compute buffer", range.used, range.size);
-        }
-        tail_dirty = true;
-    }
+    LLAMA_LOG_INFO("%s: %.0f of the %.0f MiB of the compute buffer are for FFN weights\n", __func__, tail_size/1024.0/1024.0, range.size/1024.0/1024.0);
+    tail_base  = base;
+    tail_gen   = range.gen;
+    tail_dirty = true;
 }
 
 void llama_ffn_split::detach() {
