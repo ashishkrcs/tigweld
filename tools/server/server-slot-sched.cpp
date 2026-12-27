@@ -694,7 +694,12 @@ server_prompt_cache_disk::entry_list::iterator server_prompt_cache_disk::find(co
 
 bool server_prompt_cache_disk::has_better(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max, float f_keep_min) {
     wait();
-    return find(tokens, n_prefix_min, n_tokens_max, f_keep_min) != entries.end();
+    const auto it = find(tokens, n_prefix_min, n_tokens_max, f_keep_min);
+    if (it == entries.end()) {
+        return false;
+    }
+    touch(it, fs::file_time_type::clock::now()); // the save of the current prompt must not remove this file to make room
+    return true;
 }
 
 bool server_prompt_cache_disk::load(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max, server_prompt_cache_state & state, float f_keep_min,

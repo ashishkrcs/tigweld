@@ -449,6 +449,28 @@ def test_chats_with_the_same_start_do_not_fit(monkeypatch, tmp_path):
         assert timings["cache_n"] >= len(prompt)
 
 
+# no chat fits into the RAM, and the files have room for three chats. The save of the open chat must not remove the file that is needed next
+def test_needed_file_is_not_removed_to_make_room(monkeypatch, tmp_path):
+    monkeypatch.setenv("TIGWELD_KV_RAM_MIN_MIB", "100000000")
+    server.cache_disk = str(tmp_path)
+    server.cache_disk_max_size = 2
+    server.cache_disk_min_tokens = 100
+    server.start()
+
+    chats = [rand_tokens(i, 950) for i in range(4)]
+    for prompt in chats:
+        process_prompt(prompt)
+    sizes = [f.stat().st_size for f in tmp_path.glob("*.cache")]
+    assert len(sizes) == 3 and sum(sizes) <= 2 * 1024 * 1024 < sum(sizes) + min(sizes)
+
+    # the oldest one
+    timings = process_prompt(chats[0] + [7, 8, 9])
+    assert timings["cache_n"] >= len(chats[0])
+    # its place came from the next one
+    timings = process_prompt(chats[1] + [7, 8, 9])
+    assert timings["cache_n"] == 0
+
+
 # the checkpoints inside of a batch are at the same tokens as the ones that end a batch, and hold the same state
 def test_late_checkpoints(monkeypatch):
     system = {"role": "system", "content": words(1, 900)}
