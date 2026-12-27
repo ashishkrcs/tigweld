@@ -53,7 +53,9 @@ static size_t fattn_lists_max_copy() {
 static size_t fattn_lists_copy_size(const ggml_tensor * dst) {
     const ggml_tensor * K = dst->src[1];
     const ggml_tensor * V = dst->src[2];
-    return K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q8_0 && K->ne[2] == 1 && V->ne[2] == 1 ? 2*K->ne[1]*FATTN_LISTS_D*sizeof(half) : 0;
+    // the rows of a short batch are not read often enough
+    const bool copy = K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q8_0 && K->ne[2] == 1 && V->ne[2] == 1 && dst->src[0]->ne[1] >= 64;
+    return copy ? 2*K->ne[1]*FATTN_LISTS_D*sizeof(half) : 0;
 }
 
 size_t ggml_cuda_flash_attn_ext_lists_get_alloc_size(const ggml_tensor * dst) {
@@ -76,9 +78,130 @@ __global__ void fattn_lists_q8_0_to_halves(const char * GGML_CUDA_RESTRICT x, ha
     }
 }
 
-// a block has a token and ncols of its heads
+// More rows than fit: only the rows in the lists of the batch are converted, and these lists get the places of the copies.
+// 1. fattn_lists_mark: a flag for each row that is in a list
+// 2. fattn_lists_count, fattn_lists_place: the last row gets the first place, because most lists have the last rows
+// 3. fattn_lists_convert: the rows of K and V in the order of their places
+// 4. fattn_lists_move: the lists of the places. The tokens that need a row without a place read the Q8_0 rows
+
+static constexpr int FATTN_LISTS_THREADS = 256;
+static constexpr int FATTN_LISTS_FLAGS   = 64; // of a thread
+
+static __global__ void fattn_lists_mark(const int32_t * lists, const int32_t * counts, uint8_t * used, const int32_t n_top) {
+    const int32_t * list = lists + (int64_t) blockIdx.x*n_top;
+    const int32_t   n    = counts[blockIdx.x];
+    for (int32_t i = threadIdx.x; i < n; i += blockDim.x) {
+        used[list[i]] = 1;
+    }
+}
+
+// the flags of a thread, its first row is a multiple of FATTN_LISTS_FLAGS
+static __device__ __forceinline__ int fattn_lists_n_used(const uint8_t * used, const int row0) {
+    int n = 0;
+    for (int i = 0; i < FATTN_LISTS_FLAGS/8; ++i) {
+        n += __popcll(((const unsigned long long *) (used + row0))[i]);
+    }
+    return n;
+}
+
+// n_blocks blocks have all the flags, the first one has the last rows
+static __device__ __forceinline__ int fattn_lists_first_row(const int n_blocks) {
+    return ((n_blocks - blockIdx.x)*FATTN_LISTS_THREADS - 1 - threadIdx.x)*FATTN_LISTS_FLAGS;
+}
+
+static __global__ void fattn_lists_count(const uint8_t * used, int32_t * sums, const int32_t n_blocks) {
+    __shared__ int warp_sums[FATTN_LISTS_THREADS/WARP_SIZE];
+    int n = fattn_lists_n_used(used, fattn_lists_first_row(n_blocks));
+    for (int o = WARP_SIZE/2; o > 0; o /= 2) {
+        n += __shfl_xor_sync(0xffffffff, n, o);
+    }
+    if (threadIdx.x % WARP_SIZE == 0) {
+        warp_sums[threadIdx.x/WARP_SIZE] = n;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        for (int w = 1; w < FATTN_LISTS_THREADS/WARP_SIZE; ++w) {
+            n += warp_sums[w];
+        }
+        sums[blockIdx.x] = n;
+    }
+}
+
+static __global__ void fattn_lists_place(const uint8_t * used, const int32_t * sums, int32_t * place, int32_t * rows, const int32_t n_blocks, const int32_t n_place) {
+    __shared__ int warp_sums[FATTN_LISTS_THREADS/WARP_SIZE];
+    const int lane = threadIdx.x % WARP_SIZE;
+    const int warp = threadIdx.x/WARP_SIZE;
+    const int row0 = fattn_lists_first_row(n_blocks);
+
+    const int n   = fattn_lists_n_used(used, row0);
+    int       sum = n;
+    for (int o = 1; o < WARP_SIZE; o *= 2) {
+        const int x = __shfl_up_sync(0xffffffff, sum, o);
+        sum += lane >= o ? x : 0;
+    }
+    if (lane == WARP_SIZE - 1) {
+        warp_sums[warp] = sum;
+    }
+    __syncthreads();
+    int at = sum - n;
+    for (int w = 0; w < warp; ++w) {
+        at += warp_sums[w];
+    }
+    for (int b = 0; b < (int) blockIdx.x; ++b) {
+        at += sums[b];
+    }
+    for (int i = FATTN_LISTS_FLAGS - 1; i >= 0; --i) {
+        if (used[row0 + i]) {
+            if (at < n_place) {
+                rows[at] = row0 + i;
+            }
+            place[row0 + i] = at < n_place ? at : -1;
+            at++;
+        }
+    }
+}
+
+template <int D>
+static __global__ void fattn_lists_convert(const char * GGML_CUDA_RESTRICT K, const char * GGML_CUDA_RESTRICT V, half * GGML_CUDA_RESTRICT K_new, half * GGML_CUDA_RESTRICT V_new,
+        const int32_t * GGML_CUDA_RESTRICT rows, const int32_t * GGML_CUDA_RESTRICT sums, const int64_t stride_K, const int64_t stride_V, const int32_t n_blocks, const int32_t n_place) {
+    constexpr int ne = 8;
+    int n = 0;
+    for (int b = 0; b < n_blocks; ++b) {
+        n += sums[b];
+    }
+    const int last = min(min(n, n_place), (int) (blockIdx.x + 1)*FATTN_LISTS_COPY_ROWS);
+    const int i0   = threadIdx.x*ne;
+    for (int p = blockIdx.x*FATTN_LISTS_COPY_ROWS + threadIdx.y; p < last; p += blockDim.y) {
+        __align__(16) half tmp[ne];
+        q8_0_to_halves<half, ne>(K + rows[p]*stride_K, tmp, i0);
+        ggml_cuda_memcpy_1<sizeof(tmp)>(K_new + (int64_t) p*D + i0, tmp);
+        q8_0_to_halves<half, ne>(V + rows[p]*stride_V, tmp, i0);
+        ggml_cuda_memcpy_1<sizeof(tmp)>(V_new + (int64_t) p*D + i0, tmp);
+    }
+}
+
+// skip[token]: it has a row without a place, skip[n_tokens + token]: it has none
+static __global__ void fattn_lists_move(const int32_t * lists, const int32_t * counts, const int32_t * place, int32_t * lists_new, int32_t * counts_new, int32_t * skip, const int32_t n_top, const int32_t n_tokens) {
+    const int32_t * list     = lists     + (int64_t) blockIdx.x*n_top;
+    int32_t       * list_new = lists_new + (int64_t) blockIdx.x*n_top;
+    const int32_t   n        = counts[blockIdx.x];
+    int             miss     = 0;
+    for (int32_t i = threadIdx.x; i < n_top; i += blockDim.x) {
+        const int32_t p = i < n ? place[list[i]] : -1;
+        list_new[i] = p;
+        miss |= i < n && p < 0;
+    }
+    miss = __syncthreads_or(miss);
+    if (threadIdx.x == 0) {
+        counts_new[blockIdx.x]      = n;
+        skip[blockIdx.x]            = miss != 0;
+        skip[n_tokens + blockIdx.x] = miss == 0;
+    }
+}
+
+// a block has a token and ncols of its heads. skip: the tokens with a value other than 0 are left out
 template <int ncols, ggml_type type_K, ggml_type type_V>
-static void fattn_lists_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const void * K_data, const size_t nbk1, const void * V_data, const size_t nbv1) {
+static void fattn_lists_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const void * K_data, const size_t nbk1, const void * V_data, const size_t nbv1, const int32_t * lists_data, const int32_t * skip) {
     constexpr int D = FATTN_LISTS_D;
     using T_K = decltype(ggml_cuda_fattn_kv_dtype<type_K>());
     using T_V = decltype(ggml_cuda_fattn_kv_dtype<type_V>());
@@ -125,7 +248,7 @@ static void fattn_lists_launch(ggml_backend_cuda_context & ctx, ggml_tensor * ds
     const int     iter_k  = (n_kv_max + nbatch_fa - 1)/nbatch_fa;
     const int     nsm     = ggml_cuda_info().devices[ctx.device].nsm;
     int n_split = 1; // blocks per tile
-    if (2*n_tiles <= nsm) {
+    if (2*n_tiles <= nsm && skip == nullptr) {
         const int most = (iter_k + (int) (nsm/n_tiles) - 1)/(int) (nsm/n_tiles); // steps of a block
         n_split = (iter_k + most - 1)/most;
     }
@@ -137,7 +260,7 @@ static void fattn_lists_launch(ggml_backend_cuda_context & ctx, ggml_tensor * ds
     const dim3 grid(n_tiles*n_split, 1, 1);
     ggml_cuda_kernel_launch(kernel, ggml_cuda_kernel_launch_params(grid, dim3(WARP_SIZE, nwarps, 1), size_shared, ctx.stream()),
         (const float2 *) Q->data, (const char *) K_data, (const char *) V_data, (const half *) visible.get(), (const float *) nullptr,
-        (const int *) lists->data, (const int *) nullptr, (float *) dst->data, meta.get(),
+        (const int *) lists_data, (const int *) skip, (float *) dst->data, meta.get(),
         scale, 0.0f, 1.0f, 1.0f, n_head_log2, 0.0f,
         (int32_t) Q->ne[0], init_fastdiv_values(Q->ne[1]), (int32_t) Q->ne[2], (int32_t) 1,
         (int32_t) (Q->nb[1]/sizeof(float2)), (int32_t) (Q->nb[2]/sizeof(float2)), (int32_t) (Q->nb[3]/sizeof(float2)),
@@ -156,12 +279,74 @@ static void fattn_lists_launch(ggml_backend_cuda_context & ctx, ggml_tensor * ds
 }
 
 template <ggml_type type_K, ggml_type type_V>
-static void fattn_lists_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const void * K, const size_t nbk1, const void * V, const size_t nbv1) {
+static void fattn_lists_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const void * K, const size_t nbk1, const void * V, const size_t nbv1, const int32_t * lists = nullptr, const int32_t * skip = nullptr) {
+    lists = lists ? lists : (const int32_t *) dst->src[3]->data;
     if (dst->src[0]->ne[2] % (16*dst->src[1]->ne[2]) == 0) {
-        fattn_lists_launch<16, type_K, type_V>(ctx, dst, K, nbk1, V, nbv1);
+        fattn_lists_launch<16, type_K, type_V>(ctx, dst, K, nbk1, V, nbv1, lists, skip);
     } else {
-        fattn_lists_launch<8, type_K, type_V>(ctx, dst, K, nbk1, V, nbv1);
+        fattn_lists_launch<8, type_K, type_V>(ctx, dst, K, nbk1, V, nbv1, lists, skip);
     }
+}
+
+// TIGWELD_LISTS_ROWS=<n>: a batch of at least n tokens gets a copy of only the rows in its lists if all the rows do not fit, 0: never
+static int64_t fattn_lists_min_tokens() {
+    static const int64_t n = getenv("TIGWELD_LISTS_ROWS") ? atoll(getenv("TIGWELD_LISTS_ROWS")) : 256;
+    return n;
+}
+
+// true if the attention is done
+static bool fattn_lists_some_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    constexpr int D = FATTN_LISTS_D;
+    const ggml_tensor * K     = dst->src[1];
+    const ggml_tensor * V     = dst->src[2];
+    const ggml_tensor * lists = dst->src[3];
+
+    const int64_t n_tokens = dst->src[0]->ne[1];
+    const int64_t n_rows   = K->ne[1];
+    const int64_t n_top    = ggml_get_op_params_i32(dst, 4);
+    if (fattn_lists_min_tokens() <= 0 || n_tokens < fattn_lists_min_tokens()) {
+        return false;
+    }
+
+    const int64_t n_flags  = FATTN_LISTS_THREADS*FATTN_LISTS_FLAGS;
+    const int32_t n_blocks = (n_rows + n_flags - 1)/n_flags;
+    const size_t  size     = fattn_lists_max_copy();
+    const size_t  fixed    = n_blocks*(n_flags*(1 + sizeof(int32_t)) + sizeof(int32_t)) + n_tokens*(n_top + 3)*sizeof(int32_t) + 1024;
+    const int64_t n_place  = size > fixed ? (int64_t) ((size - fixed)/(2*D*sizeof(half) + sizeof(int32_t)))/FATTN_LISTS_COPY_ROWS*FATTN_LISTS_COPY_ROWS : 0;
+    if (n_place < 8*n_top) {
+        return false;
+    }
+
+    half    * K_new      = (half *) GGML_PAD((uintptr_t) dst->data + ggml_nbytes(dst), 128);
+    half    * V_new      = K_new + n_place*D;
+    uint8_t * used       = (uint8_t *) (V_new + n_place*D);
+    int32_t * place      = (int32_t *) (used + n_blocks*n_flags);
+    int32_t * sums       = place + n_blocks*n_flags;
+    int32_t * rows       = sums + n_blocks;
+    int32_t * lists_new  = rows + n_place;
+    int32_t * counts_new = lists_new + n_tokens*n_top;
+    int32_t * skip       = counts_new + n_tokens;
+    GGML_ASSERT((char *) (skip + 2*n_tokens) <= (char *) K_new + size);
+
+    const int32_t * lists_d  = (const int32_t *) lists->data;
+    const int32_t * counts_d = lists_d + n_tokens*n_top;
+
+    CUDA_CHECK(cudaMemsetAsync(used, 0, n_blocks*n_flags, ctx.stream()));
+    fattn_lists_mark<<<n_tokens, FATTN_LISTS_THREADS, 0, ctx.stream()>>>(lists_d, counts_d, used, n_top);
+    CUDA_CHECK(cudaGetLastError());
+    fattn_lists_count<<<n_blocks, FATTN_LISTS_THREADS, 0, ctx.stream()>>>(used, sums, n_blocks);
+    CUDA_CHECK(cudaGetLastError());
+    fattn_lists_place<<<n_blocks, FATTN_LISTS_THREADS, 0, ctx.stream()>>>(used, sums, place, rows, n_blocks, n_place);
+    CUDA_CHECK(cudaGetLastError());
+    fattn_lists_convert<D><<<n_place/FATTN_LISTS_COPY_ROWS, dim3(D/8, 8, 1), 0, ctx.stream()>>>(
+        (const char *) K->data, (const char *) V->data, K_new, V_new, rows, sums, K->nb[1], V->nb[1], n_blocks, n_place);
+    CUDA_CHECK(cudaGetLastError());
+    fattn_lists_move<<<n_tokens, FATTN_LISTS_THREADS, 0, ctx.stream()>>>(lists_d, counts_d, place, lists_new, counts_new, skip, n_top, n_tokens);
+    CUDA_CHECK(cudaGetLastError());
+
+    fattn_lists_launch<GGML_TYPE_F16,  GGML_TYPE_F16> (ctx, dst, K_new, D*sizeof(half), V_new, D*sizeof(half), lists_new, skip);
+    fattn_lists_launch<GGML_TYPE_Q8_0, GGML_TYPE_Q8_0>(ctx, dst, K->data, K->nb[1], V->data, V->nb[1], lists_d, skip + n_tokens);
+    return true;
 }
 
 void ggml_cuda_flash_attn_ext_lists(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
@@ -174,8 +359,10 @@ void ggml_cuda_flash_attn_ext_lists(ggml_backend_cuda_context & ctx, ggml_tensor
             break;
         case GGML_TYPE_Q8_0: {
             const size_t size = fattn_lists_copy_size(dst);
-            // the rows of a short batch are not read often enough
-            if (size == 0 || size > fattn_lists_max_copy() || dst->src[0]->ne[1] < 64) {
+            if (size > fattn_lists_max_copy() && fattn_lists_some_rows(ctx, dst)) {
+                break;
+            }
+            if (size == 0 || size > fattn_lists_max_copy()) {
                 fattn_lists_launch<GGML_TYPE_Q8_0, GGML_TYPE_Q8_0>(ctx, dst, K->data, K->nb[1], V->data, V->nb[1]);
                 break;
             }

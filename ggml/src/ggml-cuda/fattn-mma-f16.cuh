@@ -2398,7 +2398,7 @@ static __global__ void flash_attn_ext_f16(
     const T_V    * GGML_CUDA_RESTRICT V              = (const T_V *) V_ptr;
     const half   * GGML_CUDA_RESTRICT mask           = mask_ptr;
     const float  * GGML_CUDA_RESTRICT sinks          = sinks_ptr;
-    // sparse: one index list per (sequence, query tile), the live count of each list follows the lists
+    // sparse: one index list per (sequence, query tile), the live count of each list follows the lists. KV_rows_ptr: the tiles with a value are skipped
     const int  * GGML_CUDA_RESTRICT sparse_indices = use_sparse ? KV_max_ptr : nullptr;
     const int  * GGML_CUDA_RESTRICT KV_max         = KV_max_ptr;
     float      * GGML_CUDA_RESTRICT dst            = dst_ptr;
@@ -2556,7 +2556,9 @@ static __global__ void flash_attn_ext_f16(
         const int kb0_max = rotate ? get_kb0_max(mask_h, sequence, jt) : iter_k;
         const int kb0_rot = rotate ? (kbc - kbc_tile) % iter_k : kb0_start;
         constexpr bool is_fixup = false; // All but (potentially) the last iterations write their data to dst rather than the fixup buffer.
-        if (kb0_start == 0) {
+        if (use_sparse && KV_rows_ptr && KV_rows_ptr[(sequence % ne33)*iter_j + jt] != 0) {
+            // another launch computes this tile
+        } else if (kb0_start == 0) {
             constexpr bool needs_fixup = false; // CUDA block is working on an entire tile.
             flash_attn_ext_f16_process_tile<DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, bias_indexed, V_is_K_view, use_sparse, needs_fixup, is_fixup, T_K, T_V>
                 (Q_f2, K_h2, V_h2, mask_h, indices, sinks_f, dstk, dst_meta, scale, slope, logit_softcap,
