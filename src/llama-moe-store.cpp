@@ -595,6 +595,9 @@ struct llama_moe_store::impl {
         LLAMA_LOG_WARN("%s: only for Linux\n", __func__);
         return false;
     }
+
+    void compare(const layer &, int32_t, const uint8_t *, const uint8_t *, std::vector<int32_t> &, std::vector<int32_t> &) const {}
+    void check_back() const {}
 #endif
 
     void add_parts(const part & p, int32_t n) {

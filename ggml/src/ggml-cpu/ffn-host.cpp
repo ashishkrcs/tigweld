@@ -19,7 +19,9 @@
 #include <vector>
 
 #if defined(__linux__)
+#if defined(__x86_64__)
 #include <cpuid.h>
+#endif
 #include <pthread.h>
 #include <sched.h>
 #include <sys/mman.h>
