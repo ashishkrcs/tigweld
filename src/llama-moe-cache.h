@@ -9,6 +9,7 @@
 
 struct llama_model;
 struct llama_moe_store;
+struct llama_moe_uses;
 struct llm_graph_context;
 struct llama_test_moe_cache_borrow_info;
 
@@ -205,6 +206,9 @@ public:
 
     // memory of the device that has no data until the next graph, nullptr if there is none. No graph may be running
     void * lend(ggml_backend_dev_t dev, size_t & size);
+
+    // see llama_get_moe_uses
+    bool get_uses(llama_moe_uses & uses) const;
 
     // the compute buffer for a graph of n_tokens tokens that is about to run, nullptr before the buffer can be allocated again
     // draft: the graph runs on the queue of the draft context

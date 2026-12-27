@@ -292,6 +292,17 @@ LLAMA_API void llama_release_spare_memory();
 // no context may compute at the same time
 LLAMA_API void * llama_lend_device_memory(ggml_backend_dev_t dev, size_t * size);
 
+// the routed experts that the batches of up to 8 tokens have used since the start
+struct llama_moe_uses {
+    int64_t n_device; // on the device
+    int64_t n_host;   // computed by the CPU
+    int64_t n_late;   // of these, not in host memory when their turn came
+    int64_t t_late;   // us from the start of the ops with late experts to the last of them
+};
+
+// false if the experts do not come from a store (see TIGWELD_MOE_STORE_MIB)
+LLAMA_API bool llama_get_moe_uses(const struct llama_context * ctx, struct llama_moe_uses * uses);
+
 // TIGWELD_DEVICE_TOP_K=n: small batches get their largest logits from the device, the full logits stay there until llama_get_logits*() asks for them
 struct llama_token_logit {
     llama_token id;

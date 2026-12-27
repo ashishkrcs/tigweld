@@ -105,6 +105,8 @@ struct llama_context {
     void   moe_cache_release_spare();
     void * moe_cache_lend(ggml_backend_dev_t dev, size_t & size);
 
+    bool moe_cache_uses(struct llama_moe_uses & uses) const;
+
     float * get_embeddings();
     float * get_embeddings_ith(int32_t i);
     float * get_embeddings_seq(llama_seq_id seq_id);

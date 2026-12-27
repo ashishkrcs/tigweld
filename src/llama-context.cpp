@@ -1222,6 +1222,10 @@ void * llama_context::moe_cache_lend(ggml_backend_dev_t dev, size_t & size) {
     return moe_cache->lend(dev, size);
 }
 
+bool llama_context::moe_cache_uses(llama_moe_uses & uses) const {
+    return moe_cache && moe_cache->get_uses(uses);
+}
+
 void llama_context::moe_cache_elastic_drop() {
     if (auto * cache = moe_cache_elastic()) {
         cache->elastic_compute(nullptr, 0, sched_child);
@@ -4511,6 +4515,10 @@ ggml_status llama_context::graph_compute(
 
     llama_moe_store * store = moe_store_graph();
     if (store != nullptr) {
+        if (store->waits_for_device()) {
+            ggml_backend_sched_synchronize(sched);
+            store->graph_end(true);
+        }
         store->graph_begin();
     }
 
@@ -6350,6 +6358,10 @@ float * llama_get_sampled_probs_ith(llama_context * ctx, int32_t i) {
     ctx->synchronize();
 
     return ctx->get_sampled_probs_ith(i);
+}
+
+bool llama_get_moe_uses(const llama_context * ctx, llama_moe_uses * uses) {
+    return ctx->moe_cache_uses(*uses);
 }
 
 void llama_prefetch_tokens(llama_context * ctx, const llama_token * tokens, int32_t n_prev, int32_t n_tokens) {

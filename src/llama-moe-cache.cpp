@@ -7257,6 +7257,16 @@ void * llama_moe_cache::lend(ggml_backend_dev_t dev, size_t & size) {
     return pimpl->lend(dev, size);
 }
 
+bool llama_moe_cache::get_uses(llama_moe_uses & uses) const {
+    if (pimpl->store == nullptr) {
+        return false;
+    }
+    uses.n_device = pimpl->stats_small.hits;
+    uses.n_host   = pimpl->stats_small.cpu;
+    pimpl->store->get_late(uses.n_late, uses.t_late);
+    return true;
+}
+
 void llama_moe_cache::elastic_use(const void * owner, uint32_t n_rows, bool shrink) {
     pimpl->elastic_use(owner, n_rows, shrink);
 }

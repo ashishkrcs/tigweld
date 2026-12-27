@@ -173,6 +173,7 @@ struct llama_moe_store::impl {
     size_t      size_chunk = 0;
     size_t      keep       = 0;
     int32_t     max_twice  = 256;
+    bool        down_first = false;
     bool        lock_mem   = false;
     bool      (*pin)  (void * mem, size_t size) = nullptr;
     void      (*unpin)(void * mem)              = nullptr;
@@ -382,6 +383,7 @@ struct llama_moe_store::impl {
         size_chunk = (size_t) std::max<int64_t>(16, env_int("TIGWELD_MOE_STORE_CHUNK_MIB", 256))*1024*1024;
         keep       = (size_t) std::max<int64_t>(0, env_int("TIGWELD_MOE_STORE_KEEP_MIB", 0))*1024*1024;
         max_twice  = (int32_t) std::max<int64_t>(0, env_int("TIGWELD_MOE_STORE_TWICE", 256));
+        down_first = env_int("TIGWELD_MOE_STORE_DOWN_FIRST", 0) != 0;
         if (const char * env = getenv("TIGWELD_MOE_STORE_LOG")) {
             path_log = env;
         }
@@ -986,6 +988,12 @@ struct llama_moe_store::impl {
         cv_graph.notify_all();
     }
 
+    // the last graph has ended, but nobody has told that the device is done
+    bool waits_for_device() {
+        std::lock_guard<std::mutex> lock(mtx);
+        return want_idle && n_graphs == 0 && !idle;
+    }
+
     void graph_begin() {
         std::unique_lock<std::mutex> lock(mtx);
         cv_graph.wait(lock, [this] { return !want_idle || quit; });
@@ -1228,8 +1236,13 @@ struct llama_moe_store::impl {
     void load(int32_t il, int32_t e) {
         const layer & l = layers[il];
         take_place(il, e, l.up.n_parts + l.down.n_parts);
-        add_parts({ il, e, PART_UP,   0, nullptr }, l.up.n_parts);
-        add_parts({ il, e, PART_DOWN, 0, nullptr }, l.down.n_parts);
+        if (down_first) {
+            add_parts({ il, e, PART_DOWN, 0, nullptr }, l.down.n_parts);
+        }
+        add_parts({ il, e, PART_UP, 0, nullptr }, l.up.n_parts);
+        if (!down_first) {
+            add_parts({ il, e, PART_DOWN, 0, nullptr }, l.down.n_parts);
+        }
     }
 
     // starts the next read of a queue
@@ -1320,6 +1333,14 @@ struct llama_moe_store::impl {
             if (x.state == ON_DISK && batch_done != nullptr && !it->copy->stays && make_room(it->l, it->e, false)) {
                 load(it->l, it->e); // it is used more than others that are here
                 return true;
+            }
+            if (x.state == WANTED && !x.urgent) {
+                // its queue can be long, and the device does not wait for ever
+                if (make_room(it->l, it->e, false)) {
+                    load(it->l, it->e);
+                    return true;
+                }
+                x.state = ON_DISK;
             }
             if (x.state == WANTED || x.state == LOADING) {
                 ++it;
@@ -1726,12 +1747,22 @@ void llama_moe_store::trace(int32_t type, const int32_t * tokens, size_t n) cons
     }
 }
 
+bool llama_moe_store::waits_for_device() const {
+    return pimpl->waits_for_device();
+}
+
 void llama_moe_store::graph_begin() {
     pimpl->graph_begin();
 }
 
 bool llama_moe_store::graph_end(bool done) {
     return pimpl->graph_end(done);
+}
+
+void llama_moe_store::get_late(int64_t & n, int64_t & t) const {
+    std::lock_guard<std::mutex> lock(pimpl->mtx);
+    n = pimpl->op_stats[0].n_read;
+    t = pimpl->op_stats[0].t_wait;
 }
 
 std::vector<float> llama_moe_store::rates(int32_t il) const {

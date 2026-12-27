@@ -24,6 +24,7 @@ struct llama_model;
 // TIGWELD_MOE_STORE_AHEAD_CHANCE=<x>: an expert comes early if the chance that the ubatch uses it is more than this, 0.2 by default
 // TIGWELD_MOE_STORE_HEAT=<file>:   how often the experts were used: read at the start, to fill the memory, and written at the end
 // TIGWELD_MOE_STORE_TWICE=<n>:     experts that can be in the memory of the device and in host memory, 256 by default
+// TIGWELD_MOE_STORE_DOWN_FIRST=1:  reads the down matrix before the up matrix, it has to be converted after the read
 // TIGWELD_MOE_STORE_LOCK=1:        the memory cannot go to the swap
 // TIGWELD_MOE_STORE_CHECK=1:       for tests: compares the experts that came back from the device with the file at the end
 // TIGWELD_MOE_STORE_TRACE=<file>:  the tokens and the selected experts of each ubatch, I32: -1, type of graph, n, tokens; layer, tokens, n, experts
@@ -62,8 +63,13 @@ struct llama_moe_store {
 
     // around the computation of each graph. The store pins memory and gives it back only between two graphs: these calls wait for the device
     // graph_end(false): true if the store waits until the device has done the graph too, then graph_end(true) follows
+    // waits_for_device(): the same before a graph, for the one that has ended before
+    bool waits_for_device() const;
     void graph_begin();
     bool graph_end(bool done);
+
+    // of the ops with up to 8 tokens: the experts that were not in memory, and the time (us) from the start of these ops to the last of them
+    void get_late(int64_t & n, int64_t & t) const;
 
     // the uses per token of each expert
     std::vector<float> rates(int32_t il) const;
