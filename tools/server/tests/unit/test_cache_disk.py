@@ -184,6 +184,21 @@ def test_cache_disk_ram_eviction():
     assert get_metric("loads_total") == 0
 
 
+def test_cache_disk_stop_keeps_last_prompt():
+    # the disk has room for one of the two states
+    server.n_ctx = 2048
+    server.cache_disk_max_size = 2
+    server.start()
+    process_prompt(PROMPT_A * 9)
+    process_prompt(PROMPT_B * 9)
+    server.stop()
+    assert len(cache_files()) == 1
+
+    server.start()
+    timings = process_prompt(PROMPT_B * 9 + [7, 8, 9])
+    assert timings["cache_n"] == len(PROMPT_B * 9)
+
+
 def test_cache_disk_skip_metrics():
     server.cache_ram = 2
     server.n_ctx = 2048

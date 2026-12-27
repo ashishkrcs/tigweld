@@ -1125,7 +1125,7 @@ static void test_server_prompt_share_start(testing & t) {
         cache.states.push_back(make_state(make_tokens(chat_a, 7000), 100));
         cache.states.push_back(make_state(make_tokens(chat_b, 8000), 100));
         cache.states.push_back(make_state(make_tokens(chat_c, 9000), 100));
-        cache.flush_to_disk();
+        cache.flush_to_disk(fs::file_time_type::clock::now());
         t.assert_true("flush, all states stay in the RAM", content(cache.states) == sizes({ 7000, 8000, 9000 }));
         server_prompt_cache_disk disk(dir.string(), "0123456789abcdef", 0, false);
         t.assert_true("flush, order", content(disk.get_entries()) == sizes({ 20000, 7000, 8000, 9000 }));

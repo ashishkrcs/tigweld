@@ -99,7 +99,7 @@ struct server_prompt_data {
     }
 };
 
-// RAM that the saved prompts can still take, TIGWELD_RAM_KEEP_MIB=n leaves n MiB to the system. SIZE_MAX without it
+// RAM that the saved prompts can still take, TIGWELD_RAM_KEEP_MIB=n leaves n MiB to the system. SIZE_MAX if the free RAM is not known
 size_t server_ram_room();
 
 struct server_prompt_cache_state {
@@ -300,8 +300,8 @@ struct server_prompt_cache {
 
     void update();
 
-    // saves all the states to disk, they stay in the RAM
-    void flush_to_disk();
+    // saves all the states to disk, they stay in the RAM. They were last used before t_used
+    void flush_to_disk(std::filesystem::file_time_type t_used);
 
 private:
     // removes the saved prompts that are the start of this one

@@ -559,6 +559,18 @@ bool server_prompt_cache_disk::write(const server_prompt & prompt, size_t size_m
         }
     }
 
+    // files that were used after this prompt make no room for it, a time in the future does not count
+    size_t size_newer = 0;
+    const auto t_now  = fs::file_time_type::clock::now();
+    for (const auto & entry : entries) {
+        size_newer += entry.t_used > t_used && entry.t_used <= t_now ? entry.size : 0;
+    }
+    if (limit_size > 0 && size_newer + size_file > limit_size) {
+        stats.n_skips_quota++;
+        SRV_WRN(" - no room on disk for an old prompt with %zu tokens, skipping\n", tokens.size());
+        return false;
+    }
+
     const int64_t t_start = ggml_time_us();
 
     const fs::path path     = dir / name;
@@ -574,7 +586,7 @@ bool server_prompt_cache_disk::write(const server_prompt & prompt, size_t size_m
     };
 
     // the drive can be full before the limit is reached
-    if (const auto space = fs::space(dir, ec).available; space < size_file && space + size_entries() >= size_file) {
+    if (const auto space = fs::space(dir, ec).available; space < size_file && space + size_entries() - size_newer >= size_file) {
         while (!entries.empty() && fs::space(dir, ec).available < size_file) {
             remove_oldest();
         }
@@ -1082,8 +1094,10 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
     states.push_back({
         /*.prompt =*/ prompt.clone(),
         /*.data   =*/ {
-            /*.main =*/ std::move(state_data_tgt),
-            /*.drft =*/ std::move(state_data_dft),
+            /*.main      =*/ std::move(state_data_tgt),
+            /*.drft      =*/ std::move(state_data_dft),
+            /*.main_rows =*/ {},
+            /*.drft_rows =*/ {},
         },
     });
 
@@ -1128,14 +1142,13 @@ void server_prompt_cache::save_dropped() {
     }
 }
 
-void server_prompt_cache::flush_to_disk() {
+void server_prompt_cache::flush_to_disk(fs::file_time_type t_used) {
     states.splice(states.begin(), dropped);
 
     // the newest one first, the server can be killed before the end. The files keep the order of the states
-    auto t_used = fs::file_time_type::clock::now();
     for (auto it = states.rbegin(); it != states.rend(); ++it) {
-        save_to_disk(*it, t_used);
         t_used -= std::chrono::milliseconds(1);
+        save_to_disk(*it, t_used);
     }
 }
 

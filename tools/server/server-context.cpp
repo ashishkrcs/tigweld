@@ -1656,13 +1656,14 @@ private:
             return;
         }
 
+        const auto t_start = std::filesystem::file_time_type::clock::now();
         for (auto & slot : slots) {
             // an unfinished answer stays in the prompt, same as after a cancel
             slot.release();
             slot.prompt_save(*prompt_cache, nullptr, true);
         }
 
-        prompt_cache->flush_to_disk();
+        prompt_cache->flush_to_disk(t_start);
     }
 
     void destroy() {
