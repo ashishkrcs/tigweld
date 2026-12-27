@@ -843,13 +843,13 @@ static __global__ void split_head_exact_wide(const split_head_args a) {
             const block_iq4_xs * b  = (const block_iq4_xs *) row + k/32;
             const block_q8_1   * yg = y + k/4;
             const uint8_t      * q  = b->qs + k%32*4;
-            const int8_t       * v  = yg->qs + k%4*8;
+            const int8_t       * v  = yg->qs + k%4*4; // the low halves of the bytes are the first 16 of 32 values
             const int            g  = k%32/4;
             const int            ls = (b->scales_l[g/2] >> (g%2*4) & 15) | (b->scales_h >> (2*g) & 3) << 4;
             int s = 0;
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
-                s += kvalues_iq4nl[q[i] & 15]*v[2*i] + kvalues_iq4nl[q[i] >> 4]*v[2*i + 1];
+                s += kvalues_iq4nl[q[i] & 15]*v[i] + kvalues_iq4nl[q[i] >> 4]*v[i + 16];
             }
             sum += wide_i2f(s)*(wide_half(&b->d)*wide_i2f(ls - 32))*wide_half(&yg->ds);
         }

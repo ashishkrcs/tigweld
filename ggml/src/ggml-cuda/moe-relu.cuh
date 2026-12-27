@@ -93,10 +93,11 @@ struct moe_relu_block {
 };
 
 // sum of the products of a block and the 8-bit values at y (in shared memory), without the scale of the block
-template <typename T, bool y_unsigned>
+// stride: number of the next 16 bytes of the same block, see moe_relu_down
+template <typename T, bool y_unsigned, int stride>
 static __device__ __forceinline__ float moe_relu_dot_unit(const uint32_t (&v)[8], const int (&s)[2], const uint32_t * y, const float dy) {
     const uint4 y0 = ((const uint4 *) y)[0];
-    const uint4 y1 = ((const uint4 *) y)[1];
+    const uint4 y1 = ((const uint4 *) y)[stride];
     const uint32_t u[8] = { y0.x, y0.y, y0.z, y0.w, y1.x, y1.y, y1.z, y1.w };
     int a = 0;
     int c = 0;
@@ -113,34 +114,34 @@ static __device__ __forceinline__ float moe_relu_dot_unit(const uint32_t (&v)[8]
     return t*dy;
 }
 
-template <typename T, bool y_unsigned>
+template <typename T, bool y_unsigned, int stride = 1>
 static __device__ __forceinline__ float moe_relu_dot(const uint32_t * w, const uint32_t * table, const uint32_t * y, const float * yd) {
     float sum = 0.0f;
 #pragma unroll
     for (int i = 0; i < 8; i += 4) {
-        const float4 d = *(const float4 *) (yd + i);
+        const float4 d = *(const float4 *) (yd + i*stride);
         const float  dy[4] = { d.x, d.y, d.z, d.w };
 #pragma unroll
         for (int k = 0; k < 4; ++k) {
             uint32_t v[8];
             int      s[2];
             T::template unit<256>(w, 0, i + k, table, v, s);
-            sum += moe_relu_dot_unit<T, y_unsigned>(v, s, y + 8*(i + k), dy[k]);
+            sum += moe_relu_dot_unit<T, y_unsigned, stride>(v, s, y + 8*(i + k)*stride, dy[k]);
         }
     }
     return sum;
 }
 
-template <typename T, bool y_unsigned>
+template <typename T, bool y_unsigned, int stride = 1>
 static __device__ __forceinline__ float moe_relu_dot(const moe_relu_block & b, const uint32_t * y, const float * yd) {
     float sum = 0.0f;
 #pragma unroll
     for (int i = 0; i < 8; i += 4) {
-        const float4 d = *(const float4 *) (yd + i);
+        const float4 d = *(const float4 *) (yd + i*stride);
         const float  dy[4] = { d.x, d.y, d.z, d.w };
 #pragma unroll
         for (int k = 0; k < 4; ++k) {
-            sum += moe_relu_dot_unit<T, y_unsigned>(b.v[i + k], b.s[i + k], y + 8*(i + k), dy[k]);
+            sum += moe_relu_dot_unit<T, y_unsigned, stride>(b.v[i + k], b.s[i + k], y + 8*(i + k)*stride, dy[k]);
         }
     }
     return sum;
@@ -410,9 +411,14 @@ static __global__ void moe_relu_down(const moe_relu_args a) {
             lane_load<T::bs, T::al>(b, q);
         }
         {
+            // 16 bytes of each chunk side by side: 8 lanes beside each other then read from all 32 banks of the shared memory and not from the same 4
             const uint4 * h = (const uint4 *) (a.h + sizeof(moe_relu_list) + p0*MOE_RELU_STRIDE_H);
             for (int i = id; i < n_pairs*MOE_RELU_STRIDE_H/16; i += 32*nwarps) {
-                ((uint4 *) hs)[i] = h[i];
+                constexpr int n  = MOE_RELU_STRIDE_H/16;
+                constexpr int nh = MOE_RELU_FF/16;
+                const int t = i%n;
+                const int c = t%nc;
+                ((uint4 *) hs)[i] = h[i - t + (t < nh ? nh/nc*c + t/nc : nh + (n - nh)/nc*c + (t - nh)/nc)];
             }
         }
         __syncthreads();
@@ -441,7 +447,7 @@ static __global__ void moe_relu_down(const moe_relu_args a) {
             };
             const float d = T::d(w, head);
             if constexpr (one) {
-                store(e, moe_relu_dot<T, true>(w, table, hs[e] + 64*chunk, (const float *) hs[e] + MOE_RELU_FF/4 + 8*chunk)*d);
+                store(e, moe_relu_dot<T, true, nc>(w, table, hs[e] + 4*chunk, (const float *) hs[e] + MOE_RELU_FF/4 + 4*chunk)*d);
             } else {
                 moe_relu_block block;
 #pragma unroll
@@ -450,7 +456,7 @@ static __global__ void moe_relu_down(const moe_relu_args a) {
                 }
                 const int k1 = list.first[e0 + e + 1] - p0;
                 for (int k = list.first[e0 + e] - p0; k < k1; ++k) {
-                    store(k, moe_relu_dot<T, true>(block, hs[k] + 64*chunk, (const float *) hs[k] + MOE_RELU_FF/4 + 8*chunk)*d);
+                    store(k, moe_relu_dot<T, true, nc>(block, hs[k] + 4*chunk, (const float *) hs[k] + MOE_RELU_FF/4 + 4*chunk)*d);
                 }
             }
         }

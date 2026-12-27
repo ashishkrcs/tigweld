@@ -374,9 +374,12 @@ static __global__ void mul_mat_vec_q_lane(
     constexpr int np = lane_pow2(ncols);
     constexpr int nu = nv/32;
     constexpr int nq = lane_units(T::bs, T::al);
+    // words from one part of the row to the next, 4 more than it has if needed: 8 lanes beside each other then read from all 32 banks of the shared memory
+    constexpr int sx = nv/4 + 4;
+    constexpr int sd = nu%8 == 0 ? nu + 4 : nu;
 
-    __shared__ __align__(16) uint32_t xs[ncols][LANE_COLS/4];
-    __shared__ __align__(16) float    xd[ncols][LANE_COLS/32];
+    __shared__ __align__(16) uint32_t xs[ncols][LANE_COLS/nv*sx];
+    __shared__ __align__(16) float    xd[ncols][LANE_COLS/nv*sd];
     __shared__ __align__(16) uint32_t table[T::nt > 0 ? T::nt : 1];
     __shared__ float part[LANE_SUMS];
 
@@ -422,9 +425,10 @@ static __global__ void mul_mat_vec_q_lane(
             u[m] = ((const uint32_t *) yb->qs)[m];
         }
         T::order(u);
-        *(uint4 *) &xs[j][8*t + 0] = make_uint4(u[0], u[1], u[2], u[3]);
-        *(uint4 *) &xs[j][8*t + 4] = make_uint4(u[4], u[5], u[6], u[7]);
-        xd[j][t] = wide_half(&yb->ds);
+        const int o = t/nu*sx + t%nu*8;
+        *(uint4 *) &xs[j][o + 0] = make_uint4(u[0], u[1], u[2], u[3]);
+        *(uint4 *) &xs[j][o + 4] = make_uint4(u[4], u[5], u[6], u[7]);
+        xd[j][t/nu*sd + t%nu] = wide_half(&yb->ds);
     }
     if constexpr (T::nt > 0) {
         for (int i = id; i < T::nt; i += 32*nwarps) {
@@ -439,7 +443,7 @@ static __global__ void mul_mat_vec_q_lane(
     for (int j = 0; j < ncols; ++j) {
 #pragma unroll
         for (int i = 0; i < nv/16; ++i) {
-            const uint4 t = *(const uint4 *) &xs[j][p*(nv/4) + 4*i];
+            const uint4 t = *(const uint4 *) &xs[j][p*sx + 4*i];
             u[j][4*i + 0] = t.x;
             u[j][4*i + 1] = t.y;
             u[j][4*i + 2] = t.z;
@@ -447,7 +451,7 @@ static __global__ void mul_mat_vec_q_lane(
         }
 #pragma unroll
         for (int i = 0; i < nu/4; ++i) {
-            const float4 t = *(const float4 *) &xd[j][p*nu + 4*i];
+            const float4 t = *(const float4 *) &xd[j][p*sd + 4*i];
             du[j][4*i + 0] = t.x;
             du[j][4*i + 1] = t.y;
             du[j][4*i + 2] = t.z;

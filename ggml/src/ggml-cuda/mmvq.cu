@@ -1890,13 +1890,17 @@ static bool mul_mat_vec_q_few_switch_width(
     };
     // a thread for every 32 values of the row
     switch (ncols_x) {
-        case  256: return launch(std::integral_constant<int,  8>{}, std::integral_constant<int, 1>{});
-        case  512: return launch(std::integral_constant<int, 16>{}, std::integral_constant<int, 1>{});
-        case 1024: return launch(std::integral_constant<int, 32>{}, std::integral_constant<int, 1>{});
-        case 2048: return launch(std::integral_constant<int, 32>{}, std::integral_constant<int, 2>{});
-        case 4096: return launch(std::integral_constant<int, 32>{}, std::integral_constant<int, 4>{});
-        case 8192: return launch(std::integral_constant<int, 32>{}, std::integral_constant<int, 8>{});
-        default:   return false;
+        case   256: return launch(std::integral_constant<int,  8>{}, std::integral_constant<int,  1>{});
+        case   512: return launch(std::integral_constant<int, 16>{}, std::integral_constant<int,  1>{});
+        case   768: return launch(std::integral_constant<int,  8>{}, std::integral_constant<int,  3>{});
+        case  1024: return launch(std::integral_constant<int, 32>{}, std::integral_constant<int,  1>{});
+        case  1536: return launch(std::integral_constant<int, 16>{}, std::integral_constant<int,  3>{});
+        case  2048: return launch(std::integral_constant<int, 32>{}, std::integral_constant<int,  2>{});
+        case  3072: return launch(std::integral_constant<int, 32>{}, std::integral_constant<int,  3>{});
+        case  4096: return launch(std::integral_constant<int, 32>{}, std::integral_constant<int,  4>{});
+        case  8192: return launch(std::integral_constant<int, 32>{}, std::integral_constant<int,  8>{});
+        case 12288: return launch(std::integral_constant<int, 32>{}, std::integral_constant<int, 12>{});
+        default:    return false;
     }
 }
 
