@@ -10,14 +10,17 @@
 #include <initializer_list>
 #include <type_traits>
 
-static constexpr int NEMO_MAX_TOKENS = 32; // larger batches use the normal path
-
 static int nemo_mode() {
     static const int mode = [] {
         const char * env = getenv("TIGWELD_NEMO_FUSE");
         return env != nullptr ? atoi(env) : 0;
     }();
     return mode;
+}
+
+// larger batches need bit 32
+static bool nemo_batch_ok(const int64_t n_tokens) {
+    return n_tokens < 32 || (nemo_mode() & 32) != 0;
 }
 
 enum nemo_kind {
@@ -117,8 +120,12 @@ int ggml_cuda_nemo_outputs(const ggml_cgraph * cgraph, const int i, const ggml_t
 void ggml_cuda_nemo_add_alloc_deps(ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
     for (int i = 0; i < cgraph->n_nodes; ++i) {
         nemo_found f;
-        if (!nemo_find(cgraph, i, f) || f.n_tokens >= NEMO_MAX_TOKENS) {
-            continue; // the plan of the large graphs stays as it is
+        if (!nemo_find(cgraph, i, f) || !nemo_batch_ok(f.n_tokens)) {
+            continue;
+        }
+        if (f.kind == NEMO_KIND_GDP && f.gdp.gates[0] != nullptr) {
+            i = f.end; // these kernels use the memory of the nodes that they replace
+            continue;
         }
         ggml_tensor * last = f.out[f.n_out - 1];
         for (int k = 0; k < f.n_in; ++k) {
@@ -269,7 +276,7 @@ int ggml_cuda_try_fuse_nemo(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * 
         }
         return f.end - i;
     }
-    if (f.n_tokens >= NEMO_MAX_TOKENS || (f.kind == NEMO_KIND_GDP && (f.n_tokens > NEMO_TOKENS || f.gdp.n_pend > NEMO_PEND))) {
+    if (!nemo_batch_ok(f.n_tokens) || (f.kind == NEMO_KIND_GDP && (f.n_tokens > NEMO_TOKENS || f.gdp.n_pend > NEMO_PEND))) {
         return nemo_no(name, __LINE__);
     }
     for (int k = 0; k < f.n_out; ++k) {
