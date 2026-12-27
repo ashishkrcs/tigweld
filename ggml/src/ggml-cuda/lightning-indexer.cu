@@ -8,6 +8,9 @@
 #include "mma.cuh"
 #include "q8-halves.cuh"
 
+#include <algorithm>
+#include <vector>
+
 // tokens scored per block by the tile kernel
 #define LIGHTNING_INDEXER_TILE_TOKENS 8
 
@@ -1273,6 +1276,15 @@ struct __align__(8) lightning_indexer_bound {
     int32_t  key;
 };
 
+// key number i of the sample: the keys are in n_sample parts, each part gives one key from a random place
+// with the same place in all parts, a text that repeats (tables) can give a bad sample
+static __device__ __forceinline__ int64_t lightning_indexer_sample_key(const int64_t i, const int64_t n_kv, const int64_t n_sample) {
+    uint32_t h = (uint32_t) i*0x9e3779b1u;
+    h = (h ^ h >> 15)*0x85ebca6bu;
+    h = h ^ h >> 13;
+    return (i*n_kv + (int64_t) ((uint64_t) h*n_kv >> 32))/n_sample;
+}
+
 template <ggml_type TYPE_K, bool SAMPLE>
 __launch_bounds__(LIGHTNING_INDEXER_BEST_WARPS*WARP_SIZE, 3)
 static __global__ void lightning_indexer_kernel_best_mma(
@@ -1356,7 +1368,7 @@ static __global__ void lightning_indexer_kernel_best_mma(
             const int     r   = i/(N_EMBD/8);
             const int     c   = i%(N_EMBD/8);
             const int64_t kr  = min(key + r, n_key - 1);
-            const char *  row = K + (SAMPLE ? kr*n_kv/n_sample : kr)*nbk2;
+            const char *  row = K + (SAMPLE ? lightning_indexer_sample_key(kr, n_kv, n_sample) : kr)*nbk2;
             if constexpr (TYPE_K == GGML_TYPE_F16) {
                 *(float4 *) (rows + r*STRIDE + 4*c) = ((const float4 *) row)[c];
             } else {
@@ -1476,7 +1488,7 @@ static __global__ void lightning_indexer_limits_kernel(
         const float  x[4] = {v.x, v.y, v.z, v.w};
 #pragma unroll
         for (int c = 0; c < 4; ++c) {
-            o[4*l + c] = (int64_t) (tid*NEACH + 4*l + c)*n_kv/N_SAMPLE < n ? lightning_indexer_order(x[c]) : 0;
+            o[4*l + c] = lightning_indexer_sample_key(tid*NEACH + 4*l + c, n_kv, N_SAMPLE) < n ? lightning_indexer_order(x[c]) : 0;
         }
     }
 
@@ -1509,7 +1521,7 @@ static __global__ void lightning_indexer_limits_kernel(
 #pragma unroll
             for (int j = 0; j < NEACH; ++j) {
                 if (o[j] == limit && ++e == last) {
-                    found = ((int64_t) (tid*NEACH + j)*n_kv/N_SAMPLE/64 + 1)*64;
+                    found = (lightning_indexer_sample_key(tid*NEACH + j, n_kv, N_SAMPLE)/64 + 1)*64;
                 }
             }
         }
@@ -1520,11 +1532,11 @@ static __global__ void lightning_indexer_limits_kernel(
     }
 }
 
-// all scores that reach the limit are here, so if they are enough, the best ones are among them. n_kept becomes -1 if they are not enough or too many
+// all scores that reach the limit are here, so if they are enough, the best ones are among them. n_kept becomes -1 if they are not enough or more than n_most
 template <int NTHREADS>
 __launch_bounds__(NTHREADS)
 static __global__ void lightning_indexer_best_lists_kernel(
-        const int32_t * lens, int32_t * n_kept, const int2 * kept, int32_t * lists, int32_t * counts, const int64_t n_kv, const int32_t n_top_k) {
+        const int32_t * lens, int32_t * n_kept, const int2 * kept, int32_t * lists, int32_t * counts, const int64_t n_kv, const int32_t n_top_k, const int32_t n_most) {
     constexpr int NWARPS = NTHREADS/WARP_SIZE;
     constexpr int NEACH  = LIGHTNING_INDEXER_BEST_KEEP/NTHREADS;
     constexpr int NWORDS = 16;                 // words of the bit map per thread
@@ -1545,7 +1557,7 @@ static __global__ void lightning_indexer_best_lists_kernel(
 
     const int n_keep = n_kept[row];
     __syncthreads();
-    if (n_keep < n_top_k || n_keep > LIGHTNING_INDEXER_BEST_KEEP) {
+    if (n_keep < n_top_k || n_keep > n_most) {
         if (tid == 0) {
             n_kept[row] = -1;
         }
@@ -1642,6 +1654,11 @@ struct lightning_indexer_scores_again {
     const char * K;
     size_t       nbk2;
 
+    // load_ldmatrix takes the column from threadIdx.x, which counts the threads of all warps here
+    static __device__ __forceinline__ void load_tile(tile_a & t, const half2 * x) {
+        ggml_cuda_mma::load_ldmatrix(t, x - threadIdx.x/WARP_SIZE*tile_a::J, STRIDE);
+    }
+
     __device__ __forceinline__ void init(const float * Q, const float * W, const int64_t token, const size_t nbq1, const size_t nbq2, const size_t nbw1) {
         const int tid = threadIdx.x;
         if (tid < N_EMBD/4*4) {
@@ -1658,7 +1675,7 @@ struct lightning_indexer_scores_again {
         __syncthreads();
 #pragma unroll
         for (int d = 0; d < NTILES; ++d) {
-            ggml_cuda_mma::load_ldmatrix(q[d], rows + 8*d, STRIDE);
+            load_tile(q[d], rows + 8*d);
         }
         __syncthreads();
         const int     b  = tid/4%2; // heads b and b + 2
@@ -1695,7 +1712,7 @@ struct lightning_indexer_scores_again {
 #pragma unroll
                 for (int d = 0; d < NTILES; ++d) {
                     tile_a k;
-                    ggml_cuda_mma::load_ldmatrix(k, rows + 16*warp*STRIDE + 8*d, STRIDE);
+                    load_tile(k, rows + 16*warp*STRIDE + 8*d);
                     tile_b k8[2];
                     k8[0].x[0] = k.x[0];
                     k8[0].x[1] = k.x[2];
@@ -1813,6 +1830,10 @@ static void lightning_indexer_best(ggml_backend_cuda_context & ctx, ggml_tensor 
     constexpr int     NWARPS   = LIGHTNING_INDEXER_BEST_WARPS;
     constexpr int     NTOKENS  = 8*NWARPS;
     constexpr int64_t n_sample = 4*NSAMPLE*NTHREADS;
+
+    // for tests. TIGWELD_INDEXER_KEEP=<n>: tokens with more than n kept scores need the rescue, TIGWELD_INDEXER_LOG=1: count the tokens that need it
+    static const int32_t n_most = getenv("TIGWELD_INDEXER_KEEP") ? std::min(LIGHTNING_INDEXER_BEST_KEEP, atoi(getenv("TIGWELD_INDEXER_KEEP"))) : LIGHTNING_INDEXER_BEST_KEEP;
+    static const bool    count  = getenv("TIGWELD_INDEXER_LOG") != nullptr && atoi(getenv("TIGWELD_INDEXER_LOG")) != 0;
     static_assert(n_sample*sizeof(float) <= LIGHTNING_INDEXER_BEST_KEEP*sizeof(int2), "the sample needs the place of the kept scores");
 
     const ggml_tensor * q = dst->src[0];
@@ -1844,11 +1865,24 @@ static void lightning_indexer_best(ggml_backend_cuda_context & ctx, ggml_tensor 
     lightning_indexer_kernel_best_mma<TYPE_K, false><<<grid(n_kv), dim3(WARP_SIZE, NWARPS), 0, ctx.stream()>>>(
         q_d, k_d, w_d, lens, bounds, n_kept, kept, nullptr, n, n_kv, 0, q->nb[1], q->nb[2], k->nb[2], w->nb[1]);
     CUDA_CHECK(cudaGetLastError());
-    lightning_indexer_best_lists_kernel<NTHREADS><<<n, NTHREADS, 0, ctx.stream()>>>(lens, n_kept, kept, lists, counts, n_kv, n_top_k);
+    lightning_indexer_best_lists_kernel<NTHREADS><<<n, NTHREADS, 0, ctx.stream()>>>(lens, n_kept, kept, lists, counts, n_kv, n_top_k, n_most);
     CUDA_CHECK(cudaGetLastError());
     lightning_indexer_rescue_kernel<TYPE_K, NTHREADS><<<n, NTHREADS, 0, ctx.stream()>>>(
         q_d, k_d, w_d, lens, n_kept, lists, counts, n_kv, n_top_k, q->nb[1], q->nb[2], k->nb[2], w->nb[1]);
     CUDA_CHECK(cudaGetLastError());
+
+    if (count) {
+        std::vector<int32_t> x(n);
+        CUDA_CHECK(cudaMemcpyAsync(x.data(), n_kept, n*sizeof(int32_t), cudaMemcpyDeviceToHost, ctx.stream()));
+        CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
+        static int64_t n_all = 0, n_rescued = 0, n_calls = 0;
+        const int64_t  now   = std::count(x.begin(), x.end(), -1);
+        n_all     += n;
+        n_rescued += now;
+        if (now > 0 || n_calls++ % 1024 == 0) {
+            GGML_LOG_INFO("%s: %lld of %lld tokens needed the rescue, %lld of %lld in all, %lld keys\n", __func__, (long long) now, (long long) n, (long long) n_rescued, (long long) n_all, (long long) n_kv);
+        }
+    }
 }
 
 // about 100 keys of the sample reach the limit
