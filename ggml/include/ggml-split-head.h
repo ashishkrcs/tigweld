@@ -30,8 +30,9 @@ struct ggml_split_head {
     int64_t n_vocab;
     int64_t n_list;
 
-    const void * rows;       // all exact rows, pinned host memory. Q6_K [n_vocab], or Q3_K for a larger n_embd
+    const void * rows;       // all exact rows, pinned host memory. Q6_K [n_vocab], or Q3_K or IQ4_XS for a larger n_embd
     int64_t      row_stride; // in bytes
+    int32_t      type;       // of the rows
 
     // device memory
     const int32_t  * ids;    // [n_list] tokens with an exact row on the device
@@ -49,6 +50,7 @@ struct ggml_split_head {
     float scale;
     float cap;
     float cut; // tokens whose logit is not within cut of the best one can be missing. 0: off
+               // with k = 0 all tokens within cut of the best one are there
 };
 
 // The layout for a larger n_embd: dirs are not rotated. Value i of the rest goes to the place (i%n)*512 + i/n with n = n_embd/512, then the signs change,
@@ -61,6 +63,7 @@ struct ggml_split_head_logit {
 
 // logits: F32 [n_list, n], x: F32 [n_embd, n] the states
 // out: pinned host memory [n][cap], gets at least the k best logits of each state in no order, the caller sets the unused ids to -1
+// k = 0: gets all logits within head->cut of the best one, if there are less than cap
 // n_cand: pinned host memory, the number of rows that were read from the host. The result is only valid if it is not above GGML_SPLIT_HEAD_CAND
 // async on the stream of the backend, false if it is not possible
 typedef bool (*ggml_backend_split_head_t)(ggml_backend_t backend, const struct ggml_split_head * head, const struct ggml_tensor * logits, const struct ggml_tensor * x,

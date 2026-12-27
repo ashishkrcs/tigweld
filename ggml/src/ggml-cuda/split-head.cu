@@ -77,6 +77,35 @@ static __device__ void split_head_best(const split_head_args & a, const int col)
     }
     part[t] = v;
     __syncthreads();
+    if (a.k == 0) {
+        // all values within the cut
+        if (nan) {
+            bad = 1;
+        }
+        float top = -INFINITY;
+        for (int i = 0; i < SH_THREADS; ++i) {
+            top = fmaxf(top, part[i]);
+        }
+        const float low = top - a.h.cut;
+        ggml_split_head_logit * out = a.out + (int64_t) col*a.cap;
+        for (int i = t; i < n_list; i += SH_THREADS) {
+            if (x[i] >= low) {
+                const int p = atomicAdd(&n_out, 1);
+                if (p < a.cap) {
+                    out[p] = { a.h.ids[i], x[i] };
+                }
+            }
+        }
+        __syncthreads();
+        if (t == 0) {
+            if (bad) {
+                out[0] = { 0, __int_as_float(0x7FC00000) }; // NaN, the caller looks for it
+            }
+            a.state[col].thr = bad ? INFINITY : split_head_value(a.h, low);
+            a.count[col]     = n_out;
+        }
+        return;
+    }
     int rank = 0;
     for (int i = 0; i < SH_THREADS; ++i) {
         rank += part[i] > v || (part[i] == v && i < t);
@@ -780,9 +809,11 @@ static __global__ void split_head_screen_wide(const split_head_args a, const int
 }
 
 // see split_head_exact
+template <ggml_type type>
 static __global__ void split_head_exact_wide(const split_head_args a) {
     typedef wide_k_type<GGML_TYPE_Q3_K> T;
-    __shared__ __align__(16) char row[SH_WIDE_MAX/QK_K*T::bs + 16];
+    constexpr int bs = type == GGML_TYPE_IQ4_XS ? (int) sizeof(block_iq4_xs) : (int) T::bs;
+    __shared__ __align__(16) char row[SH_WIDE_MAX/QK_K*bs + 16];
     __shared__ float part[2];
 
     const int t    = threadIdx.x;
@@ -800,20 +831,35 @@ static __global__ void split_head_exact_wide(const split_head_args a) {
         const int      col   = c >> 28;
 
         const uint4 * src = (const uint4 *) ((const char *) a.h.rows + (int64_t) token*a.h.row_stride);
-        for (int k = t; k < (n_blocks*T::bs + 15)/16; k += 2*WARP_SIZE) {
+        for (int k = t; k < (n_blocks*bs + 15)/16; k += 2*WARP_SIZE) {
             ((uint4 *) row)[k] = src[k];
         }
         __syncthreads();
 
         const block_q8_1 * y = a.y + (int64_t) col*(a.h.n_embd/QK8_1);
         float sum = 0.0f;
-        for (int k = t; k < 8*n_blocks; k += 2*WARP_SIZE) {
+        for (int k = t; type == GGML_TYPE_IQ4_XS && k < 32*n_blocks; k += 2*WARP_SIZE) {
+            // 8 values, 4 of these parts have the same scale
+            const block_iq4_xs * b  = (const block_iq4_xs *) row + k/32;
+            const block_q8_1   * yg = y + k/4;
+            const uint8_t      * q  = b->qs + k%32*4;
+            const int8_t       * v  = yg->qs + k%4*8;
+            const int            g  = k%32/4;
+            const int            ls = (b->scales_l[g/2] >> (g%2*4) & 15) | (b->scales_h >> (2*g) & 3) << 4;
+            int s = 0;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                s += kvalues_iq4nl[q[i] & 15]*v[2*i] + kvalues_iq4nl[q[i] >> 4]*v[2*i + 1];
+            }
+            sum += wide_i2f(s)*(wide_half(&b->d)*wide_i2f(ls - 32))*wide_half(&yg->ds);
+        }
+        for (int k = t; type != GGML_TYPE_IQ4_XS && k < 8*n_blocks; k += 2*WARP_SIZE) {
             const int b = k/8;
             const int i = k%8;
             int   q[8];
             float scale[4];
             float minus[4];
-            T::load(row + b*T::bs, i, q, scale, minus);
+            T::load(row + b*bs, i, q, scale, minus);
 #pragma unroll
             for (int g = 0; g < 4; ++g) {
                 const block_q8_1 * yg = y + 8*b + 4*(i/4) + g;
@@ -854,7 +900,12 @@ static void split_head_launch_wide(const split_head_args & a, cudaStream_t strea
         }
         col += n;
     }
-    ggml_cuda_kernel_launch(split_head_exact_wide, ggml_cuda_kernel_launch_params(dim3(576), dim3(2*WARP_SIZE), 0, stream), a);
+    const ggml_cuda_kernel_launch_params params_exact = ggml_cuda_kernel_launch_params(dim3(576), dim3(2*WARP_SIZE), 0, stream);
+    if (a.h.type == GGML_TYPE_IQ4_XS) {
+        ggml_cuda_kernel_launch(split_head_exact_wide<GGML_TYPE_IQ4_XS>, params_exact, a);
+    } else {
+        ggml_cuda_kernel_launch(split_head_exact_wide<GGML_TYPE_Q3_K>, params_exact, a);
+    }
 }
 
 static size_t split_head_scratch_size(const int nc, const int64_t n_embd) {
@@ -879,13 +930,16 @@ bool ggml_backend_cuda_split_head(ggml_backend_t backend, const ggml_split_head 
     }
     const int64_t nc = x->ne[1];
     const bool wide = head->n_embd != SH_D;
+    if (wide ? head->type != GGML_TYPE_Q3_K && head->type != GGML_TYPE_IQ4_XS : head->type != GGML_TYPE_Q6_K) {
+        return false;
+    }
     if (wide && (head->n_embd < SH_D || head->n_embd > SH_WIDE_MAX || head->n_embd % 512 != 0 || (uintptr_t) head->rows % 16 != 0 || head->row_stride % 16 != 0)) {
         return false;
     }
     const auto is_rows = [&](const ggml_tensor * t, const int64_t n) {
         return t->type == GGML_TYPE_F32 && t->ne[0] == n && t->ne[1] == nc && ggml_is_matrix(t) && ggml_is_contiguous(t);
     };
-    if (nc < 1 || nc > GGML_SPLIT_HEAD_ROWS || !is_rows(logits, head->n_list) || !is_rows(x, head->n_embd) || head->n_list < SH_THREADS || k < 1 || k > SH_THREADS || head->n_vocab >= 1 << 28) {
+    if (nc < 1 || nc > GGML_SPLIT_HEAD_ROWS || !is_rows(logits, head->n_list) || !is_rows(x, head->n_embd) || head->n_list < SH_THREADS || k < (head->cut > 0.0f ? 0 : 1) || k > SH_THREADS || head->n_vocab >= 1 << 28) {
         return false;
     }
     for (const void * p : { (const void *) out, (const void *) n_cand, head->rows }) {

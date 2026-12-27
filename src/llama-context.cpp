@@ -1684,9 +1684,15 @@ void llama_context::logits_top_init(ggml_backend_t backend) {
     }
     const char * env = getenv("TIGWELD_DEVICE_TOP_K");
     lt.k = env ? std::max(0, atoi(env)) : 0;
+    const char * env_p = getenv("TIGWELD_DEVICE_MIN_P");
+    const float  min_p = env_p ? (float) atof(env_p) : 0.0f;
+    if (min_p > 0.0f && min_p < 1.0f) {
+        lt.k   = 0;
+        lt.cut = 1e-3f - logf(min_p); // the sampler applies the exact limit
+    }
     ggml_backend_dev_t dev = ggml_backend_get_device(backend);
     ggml_backend_buffer_type_t buft = dev ? ggml_backend_dev_host_buffer_type(dev) : nullptr;
-    if (lt.k > 0 && buft) {
+    if ((lt.k > 0 || lt.cut > 0.0f) && buft) {
         const size_t size_top    = lt.MAX_ROWS*lt.CAP*sizeof(llama_token_logit);
         const size_t size_n_cand = 64;
         ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
@@ -1700,7 +1706,8 @@ void llama_context::logits_top_init(ggml_backend_t backend) {
         }
     }
     if (!lt.fn || !lt.buf) {
-        lt.k = 0;
+        lt.k   = 0;
+        lt.cut = 0.0f;
     }
     lt.k_last = lt.k;
 }
@@ -1709,14 +1716,14 @@ bool llama_context::logits_top_start(ggml_backend_t backend, ggml_tensor * t, in
     logits_top_init(backend);
 
     auto & lt = logits_top;
-    if (lt.k == 0 || n_rows > lt.MAX_ROWS || t->ne[1] != n_rows) {
+    if ((lt.k == 0 && lt.cut == 0.0f) || n_rows > lt.MAX_ROWS || t->ne[1] != n_rows) {
         return false;
     }
 
     // no graph writes here now, see logits_top_release
     void * out = ggml_backend_buffer_get_base(lt.buf.get());
     memset(out, 0xff, n_rows*lt.CAP*sizeof(llama_token_logit));
-    if (!lt.fn(backend, t, lt.k, lt.CAP, out)) {
+    if (!lt.fn(backend, t, lt.k, lt.cut, lt.CAP, out)) {
         return false;
     }
     lt.n_rows  = n_rows;
@@ -1732,17 +1739,21 @@ bool llama_context::logits_split_start(ggml_backend_t backend, const ggml_tensor
     logits_top_init(backend);
 
     auto & lt = logits_top;
-    if (lt.k == 0 || !lt.split_fn || n_rows > lt.MAX_ROWS || t->ne[1] != n_rows || x->ne[1] != n_rows) {
+    if ((lt.k == 0 && lt.cut == 0.0f) || !lt.split_fn || n_rows > lt.MAX_ROWS || t->ne[1] != n_rows || x->ne[1] != n_rows) {
         return false;
     }
 
     // less rows are read from the host for a smaller k
     const int k = lt.k_next > 0 ? lt.k_next : lt.k_last;
+    ggml_split_head head = draft_vocab->get_split();
+    if (lt.cut > 0.0f) {
+        head.cut = lt.cut;
+    }
 
     void * out = ggml_backend_buffer_get_base(lt.buf.get());
     memset(out, 0xff, n_rows*lt.CAP*sizeof(llama_token_logit));
     *lt.n_cand = 0;
-    if (!lt.split_fn(backend, &draft_vocab->get_split(), t, x, k, lt.CAP, (ggml_split_head_logit *) out, lt.n_cand)) {
+    if (!lt.split_fn(backend, &head, t, x, k, lt.CAP, (ggml_split_head_logit *) out, lt.n_cand)) {
         return false;
     }
     ggml_backend_tensor_get_async(backend, x, lt.states, 0, ggml_nbytes(x));
@@ -1810,8 +1821,8 @@ void llama_context::logits_split_check(int64_t row, int32_t k, const llama_token
         stats.diff = std::max(stats.diff, fabsf(full[top[i].id] - top[i].logit));
     }
     std::nth_element(sorted.begin(), sorted.begin() + k - 1, sorted.end(), std::greater<float>());
-    const float cut = draft_vocab->get_split().cut;
-    const float low = cut > 0.0f ? std::max(sorted[k - 1], *std::max_element(sorted.begin(), sorted.end()) - cut) : sorted[k - 1];
+    const float cut = logits_top.cut > 0.0f ? logits_top.cut : draft_vocab->get_split().cut;
+    const float low = logits_top.cut > 0.0f ? *std::max_element(sorted.begin(), sorted.end()) - cut : cut > 0.0f ? std::max(sorted[k - 1], *std::max_element(sorted.begin(), sorted.end()) - cut) : sorted[k - 1];
     for (size_t id = 0; id < found.size(); ++id) {
         if (full[id] > low && !found[id]) {
             stats.n_missing++;
@@ -1824,7 +1835,7 @@ void llama_context::logits_split_check(int64_t row, int32_t k, const llama_token
         stats.n_cand   += *logits_top.n_cand;
         stats.n_cand_max = std::max(stats.n_cand_max, (int64_t) *logits_top.n_cand);
     }
-    if (stats.n_rows%1000 == 0) {
+    if (stats.n_rows%250 == 0) {
         LLAMA_LOG_WARN("%s: %" PRId64 " rows, k = %d, rows from the host: %.1f per state, at most %" PRId64 " at once, entries differ by at most %.4f, %" PRId64 " missing, by at most %.4f\n", __func__,
             stats.n_rows, k, (double) stats.n_cand/stats.n_states, stats.n_cand_max, stats.diff, stats.n_missing, stats.missing);
     }
@@ -1882,12 +1893,14 @@ void llama_context::prefetch_tokens(const llama_token * tokens, int32_t n_prev, 
 
 const llama_token_logit * llama_context::get_logits_top_ith(int32_t i, int32_t k, size_t & n) {
     auto & lt = logits_top;
-    if (lt.n_rows == 0 || k > lt.k || !output_swaps.empty()) {
+    if (lt.n_rows == 0 || (lt.cut == 0.0f && k > lt.k) || !output_swaps.empty()) {
         return nullptr;
     }
     if (lt.split) {
-        lt.k_next = std::max(lt.k_next, k);
-        if (k > lt.k_last || *lt.n_cand > GGML_SPLIT_HEAD_CAND) {
+        if (lt.cut == 0.0f) {
+            lt.k_next = std::max(lt.k_next, k);
+        }
+        if ((lt.cut == 0.0f && k > lt.k_last) || *lt.n_cand > GGML_SPLIT_HEAD_CAND) {
             return nullptr;
         }
     }
@@ -1920,6 +1933,13 @@ const llama_token_logit * llama_context::get_logits_top_ith(int32_t i, int32_t k
         logits_split_check(row, k, res, n);
     }
     return res;
+}
+
+const llama_token_logit * llama_context::get_logits_min_p_ith(int32_t i, float p, size_t & n) {
+    if (logits_top.cut == 0.0f || !(p > 0.0f) || -logf(p) > logits_top.cut - 5e-4f) {
+        return nullptr;
+    }
+    return get_logits_top_ith(i, 1, n);
 }
 
 float * llama_context::get_logits() {
@@ -6317,6 +6337,12 @@ const llama_token_logit * llama_get_logits_top_ith(llama_context * ctx, int32_t 
     ctx->synchronize();
 
     return ctx->get_logits_top_ith(i, k, *n);
+}
+
+const llama_token_logit * llama_get_logits_min_p_ith(llama_context * ctx, int32_t i, float p, size_t * n) {
+    ctx->synchronize();
+
+    return ctx->get_logits_min_p_ith(i, p, *n);
 }
 
 float * llama_get_sampled_logits_ith(llama_context * ctx, int32_t i) {

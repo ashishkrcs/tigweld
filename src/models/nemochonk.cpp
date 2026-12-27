@@ -232,7 +232,7 @@ llama_model_nemochonk::graph::graph(const llm_graph_params & params) :
     }
     cb(x, "result_norm", -1);
     res->t_embd = x;
-    res->t_logits = draft ? build_draft_head(model.output, x) : build_lora_mm(model.output, x);
+    res->t_logits = draft ? build_draft_head(model.output, x) : build_output_head(model.output, x);
     cb(res->t_logits, "result_output", -1);
 }
 

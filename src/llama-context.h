@@ -97,6 +97,7 @@ struct llama_context {
     float * get_logits();
     float * get_logits_ith(int32_t i);
     const struct llama_token_logit * get_logits_top_ith(int32_t i, int32_t k, size_t & n);
+    const struct llama_token_logit * get_logits_min_p_ith(int32_t i, float p, size_t & n);
 
     void prefetch_tokens(const llama_token * tokens, int32_t n_prev, int32_t n_tokens);
 
@@ -432,11 +433,12 @@ private:
     // see llama_get_logits_top_ith
     struct logits_top_data {
         static constexpr int MAX_ROWS = 8;
-        static constexpr int CAP      = 256; // entries per row, unused ones have id -1
+        static constexpr int CAP      = 2048; // entries per row, unused ones have id -1
 
-        using fn_t = bool (*)(ggml_backend_t backend, const ggml_tensor * t, int k, int cap, void * out);
+        using fn_t = bool (*)(ggml_backend_t backend, const ggml_tensor * t, int k, float cut, int cap, void * out);
 
-        int                     k  = -1; // -1: not initialized, 0: not used
+        int                     k   = -1;   // -1: not initialized, 0: not used
+        float                   cut = 0.0f; // TIGWELD_DEVICE_MIN_P: the entries are all logits within this distance of the best one, k is 0 then
         fn_t                    fn = nullptr;
         ggml_backend_buffer_ptr buf;
 

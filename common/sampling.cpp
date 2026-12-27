@@ -180,6 +180,28 @@ static int32_t common_sampler_first_top_k(const llama_sampler * chain, int32_t t
     return 0;
 }
 
+// p of the min-p sampler when no active sampler of the chain comes before it, else 0
+static float common_sampler_first_min_p(const llama_sampler * chain, float min_p) {
+    static const bool enabled = [] {
+        const char * env = getenv("TIGWELD_DEVICE_MIN_P");
+        return env && atof(env) > 0.0;
+    }();
+
+    if (!enabled || min_p <= 0.0f) {
+        return 0.0f;
+    }
+
+    for (int i = 0; i < llama_sampler_chain_n(chain); ++i) {
+        const char * name = llama_sampler_name(llama_sampler_chain_get(const_cast<llama_sampler *>(chain), i));
+        if (name[0] == '?') {
+            continue; // not active
+        }
+        return strcmp(name, "min-p") == 0 ? min_p : 0.0f;
+    }
+
+    return 0.0f;
+}
+
 struct common_sampler {
     common_params_sampling params;
 
@@ -197,6 +219,7 @@ struct common_sampler {
     std::mt19937 rng;
 
     int32_t first_top_k = 0; // see common_sampler_first_top_k
+    float   first_min_p = 0.0f;
 
     void reset() {
         prev.clear();
@@ -240,6 +263,16 @@ struct common_sampler {
                 });
                 cur.resize(first_top_k);
                 cur_p = { cur.data(), cur.size(), -1, true };
+                return;
+            }
+            if (const auto * top = first_min_p > 0.0f && !all_tokens ? llama_get_logits_min_p_ith(ctx, idx, first_min_p, &n_top) : nullptr) {
+                cur.resize(n_top);
+                for (size_t i = 0; i < n_top; ++i) {
+                    cur[i] = llama_token_data{top[i].id, top[i].logit, 0.0f};
+                }
+                // the order of the full logits, the min-p sampler takes out what is below its limit
+                std::sort(cur.begin(), cur.end(), [](const llama_token_data & a, const llama_token_data & b) { return a.id < b.id; });
+                cur_p = { cur.data(), cur.size(), -1, false };
                 return;
             }
             const auto * logits = llama_get_logits_ith(ctx, idx);
@@ -543,6 +576,7 @@ struct common_sampler * common_sampler_init(
         // mix it, the chain and the draft are seeded from this one too
         /* .rng     = */ std::mt19937(llama_sampler_get_seed(chain) ^ 0x9e3779b9u),
         /* .first_top_k = */ params.mirostat == 0 ? common_sampler_first_top_k(chain, params.top_k) : 0,
+        /* .first_min_p = */ params.mirostat == 0 ? common_sampler_first_min_p(chain, params.min_p) : 0.0f,
     };
 
     return result;
@@ -628,6 +662,7 @@ struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
         /* .cur_p   = */ gsmpl->cur_p,
         /* .rng     = */ gsmpl->rng,
         /* .first_top_k = */ gsmpl->first_top_k,
+        /* .first_min_p = */ gsmpl->first_min_p,
     };
 }
 
@@ -650,6 +685,7 @@ void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
     dst->cur_p.data = src->cur_p.data ? dst->cur.data() : nullptr; // re-point to dst's buffer
     dst->rng        = src->rng;
     dst->first_top_k = src->first_top_k;
+    dst->first_min_p = src->first_min_p;
     dst->t_total_us = src->t_total_us;
 }
 

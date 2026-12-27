@@ -22,7 +22,7 @@ std::shared_ptr<llama_draft_vocab> llama_draft_vocab::create(const llama_model &
     const char * path_dirs = getenv("TIGWELD_SPLIT_HEAD");
     if (split && (path_dirs == nullptr || path_dirs[0] == 0 || !ggml_backend_buffer_is_host(output->buffer) || model.dev_output() == nullptr ||
             output->ne[1] != model.vocab.n_tokens() ||
-            !(output->ne[0] == GGML_SPLIT_HEAD_EMBD ? output->type == GGML_TYPE_Q6_K : output->ne[0] > GGML_SPLIT_HEAD_EMBD && output->ne[0]%512 == 0 && output->type == GGML_TYPE_Q3_K))) {
+            !(output->ne[0] == GGML_SPLIT_HEAD_EMBD ? output->type == GGML_TYPE_Q6_K : output->ne[0] > GGML_SPLIT_HEAD_EMBD && output->ne[0]%512 == 0 && (output->type == GGML_TYPE_Q3_K || output->type == GGML_TYPE_IQ4_XS)))) {
         return nullptr;
     }
 
@@ -141,6 +141,7 @@ bool llama_draft_vocab::create_split(const llama_model & model, const char * pat
     split.n_vocab = n_vocab;
     split.n_list  = list.size();
     split.rows    = output->data;
+    split.type    = output->type;
     split.row_stride = output->nb[1];
     if (wide) {
         // the pages of the model file are not pinned

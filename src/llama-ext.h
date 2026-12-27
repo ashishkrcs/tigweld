@@ -297,3 +297,6 @@ struct llama_token_logit {
 // at least the k largest logits of output i, in no order; nullptr if they are not available, use llama_get_logits_ith() then
 // call it before any other context decodes
 LLAMA_API const llama_token_logit * llama_get_logits_top_ith(struct llama_context * ctx, int32_t i, int32_t k, size_t * n);
+
+// TIGWELD_DEVICE_MIN_P=p: the same for all logits whose probability is at least p times the largest one
+LLAMA_API const llama_token_logit * llama_get_logits_min_p_ith(struct llama_context * ctx, int32_t i, float p, size_t * n);

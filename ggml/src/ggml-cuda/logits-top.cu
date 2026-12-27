@@ -27,7 +27,8 @@ static __global__ void logits_top_max(const float * x, float * part_max, const i
 }
 
 // the k-th largest of the part maxima: k values of the row are not below it
-static __global__ void logits_top_threshold(const float * part_max, float * threshold, int * count, const int k) {
+// k = 0: the largest one minus cut
+static __global__ void logits_top_threshold(const float * part_max, float * threshold, int * count, const int k, const float cut) {
     __shared__ float s[TOP_PARTS];
     const int row = blockIdx.x;
     const int i   = threadIdx.x;
@@ -40,8 +41,8 @@ static __global__ void logits_top_threshold(const float * part_max, float * thre
     for (int j = 0; j < TOP_PARTS; ++j) {
         rank += s[j] > v || (s[j] == v && j < i);
     }
-    if (rank == k - 1) {
-        threshold[row] = v;
+    if (rank == max(k - 1, 0)) {
+        threshold[row] = k == 0 ? v - cut : v;
         count[row]     = 0;
     }
 }
@@ -65,8 +66,8 @@ static __global__ void logits_top_select(const float * x, const float * threshol
     }
 }
 
-bool ggml_backend_cuda_logits_top(ggml_backend_t backend, const ggml_tensor * t, int k, int cap, void * out) {
-    if (!ggml_backend_is_cuda(backend) || t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t) || !ggml_is_matrix(t) || k < 1 || k > TOP_PARTS || t->ne[0] < TOP_PARTS*WARP_SIZE) {
+bool ggml_backend_cuda_logits_top(ggml_backend_t backend, const ggml_tensor * t, int k, float cut, int cap, void * out) {
+    if (!ggml_backend_is_cuda(backend) || t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t) || !ggml_is_matrix(t) || k < (cut > 0.0f ? 0 : 1) || k > TOP_PARTS || t->ne[0] < TOP_PARTS*WARP_SIZE) {
         return false;
     }
     cudaPointerAttributes attr;
@@ -87,7 +88,7 @@ bool ggml_backend_cuda_logits_top(ggml_backend_t backend, const ggml_tensor * t,
 
     cudaStream_t stream = ctx.stream();
     logits_top_max      <<<dim3(TOP_BLOCKS, nrows), TOP_THREADS, 0, stream>>>((const float *) t->data, part_max, n);
-    logits_top_threshold<<<nrows,                   TOP_PARTS,   0, stream>>>(part_max, threshold, count, k);
+    logits_top_threshold<<<nrows,                   TOP_PARTS,   0, stream>>>(part_max, threshold, count, k, cut);
     logits_top_select   <<<dim3(TOP_BLOCKS, nrows), TOP_THREADS, 0, stream>>>((const float *) t->data, threshold, count, (int2 *) out, n, cap);
     CUDA_CHECK(cudaGetLastError());
     return true;
