@@ -1,0 +1,28 @@
+name: Report
+description: Something does not build, does not start, or gives wrong text or bad speed
+body:
+  - type: markdown
+    attributes:
+      value: >
+        tigweld is a fork of llama.cpp for one PC. Please report problems of this fork here, and not to llama.cpp.
+        If plain llama.cpp has the same problem, it belongs [there](https://github.com/ggml-org/llama.cpp/issues).
+        This is a project of one person, so an answer can take a while.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: how
+    attributes:
+      label: How can we see it too?
+      description: The commit, the model file, the start command with all `TIGWELD_` switches, the card, the CPU, the size of the RAM, the versions of CUDA and of the compiler.
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: Log
+      description: Please look for private text in it before you send it.
+      render: shell
