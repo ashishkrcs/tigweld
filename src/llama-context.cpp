@@ -1808,21 +1808,50 @@ void llama_context::logits_split_full(const float * x, int64_t n_rows, float * o
     }
 }
 
-// TIGWELD_SPLIT_HEAD_CHECK=1: compare the entries with the full logits of the CPU, which have other rounding errors
+// the logit with the rounding of the device: 8 bits per value of the state, with a scale for each 32 values
+static float split_head_logit_ref(const ggml_split_head & h, const ggml_tensor * output, const float * x, int32_t id, std::vector<float> & row) {
+    row.resize(h.n_embd);
+    ggml_get_type_traits(output->type)->to_float((const char *) output->data + id*output->nb[1], row.data(), h.n_embd);
+    double sum = 0.0;
+    for (int64_t i0 = 0; i0 < h.n_embd; i0 += 32) {
+        float amax = 0.0f;
+        for (int64_t i = i0; i < i0 + 32; ++i) {
+            amax = std::max(amax, fabsf(x[i]));
+        }
+        const float d = amax/127.0f;
+        if (d == 0.0f) {
+            continue;
+        }
+        double part = 0.0;
+        for (int64_t i = i0; i < i0 + 32; ++i) {
+            part += (double) row[i]*roundf(x[i]/d);
+        }
+        sum += part*ggml_fp16_to_fp32(ggml_fp32_to_fp16(d));
+    }
+    const float v = h.scale != 0.0f ? h.scale*(float) sum : (float) sum;
+    return h.cap > 0.0f ? h.cap*tanhf(v/h.cap) : v;
+}
+
+// TIGWELD_SPLIT_HEAD_CHECK=1: compare the entries with the full logits of the CPU, which have other rounding errors, so close calls are computed again with split_head_logit_ref()
 void llama_context::logits_split_check(int64_t row, int32_t k, const llama_token_logit * top, size_t n) {
     static struct {
         int64_t n_rows     = 0;
         int64_t n_states   = 0;
         int64_t n_cand     = 0;
         int64_t n_cand_max = 0;
-        int64_t n_missing  = 0;    // tokens that the CPU puts above the k-th best entry
-        float   missing    = 0.0f; // the largest distance of one
+        int64_t n_close    = 0;    // tokens without an entry that the CPU puts near or above the threshold
+        int64_t n_missing  = 0;    // of these, the ones that should have an entry
+        float   missing    = 0.0f; // the largest distance of one from the threshold
         float   diff       = 0.0f; // the largest difference of an entry
+        float   diff_cpu   = 0.0f; // the same to the logits of the CPU
     } stats;
 
     logits_top_fetch();
     const float * full = logits.data + row*model.vocab.n_tokens();
+    const float * x    = logits_top.states + row*model.output->ne[0];
+    const ggml_split_head & h = draft_vocab->get_split();
 
+    std::vector<float> weights;
     std::vector<float> sorted(n);
     std::vector<bool>  found(model.vocab.n_tokens());
     for (size_t i = 0; i < n; ++i) {
@@ -1831,15 +1860,20 @@ void llama_context::logits_split_check(int64_t row, int32_t k, const llama_token
             LLAMA_LOG_WARN("%s: token %d is there twice\n", __func__, top[i].id);
         }
         found[top[i].id] = true;
-        stats.diff = std::max(stats.diff, fabsf(full[top[i].id] - top[i].logit));
+        stats.diff     = std::max(stats.diff,     fabsf(split_head_logit_ref(h, model.output, x, top[i].id, weights) - top[i].logit));
+        stats.diff_cpu = std::max(stats.diff_cpu, fabsf(full[top[i].id] - top[i].logit));
     }
     std::nth_element(sorted.begin(), sorted.begin() + k - 1, sorted.end(), std::greater<float>());
-    const float cut = logits_top.cut > 0.0f ? logits_top.cut : draft_vocab->get_split().cut;
+    const float cut = logits_top.cut > 0.0f ? logits_top.cut : h.cut;
     const float low = logits_top.cut > 0.0f ? *std::max_element(sorted.begin(), sorted.end()) - cut : cut > 0.0f ? std::max(sorted[k - 1], *std::max_element(sorted.begin(), sorted.end()) - cut) : sorted[k - 1];
     for (size_t id = 0; id < found.size(); ++id) {
-        if (full[id] > low && !found[id]) {
-            stats.n_missing++;
-            stats.missing = std::max(stats.missing, full[id] - low);
+        if (full[id] > low - 0.5f && !found[id]) {
+            stats.n_close++;
+            const float dist = split_head_logit_ref(h, model.output, x, id, weights) - low;
+            if (dist > 1e-3f) {
+                stats.n_missing++;
+                stats.missing = std::max(stats.missing, dist);
+            }
         }
     }
     stats.n_rows++;
@@ -1849,8 +1883,8 @@ void llama_context::logits_split_check(int64_t row, int32_t k, const llama_token
         stats.n_cand_max = std::max(stats.n_cand_max, (int64_t) *logits_top.n_cand);
     }
     if (stats.n_rows%250 == 0) {
-        LLAMA_LOG_WARN("%s: %" PRId64 " rows, k = %d, rows from the host: %.1f per state, at most %" PRId64 " at once, entries differ by at most %.4f, %" PRId64 " missing, by at most %.4f\n", __func__,
-            stats.n_rows, k, (double) stats.n_cand/stats.n_states, stats.n_cand_max, stats.diff, stats.n_missing, stats.missing);
+        LLAMA_LOG_WARN("%s: %" PRId64 " rows, k = %d, rows from the host: %.1f per state, at most %" PRId64 " at once, entries differ by at most %.5f (CPU: %.4f), %" PRId64 " missing of %" PRId64 " close ones, by at most %.4f\n", __func__,
+            stats.n_rows, k, (double) stats.n_cand/stats.n_states, stats.n_cand_max, stats.diff, stats.diff_cpu, stats.n_missing, stats.n_close, stats.missing);
     }
 }
 

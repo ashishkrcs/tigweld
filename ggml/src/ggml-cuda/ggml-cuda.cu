@@ -826,7 +826,7 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
 
             static const bool pool_log = getenv("TIGWELD_POOL_LOG") != nullptr && atoi(getenv("TIGWELD_POOL_LOG")) != 0;
             if (pool_log) {
-                GGML_LOG_INFO("%s: pool %p has %.1f MiB, %.1f MiB more for %.1f MiB of %s\n", __func__, (void *) this,
+                GGML_LOG_WARN("%s: pool %p has %.1f MiB, %.1f MiB more for %.1f MiB of %s\n", __func__, (void *) this,
                     pool_size/1024.0/1024.0, reserve_size/1024.0/1024.0, size/1024.0/1024.0, ggml_cuda_running != nullptr ? ggml_cuda_running->name : "?");
             }
 
