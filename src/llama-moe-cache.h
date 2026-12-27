@@ -104,6 +104,13 @@ public:
     ggml_tensor * build_host_sum(const llm_graph_context & g, const llama_moe_cache_lookup & lookup,
             ggml_tensor * cur, ggml_tensor * weights, ggml_tensor * gate, ggml_tensor * up, ggml_tensor * down) const;
 
+    // TIGWELD_MOE_SCRATCH_MIB: the experts that the device gets while the host sum runs, a second pass after it computes them
+    // their slots [n_expert_used, n_tokens], -1 for the other experts, or nullptr if there is no second pass
+    ggml_tensor * build_scratch(const llm_graph_context & g, const llama_moe_cache_lookup & lookup) const;
+
+    // the experts of w that these slots are for
+    ggml_tensor * get_scratch(const ggml_tensor * w, int32_t il) const;
+
     // weight or input scales of w on the cache device: in cache-slot order, or a copy of the per-tensor scale
     ggml_tensor * get_scales(const ggml_tensor * w, llama_moe_cache_scale kind, int32_t il) const;
 
