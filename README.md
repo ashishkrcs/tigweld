@@ -1,103 +1,100 @@
-# llama.cpp
+# tigweld
 
-![llama.cpp](https://raw.githubusercontent.com/ggml-org/llama-brand/refs/heads/master/logo/svg/cover/llama-cpp/cover-llama-cpp-dark.svg)
+A fork of [llama.cpp](https://github.com/ggml-org/llama.cpp) that runs three large language models, one at a time, on one ordinary PC. Its graphics card is from 2018 and has 8 GB.
 
-<div align="center">
+| | Qwen4 35B A3B | NemoChonk-Nano 95B A7B | Muse Glimmer 1.5 30B |
+|---|---|---|---|
+| Kind | mixture of experts | mixture of experts | dense |
+| Weights | 16.6 GB, and a word table of 41 GB | 34.1 GB | 11.0 GB |
+| Context | 1,048,576 tokens | 409,600 tokens | 400,128 tokens |
+| Writes, with 4K / **32K** / 128K tokens in the chat | 158 / **184** / 179 tok/s | 75 / **77** / 66 tok/s | 43 / **38** / 31 tok/s |
+| Reads 4K / **32K** / 128K tokens | 1,908 / **2,585** / 2,440 tok/s | 1,225 / **1,559** / 1,468 tok/s | 542 / **516** / 426 tok/s |
+| llama.cpp on the same PC, 32K | writes 32, reads 645 tok/s | writes 13, reads 184 tok/s | writes 3.5, reads 313 tok/s |
+| Details | [qwen4.md](docs/tigweld/qwen4.md) | [nano.md](docs/tigweld/nano.md) | [glimmer.md](docs/tigweld/glimmer.md) |
 
-<b>LLM inference in C/C++</b>
+<picture><source media="(prefers-color-scheme: dark)" srcset="docs/tigweld/writes-dark.svg"><img width="49%" alt="Writing with 32,800 tokens in the chat, llama.cpp and tigweld. Qwen4: 32 and 184 tok/s. Nano: 13 and 77 tok/s. Glimmer: 3.5 and 38 tok/s." src="docs/tigweld/writes-light.svg"></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="docs/tigweld/reads-dark.svg"><img width="49%" alt="Reading 32,800 tokens, llama.cpp and tigweld. Qwen4: 645 and 2,585 tok/s. Nano: 184 and 1,559 tok/s. Glimmer: 313 and 516 tok/s." src="docs/tigweld/reads-light.svg"></picture>
 
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://opensource.org/licenses/MIT)
-[![Release](https://img.shields.io/github/v/release/ggml-org/llama.cpp?color=brightgreen)](https://github.com/ggml-org/llama.cpp/releases?q=tag:v1)
-[![Nightly](https://img.shields.io/github/v/release/ggml-org/llama.cpp?label=nightly&filter=b*&color=orange)](https://github.com/ggml-org/llama.cpp/releases?q=b)
-[![Server](https://img.shields.io/github/actions/workflow/status/ggml-org/llama.cpp/server.yml?label=Server)](https://github.com/ggml-org/llama.cpp/actions/workflows/server.yml)
-[![Docker](https://img.shields.io/github/actions/workflow/status/ggml-org/llama.cpp/docker.yml?label=Docker)](https://github.com/ggml-org/llama.cpp/actions/workflows/docker.yml)
-[![Winget](https://img.shields.io/github/actions/workflow/status/ggml-org/llama.cpp/winget.yml?label=Winget)](https://github.com/ggml-org/llama.cpp/actions/workflows/winget.yml)
+Measured on December 27, 2026 with the code of f138bf70f (the later changes are only for Glimmer) and [bench.py](scripts/tigweld/bench.py). It sends source files of this repository and a question about them, and the model answers with 512 tokens. Nothing comes from a cache. Each number is the mean of three runs. One run each: Glimmer at 128K, and llama.cpp with Nano and with Glimmer. The first request after a start is slower, it is part of the numbers for 4K. llama.cpp is [f81a5a7](https://github.com/ggml-org/llama.cpp/tree/f81a5a79b057ddc4f09ca02718eaa037b16dc07b), the base of this fork, on the same day, with the fastest of the settings that we tried and with a shorter context, which leaves it more of the card. Qwen4 and Nano ran, also with llama.cpp, as uncensored copies of the files that we link to: the copy of Qwen4 has the same size, the one of Nano is 0.2 GB larger. The model pages have every single run and the settings.
 
-[v1.0.0](https://huggingface.co/blog/ggml-org/llama-cpp-v1) / [ggml](https://github.com/ggml-org/ggml) / [ops](https://github.com/ggml-org/llama.cpp/blob/master/docs/ops.md) / [maintainer PRs](https://github.com/ggml-org/llama.cpp/pulls?q=is%3Apr%20is%3Aopen%20draft%3AFalse%20(author%3Asanmai%20OR%20author%3Argerganov%20OR%20author%3AKitaitiMakoto%20OR%20author%3Adanbev%20OR%20author%3Aaldehir%20OR%20author%3Amax-krasnyansky%20OR%20author%3ACISC%20OR%20author%3Aggerganov%20OR%20author%3Aam17an%20OR%20author%3Ajhen0409%20OR%20author%3Abartowski1182%20OR%20author%3Anikwen%20OR%20author%3Ahipudding%20OR%20author%3Aravi9%20OR%20author%3AServeurpersoCom%20OR%20author%3Athelittlefireman%20OR%20author%3Apwilkin%20OR%20author%3Areeselevine%20OR%20author%3Angxson%20OR%20author%3Ajeffbolznv%20OR%20author%3Amarty1885%20OR%20author%3A0cc4m%20OR%20author%3ATitaniumtown%20OR%20author%3Aangt%20OR%20author%3AIMbackK%20OR%20author%3Aarthw%20OR%20author%3AJohannesGaessler%20OR%20author%3AORippler%20OR%20author%3Aruixiang63%20OR%20author%3Axctan%20OR%20author%3AmasterFoad%20OR%20author%3Aallozaur%20OR%20author%3AAndreas-Krebbel%20OR%20author%3Ayomaytk%20OR%20author%3Aaendk%20OR%20author%3Awine99%20OR%20author%3Agaugarg-nv%20OR%20author%3Ataronaeo%20OR%20author%3Aforforever73%20OR%20author%3Achaxu01%20OR%20author%3Alhez%20OR%20author%3AAlekseiNikiforovIBM%20OR%20author%3Anetrunnereve%20OR%20author%3Afairydreaming%20OR%20author%3Aynankani%20OR%20author%3Aanujj%20OR%20author%3AAaronStGeorge%20OR%20author%3Aanavp-nvidia%20OR%20author%3AGeramy%20OR%20author%3Atboinovski1%20OR%20author%3Awanghqc)%20sort%3Aupdated-desc) / [dev stats](https://github.com/ggml-org/llama.cpp-dev) / [lib llama API](https://github.com/ggml-org/llama.cpp/issues/9289) / [llama-server REST API](https://github.com/ggml-org/llama.cpp/issues/9291)
+The model pages also tell how it got there and what does not work.
 
-</div>
+**This is made for exactly one PC.** The kernels (the small programs that run on the card) are written for its card, the threads for its CPU, and the sizes in the start scripts for these model files. It is not a faster llama.cpp for everybody. If your PC is different, take it as a collection of ideas with measurements.
 
-## Description
+## What is in it
 
-The main goal of `llama.cpp` is to enable LLM (and MLLM) inference with minimal setup and state-of-the-art performance on a wide range of hardware - locally and in the cloud.
+The weights take 11 to 34 GB and the card has 8 GB. So the work is about three questions: which bytes are on the card, who computes the rest, and who waits for whom.
 
-The `llama.cpp` project is built on top of the [ggml](https://github.com/ggml-org/ggml) library.
+Qwen4 and Nano are mixtures of experts. Most of their weights are hundreds of small networks per layer, the experts, and a token uses only 8 or 10 of them per layer. The ones that are used most (hot) are on the card, the others in RAM. Nano does not fit in the RAM either, so its experts that are hardly used (cold) stay on the SSD. Glimmer is dense: each token needs all weights.
 
-## Quick start
-
-A few options to get `llama.cpp` installed on your machine:
-
-```bash
-# curl
-curl -LsSf https://llama.app/install.sh | sh
-
-# powershell
-irm https://llama.app/install.ps1 | iex
+```mermaid
+flowchart LR
+    SSD["SSD<br>cold experts, word table, saved chats"]
+    RAM["RAM, 32 GB<br>experts, chat memory of Qwen4, exact rows of the output matrix"]
+    CPU["CPU, 12 cores<br>experts and neurons that are not on the card"]
+    GPU["Card, 8 GB<br>attention, recurrent layers, hot experts, chat memory of Nano and Glimmer, rough output matrix"]
+    SSD -- "3 GB/s" --> RAM
+    RAM -- "PCIe, 12.8 GB/s" --> GPU
+    RAM --> CPU
+    CPU <-- "flags in RAM" --> GPU
 ```
 
-- Visit https://llama.app and follow the instructions
-- Run with Docker - see our [Docker documentation](docs/docker.md)
-- Download pre-built binaries from the [releases page](https://github.com/ggml-org/llama.cpp/releases)
-- Build from source by cloning this repository - check out [our build guide](docs/build.md)
+- **Idle card memory holds experts.** llama.cpp already keeps experts in the compute buffer while no large prompt needs it. Here the cache also gets the chat memory (K/V) that the chat has not reached yet and most of the other free card memory, until somebody needs it. Qwen4: 59.5 -> 45.5 ms per step with the compute buffer and the chat memory. About 3 of these 14 ms come from the part that llama.cpp has too (one run). A step makes some drafts, checks them in one pass of the model and writes one or more tokens. [More](docs/tigweld/how-it-works.md#idle-card-memory-holds-experts)
+- **A model that does not fit in the RAM.** Nano takes 34.1 GB, and the system and other programs need RAM too. The most used experts are on the card, the next ones in RAM, the rest is read from the SSD. In a test chat of 292,000 tokens, 0.6 to 2.5% of the uses waited for the SSD while the model wrote. [More](docs/tigweld/how-it-works.md#a-model-that-does-not-fit-in-the-ram)
+- **A million tokens of chat with 8 GB.** Each attention layer of Qwen4 reads only about 2,000 tokens of the chat for a new token, however long the chat is. So the chat is in RAM, the card has an index of it and the parts that were used last, and a kernel fetches the other parts by itself. [More](docs/tigweld/how-it-works.md#a-million-tokens-with-8-gb)
+- **The card waits for the CPU by itself.** The card gets the work of a whole step in a few pieces, and not one kernel after the other. Some of the kernels wait for a flag in RAM, which the CPU sets when its experts are done. [More](docs/tigweld/how-it-works.md#the-card-waits-for-the-cpu-by-itself)
+- **Several operations as one kernel, for 1 to 8 tokens.** That is the size of a step while a model writes. A merged kernel reads the same numbers once, a chain of small kernels reads them several times. [More](docs/tigweld/how-it-works.md#kernels-for-1-to-8-tokens)
+- **The output matrix is split.** A copy with 1 or 2 bits per value rules out the words that have almost no chance to win, and the card reads the exact rows of the few others from RAM. That frees about 240 MiB for experts. [More](docs/tigweld/how-it-works.md#the-output-matrix-is-split)
+- **Dense layers are split by neurons.** The card and the CPU compute the same layer of Glimmer at the same time, while the weights of the next ones arrive over PCIe. [More](docs/tigweld/how-it-works.md#dense-layers-are-split-by-neurons)
+- **Prompts stream.** The experts of the next layer arrive while the card computes this one. Together with batches of 4,096 tokens and new kernels for them, Qwen4 reads 32,820 tokens at 2,585 tok/s. llama.cpp reads them at 645 tok/s with its options for such a model, and at 398 with its default settings. [More](docs/tigweld/how-it-works.md#prompts)
+- **Lists in place of masks.** The attention of Nano picks 2,048 keys for each token, so it reads only those and not the whole chat. In a test of one layer with 256 new tokens and a chat of 131,072 tokens, search and attention took 3.7 ms in place of 21.4. [More](docs/tigweld/how-it-works.md#lists-in-place-of-masks)
+- **Drafts that are worth their time.** A guess only goes into the check if its chance to be right is worth the time that it costs. [More](docs/tigweld/how-it-works.md#drafts)
+- **The chat goes first.** Side requests of an agent, such as titles and summaries, stop when a message of the chat comes, keep their state and go on later. The start script of Nano turns this on, the one of Glimmer only for long jobs, the one of Qwen4 not at all. [More](docs/tigweld/how-it-works.md#server)
 
-Once installed:
+[How it works](docs/tigweld/how-it-works.md) explains these and more, with the numbers, the [related work](docs/tigweld/how-it-works.md#related-work) and [what did not work](docs/tigweld/how-it-works.md#what-did-not-work).
+
+## The PC
+
+| | |
+|---|---|
+| Card | NVIDIA RTX 2070, 8 GB (Turing), PCIe 3.0 x16. It also shows the desktop |
+| CPU | AMD Ryzen 9 3900X, 12 cores, 4 x 16 MB of L3 cache, AVX2 |
+| RAM | 32 GB of DDR4-3600, two channels. It ran at 2133 MT/s until December 24, 2026, and some numbers on these pages are from before that |
+| SSD | Samsung 970 EVO Plus, 500 GB, NVMe |
+| System | Arch Linux, CUDA 13.5, GCC 16 |
+
+## Try it
 
 ```sh
-# Download and run a model directly from Hugging Face
-llama cli -hf ggml-org/Qwen3.5-0.8B-GGUF
+cmake -B build -DCMAKE_BUILD_TYPE=Release -DGGML_CUDA=ON -DGGML_NATIVE=ON -DCMAKE_CUDA_ARCHITECTURES=75
+cmake --build build -j 8 --target llama-server
 
-# Launch OpenAI-compatible API server
-llama serve -hf ggml-org/Qwen3.5-0.8B-GGUF
+MODELS=~/models scripts/tigweld/run-qwen4.sh
 ```
 
-<table align="center">
-    <tr>
-        <td align="center" width=50%>
-            <img width="1310" height="888" alt="VLM session with `llama cli`" src="https://github.com/user-attachments/assets/88726b48-1713-48aa-a525-95a02e78afc4" />
-            <i>VLM session with <b>llama cli</b></i>
-        </td>
-        <td align="center">
-            <img width="1392" height="958" alt="Llama Chat, the built-in chat app, against `llama serve` running Qwen 3.6" src="https://github.com/user-attachments/assets/b402f972-2e32-4def-8771-8d849f08cf2e" />
-            <i>Llama Chat, the built-in chat app, against <b>llama serve</b></i>
-        </td>
-    </tr>
-<table>
+[scripts/tigweld](scripts/tigweld/README.md) has one start script per model, the links to the model files and a small benchmark. The speeds in the table were measured with side files that are not in this repository. Without them the scripts still run the models, but slower, and Nano has no drafts. The same page tells what the files hold.
 
-## Documentation
+Most changes are switches (`TIGWELD_...`), and nearly all of these are off by default. [switches.md](docs/tigweld/switches.md) lists them, with what each one needs and if it can change the text. A few changes are [always on](docs/tigweld/switches.md#always-on).
 
-#### Tools
+## What to expect elsewhere
 
-- [cli](tools/cli/README.md)
-- [completion](tools/completion/README.md)
-- [server](tools/server/README.md)
-- [Text-to-speech (TTS) models](docs/multimodal/tts.md)
-- [GBNF grammars](grammars/README.md)
+- **Another NVIDIA card:** the kernels are written for Turing (`-DCMAKE_CUDA_ARCHITECTURES=75`) and tested on this card only. Newer cards should build, the best sizes will be different.
+- **Another system:** only Linux on an x86-64 CPU with AVX2, GCC and CUDA is built and tested. Windows, macOS, ARM, clang and AMD cards will most likely not even compile. Use llama.cpp there.
+- **Another model:** most switches look for the exact shape of these three models and do nothing when they do not find it.
+- **More than one user:** the server is tuned for one chat at a time.
 
-#### Development
+## How it was made
 
-- [How to build](docs/build.md)
-- [Running on Docker](docs/docker.md)
-- [Build on Android](docs/android.md)
-- [Multi-GPU usage](docs/multi-gpu.md)
-- [Performance troubleshooting](docs/development/token_generation_performance_tips.md)
-- [GGML tips & tricks](https://github.com/ggml-org/llama.cpp/wiki/GGML-Tips-&-Tricks)
-- [XCFramework](docs/xcframework.md)
-- [Completions](docs/completions.md)
-- [Models](docs/models.md)
-- [Release process](docs/release.md)
+One person and [Claude Code](https://claude.com/claude-code), in December 2026. Nearly all code that this fork adds to llama.cpp was written by Claude. Most steps were measured on this PC against the build without them, and many ideas did not survive that. The numbers are from one PC, mostly from one to three runs, and the pages say so where it matters. Names like d35d96cd2 on these pages are commits of this repository. Its history is a cleaned copy of ours: our lab notes are not in it, many messages are new, and the commits show the day but not the time. Only its last state was built and tested in this form.
 
-## Contributing
+If something here is broken, it is our fault: please do not report it to llama.cpp. The base is [f81a5a7](https://github.com/ggml-org/llama.cpp/tree/f81a5a79b057ddc4f09ca02718eaa037b16dc07b) of December 2026, and its README is in [README.llama.cpp.md](README.llama.cpp.md).
 
-- Contributors can open PRs
-- Collaborators will be invited based on contributions
-- Maintainers can push to branches in the `llama.cpp` repo and merge PRs into the `master` branch
-- Any help with managing issues, PRs and projects is very appreciated!
-- Read the [CONTRIBUTING.md](CONTRIBUTING.md) for more information
+## Credits
 
-## Acknowledgements
+- [llama.cpp and ggml](https://github.com/ggml-org/llama.cpp) and their authors. Everything here stands on their work, also the expert cache, the drafts and the prompt cache that this fork extends.
+- Pull requests of llama.cpp that are in here but not in our base: [#31156](https://github.com/ggml-org/llama.cpp/pull/31156) by am17an (graphs of several lengths), [#35590](https://github.com/ggml-org/llama.cpp/pull/35590) by HeisenBug-QAQ (tool arguments of Muse), [#35371](https://github.com/ggml-org/llama.cpp/pull/35371) by budiony (DFlash2 without needless copies), [#35176](https://github.com/ggml-org/llama.cpp/pull/35176) by orangedude27 (the attention of Nano reads only the keys that its index picks).
+- More from llama.cpp that gave us the idea, the code here is our own: [#35243](https://github.com/ggml-org/llama.cpp/pull/35243) and [#35307](https://github.com/ggml-org/llama.cpp/pull/35307) by JohannesGaessler (the kernels for prompts turn IQ2_XS and IQ2_S into 8-bit blocks), [#35767](https://github.com/ggml-org/llama.cpp/pull/35767) by Lin-Fusion for [issue #35562](https://github.com/ggml-org/llama.cpp/issues/35562) by xploit9 (attention sums in FP32).
+- The models: [Qwen4 35B A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B), [NemoChonk-Nano 95B A7B](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview), [Muse Glimmer 1.5 30B](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B). The small files of all three are by [ISTA-DASLab](https://huggingface.co/ISTA-DASLab) (GSQ and RCO), the draft model of Glimmer is by [ARRANCORE](https://huggingface.co/ARRANCORE/DFlash2-Muse-Glimmer-1.5-30B-LowVRAM).
+- Other engines and papers had some of these ideas before us, among them Strata, PolyStrata, Basalt, Qwen4-8G-Turbo, ChonkStream, Scream-P100 and Ostinato: [Related work](docs/tigweld/how-it-works.md#related-work).
 
-- [yhirose/cpp-httplib](https://github.com/yhirose/cpp-httplib) - Single-header HTTP server, used by `llama-server` - MIT license
-- [google/wuffs](https://github.com/google/wuffs) - Single-file image format decoder, used by multimodal subsystem - Apache 2.0 or MIT license
-- [nlohmann/json](https://github.com/nlohmann/json) - Single-header JSON library, used by various tools/examples - MIT License
-- [mackron/miniaudio](https://github.com/mackron/miniaudio) - Single-header audio format decoder, used by multimodal subsystem - Public domain
-- [sheredom/subprocess.h](https://github.com/sheredom/subprocess.h) - Single-header process launching solution for C and C++ - Public domain
+MIT license, like llama.cpp. The models have their own licenses.

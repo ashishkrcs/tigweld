@@ -1,3 +1,5 @@
+tigweld is a fork of llama.cpp for one PC. The text below is the guide of llama.cpp. Changes that help other PCs and models too belong there. The file CODEOWNERS that it names is not in this fork.
+
 # Contributors
 
 The project differentiates between 3 levels of contributors:
