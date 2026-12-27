@@ -54,6 +54,7 @@ private:
     std::vector<std::function<void(bool)>>    callback_sleeping_state;
     std::function<void(void)>                 callback_idle;
     int64_t                                   idle_ms = -1;
+    std::function<bool(void)>                 callback_wait;
 
 public:
     ~server_queue() { worker_stop(); }
@@ -146,6 +147,13 @@ public:
     void on_idle(int64_t ms, std::function<void(void)> callback) {
         idle_ms       = ms;
         callback_idle = std::move(callback);
+    }
+
+    // Register the function to be called on the main thread about once per second while there is no task
+    // it returns true if the slots have work again, then they are updated
+    // note: caller does not hold mutex_tasks
+    void on_wait(std::function<bool(void)> callback) {
+        callback_wait = std::move(callback);
     }
 
     // Register callback for sleeping state change; multiple callbacks are allowed

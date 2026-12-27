@@ -545,6 +545,15 @@ struct server_slot_stats {
         t_gen_last = ggml_time_us();
     }
 
+    // the task did not run for this time
+    void skip_time(int64_t t_us) {
+        for (int64_t * t : { &t_start, &t_prompt_last, &t_gen_last }) {
+            if (*t > 0) {
+                *t += t_us;
+            }
+        }
+    }
+
     // these are time durations
     int64_t t_elapsed_us() const {
         return ggml_time_us() - t_start;

@@ -3264,7 +3264,8 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 ggml_cuda_weight_ring_begin(node, cuda_ctx->stream());
 
                 ggml_cuda_next_read_set(cgraph, i);
-                int nodes_to_skip = ggml_cuda_fusion_disabled() ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
+                const bool can_fuse = !ggml_cuda_fusion_disabled() && ggml_cuda_weight_ring_can_fuse(node);
+                int nodes_to_skip = can_fuse ? ggml_cuda_try_fuse(cuda_ctx, cgraph, i) : 0;
 
                 // only the first node of a fused group can join
                 for (int j = i + 1; j <= i + nodes_to_skip; ++j) {

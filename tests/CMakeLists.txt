@@ -396,6 +396,9 @@ llama_build(test-backend-allreduce.cpp LINK ggml)
 llama_build_and_test(test-moe-cache-ops.cpp)
 llama_build(test-moe-cache-elastic.cpp) # needs a model, see the usage
 
+# weights streamed to a CUDA device, skipped without one
+llama_build_and_test(test-cuda-weight-ring.cpp LINK ggml)
+
 llama_build_and_test(test-sleep.cpp LINK ggml)
 llama_build_and_test(test-backend-sched.cpp LINK ggml)
 

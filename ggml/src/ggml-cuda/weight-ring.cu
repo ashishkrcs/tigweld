@@ -60,6 +60,11 @@ bool ggml_cuda_weight_ring_has(const ggml_tensor * node) {
     return find_weight(node) != nullptr;
 }
 
+bool ggml_cuda_weight_ring_can_fuse(const ggml_tensor * node) {
+    const ring_weight * w = find_weight(node);
+    return w == nullptr || w->ring->entries[w->entry].weights.size() > 1;
+}
+
 void ggml_cuda_weight_ring_begin(const ggml_tensor * node, cudaStream_t stream) {
     const ring_weight * w = find_weight(node);
     if (w == nullptr || w->ring->current == w->entry) {

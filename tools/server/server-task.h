@@ -167,6 +167,9 @@ struct task_result_state {
         bool is_partial,
         std::vector<common_chat_msg_diff> & diffs,
         bool filter_tool_calls = false);
+
+    // OpenAI Responses streaming API: an event for the open output item that adds no text, nullptr if there is none
+    json get_oai_resp_empty_delta() const;
 };
 
 struct server_task {
@@ -198,6 +201,9 @@ struct server_task {
     std::vector<raw_buffer> cli_files;
 
     server_task_type type;
+
+    // a long request that is not part of a chat: a chat can take its slot, see server_context_impl::pause_background()
+    bool background = false;
 
     // used by SERVER_TASK_TYPE_SLOT_SAVE, SERVER_TASK_TYPE_SLOT_RESTORE, SERVER_TASK_TYPE_SLOT_ERASE
     struct slot_action {

@@ -1131,7 +1131,7 @@ bool server_prompt_cache::has_better(const server_prompt & prompt, const server_
     return can_use_disk(best, tokens_new, lora_new) && disk->has_better(tokens_new, best.n_reuse, n_ctx_slot, best.f_keep);
 }
 
-bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, int32_t n_ctx_slot) {
+bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, int32_t n_ctx_slot, bool keep) {
     auto best = find_better(prompt, tokens_new, lora_new);
 
     // the file stays on the disk, so this state can always move
@@ -1169,6 +1169,11 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         if (n_same > 0) {
             SRV_INF("slot %d: no saved prompt is used, the closest one has %d tokens, the first %d of %zu are the same\n", id_slot, n_cached, n_same, tokens_new.size());
         }
+        return true;
+    }
+
+    // K and V of a parked prompt can only move
+    if (keep && best.it->data.main_rows) {
         return true;
     }
 
@@ -1235,7 +1240,7 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
             SRV_DBG("%s", "__TEST_TAG_PROMPT_CACHE_FULL_RESTORE__\n");
         }
 
-        if (!on_disk && is_copied(*it_best, tokens_new, best.lcp)) {
+        if (!on_disk && (keep || is_copied(*it_best, tokens_new, best.lcp))) {
             SRV_INF("slot %d: copied a saved prompt with %d tokens, the first %d are needed\n", id_slot, it_best->prompt.n_tokens(), best.lcp);
 
             prompt = it_best->prompt.clone();
