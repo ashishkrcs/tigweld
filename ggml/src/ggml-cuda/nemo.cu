@@ -2,6 +2,7 @@
 #include "common-launch.cuh"
 #include "fusion.cuh"
 #include "nemo.cuh"
+#include "nemo-pp.cuh"
 #include "q8-share.cuh"
 
 #include <atomic>
@@ -141,12 +142,133 @@ static int nemo_no(const char * name, const int line) {
     return 0;
 }
 
+static nemo_gdp_args nemo_gdp_args_of(const nemo_gdp_nodes & m) {
+    const auto data   = [](const ggml_tensor * t) { return t != nullptr ? (const float *) t->data : nullptr; };
+    const bool replay = m.cols != nullptr;
+    nemo_gdp_args a = {};
+    a.cur        = data(m.cur);
+    a.alpha      = (const char *) m.alpha->data;
+    a.beta       = (const char *) m.beta->data;
+    a.z          = data(m.z);
+    a.conv       = data(m.conv);
+    a.dt         = data(m.dt);
+    a.a          = data(m.a);
+    a.gamma      = data(m.gamma);
+    a.out        = (float *) m.out->data;
+    a.state      = (float *) m.state->data;
+    a.hist       = (float *) m.hist->data;
+    a.hist_c     = replay ? 1 : NEMO_WINDOW;
+    a.hist_j     = replay ? NEMO_CHANNELS : 1;
+    a.n_pend     = m.n_pend;
+    a.keep       = m.keep;
+    a.stride_z   = m.z->nb[1]/sizeof(float);
+    a.eps        = m.eps;
+    a.qk_scale   = m.qk_scale;
+    a.attn_scale = 1.0f/sqrtf((float) NEMO_DIM);
+    a.out_eps    = m.out_eps;
+    for (int j = 0; j < 3; ++j) {
+        a.x[j]        = data(m.x[j]);
+        a.stride_x[j] = m.x[j]->nb[1]/sizeof(float);
+        a.pend[j]     = data(m.pend[j]);
+    }
+    if (replay) {
+        a.cols  = (const int32_t *) m.cols->data;
+        a.cell  = (const int32_t *) m.cell->data;
+        a.n_rep = (const int32_t *) m.n_rep->data;
+        for (int j = 0; j < 4; ++j) {
+            a.pend_out[j] = (float *) m.pend_dst[j]->data;
+        }
+    }
+    return a;
+}
+
+// the state and the window stay where they are, the kernels load 16 bytes at once
+static bool nemo_gdp_in_place(const nemo_gdp_nodes & m) {
+    if (m.state->data != m.state_dst->data || m.hist->data != m.hist_dst->data) {
+        return false;
+    }
+    for (const ggml_tensor * t : { m.cur, m.alpha, m.beta, m.z, m.conv, m.gamma, (const ggml_tensor *) m.out, m.state, m.pend[0], m.pend[1], m.pend_dst[0], m.pend_dst[1] }) {
+        if (t != nullptr && (uintptr_t) t->data % sizeof(float4) != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// the recurrent layer for the batches of a prompt. Returns 0 or the line of the check that failed
+static int nemo_pp_gdp(ggml_backend_cuda_context & ctx, const nemo_gdp_nodes & m) {
+    const int64_t nt = m.cur->ne[1];
+    if (m.gates[0] == nullptr || m.keep || nt < NEMO_WINDOW || !nemo_gdp_in_place(m)) {
+        return __LINE__;
+    }
+    for (const ggml_tensor * t : { m.x[0], m.x[1], m.x[2], m.qk, m.qkv }) {
+        if ((uintptr_t) t->data % sizeof(float4) != 0) {
+            return __LINE__;
+        }
+    }
+    // the rows of q and k go to the memory of qk, the results of the delta net to a part of qkv. The plan of the graph has kept both away from what is still needed
+    for (const ggml_tensor * t : { m.x[0], m.x[1], m.x[2], m.z, m.gates[0], m.gates[1], (const ggml_tensor *) m.qkv }) {
+        if (ggml_cuda_tensors_overlap(m.qk, t)) {
+            return __LINE__;
+        }
+    }
+    if (ggml_cuda_tensors_overlap(m.qkv, m.x[2]) || ggml_cuda_tensors_overlap(m.qkv, m.z) || (m.out->data != m.z->data && ggml_cuda_tensors_overlap(m.out, m.z))) {
+        return __LINE__;
+    }
+    const size_t size = ggml_nbytes(m.out);
+    char * attn = (char *) m.qkv->data;
+    if (attn < (char *) m.out->data + size && (char *) m.out->data < attn + size) {
+        attn = (char *) m.out->data + size;
+        if (attn + size > (char *) m.qkv->data + ggml_nbytes(m.qkv)) {
+            return __LINE__;
+        }
+    }
+
+    ggml_cuda_pool_alloc<float4> pre(ctx.pool(), nt*NEMO_HEADS*2);
+    nemo_pp_args a = {};
+    a.g     = nemo_gdp_args_of(m);
+    a.alpha = (const float *) m.gates[0]->data;
+    a.beta  = (const float *) m.gates[1]->data;
+    a.rows  = (float *) m.qk->data;
+    a.pre   = pre.get();
+    a.attn  = (float *) attn;
+    a.nt    = nt;
+    const auto params = [&](const int64_t n_blocks) {
+        return ggml_cuda_kernel_launch_params(dim3(n_blocks, 1, 1), dim3(WARP_SIZE, NEMO_PP_THREADS/WARP_SIZE, 1), 0, ctx.stream());
+    };
+    static const int ahead = getenv("TIGWELD_NEMO_AHEAD") != nullptr ? atoi(getenv("TIGWELD_NEMO_AHEAD")) : 2;
+    ggml_cuda_kernel_launch(nemo_pp_rows, params((nt + NEMO_PP_CHUNK - 1)/NEMO_PP_CHUNK*(NEMO_HEADS*WARP_SIZE/NEMO_PP_THREADS)), a);
+    ggml_cuda_kernel_launch(nemo_pp_hist, params(NEMO_PP_Q*NEMO_WINDOW/NEMO_PP_THREADS), a);
+    switch (ahead) {
+        case 0:  ggml_cuda_kernel_launch(nemo_pp_state<0>, params(NEMO_HEADS), a); break;
+        case 1:  ggml_cuda_kernel_launch(nemo_pp_state<1>, params(NEMO_HEADS), a); break;
+        case 3:  ggml_cuda_kernel_launch(nemo_pp_state<3>, params(NEMO_HEADS), a); break;
+        default: ggml_cuda_kernel_launch(nemo_pp_state<2>, params(NEMO_HEADS), a); break;
+    }
+    ggml_cuda_kernel_launch(nemo_pp_out, params((nt + NEMO_PP_OUT_CHUNK - 1)/NEMO_PP_OUT_CHUNK*(NEMO_HEADS*(NEMO_VALUE/4)/NEMO_PP_THREADS)), a);
+    return 0;
+}
+
 int ggml_cuda_try_fuse_nemo(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     nemo_found f;
     if (!nemo_find(cgraph, i, f)) {
         return 0;
     }
     const char * name = f.out[f.n_out - 1]->name;
+    if (f.kind == NEMO_KIND_GDP && f.gdp.gates[0] != nullptr) {
+        if ((nemo_mode() & 32) == 0) {
+            return 0;
+        }
+        const int line = nemo_pp_gdp(*cuda_ctx, f.gdp);
+        if (line != 0) {
+            return nemo_no(name, line);
+        }
+        static std::atomic<int> n_kernels{0};
+        if (n_kernels++ == 0) {
+            GGML_LOG_INFO("nemo: the recurrent layer is fused for prompts, first %s, %d tokens\n", name, (int) f.n_tokens);
+        }
+        return f.end - i;
+    }
     if (f.n_tokens >= NEMO_MAX_TOKENS || (f.kind == NEMO_KIND_GDP && (f.n_tokens > NEMO_TOKENS || f.gdp.n_pend > NEMO_PEND))) {
         return nemo_no(name, __LINE__);
     }
@@ -199,46 +321,11 @@ int ggml_cuda_try_fuse_nemo(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * 
             {
                 const nemo_gdp_nodes & m = f.gdp;
                 const bool replay = m.cols != nullptr;
-                // the state and the window stay where they are
-                if (m.state->data != m.state_dst->data || m.hist->data != m.hist_dst->data ||
-                        !aligned({ m.cur, m.alpha, m.beta, m.z, m.conv, m.gamma, m.out, m.state, m.pend[0], m.pend[1], m.pend_dst[0], m.pend_dst[1] })) {
+                if (!nemo_gdp_in_place(m)) {
                     return nemo_no(name, __LINE__);
                 }
-                nemo_gdp_args a = {};
-                a.cur        = data(m.cur);
-                a.alpha      = (const char *) m.alpha->data;
-                a.beta       = (const char *) m.beta->data;
-                a.z          = data(m.z);
-                a.conv       = data(m.conv);
-                a.dt         = data(m.dt);
-                a.a          = data(m.a);
-                a.gamma      = data(m.gamma);
-                a.out        = (float *) m.out->data;
-                a.out_q8     = q8[0];
-                a.state      = (float *) m.state->data;
-                a.hist       = (float *) m.hist->data;
-                a.hist_c     = replay ? 1 : NEMO_WINDOW;
-                a.hist_j     = replay ? NEMO_CHANNELS : 1;
-                a.n_pend     = m.n_pend;
-                a.keep       = m.keep;
-                a.stride_z   = m.z->nb[1]/sizeof(float);
-                a.eps        = m.eps;
-                a.qk_scale   = m.qk_scale;
-                a.attn_scale = 1.0f/sqrtf((float) NEMO_DIM);
-                a.out_eps    = m.out_eps;
-                for (int j = 0; j < 3; ++j) {
-                    a.x[j]        = data(m.x[j]);
-                    a.stride_x[j] = m.x[j]->nb[1]/sizeof(float);
-                    a.pend[j]     = data(m.pend[j]);
-                }
-                if (replay) {
-                    a.cols  = (const int32_t *) m.cols->data;
-                    a.cell  = (const int32_t *) m.cell->data;
-                    a.n_rep = (const int32_t *) m.n_rep->data;
-                    for (int j = 0; j < 4; ++j) {
-                        a.pend_out[j] = (float *) m.pend_dst[j]->data;
-                    }
-                }
+                nemo_gdp_args a = nemo_gdp_args_of(m);
+                a.out_q8 = q8[0];
                 const auto launch = [&](auto n_tokens) {
                     constexpr int nt = decltype(n_tokens)::value;
                     if (replay) {

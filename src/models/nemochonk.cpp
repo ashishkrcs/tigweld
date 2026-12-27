@@ -442,10 +442,20 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
     mm[1] = build_lora_mm(l.wk, x);
     mm[2] = build_lora_mm(l.wv, x);
     mm[3] = build_lora_mm(l.wg, x);
+    ggml_tensor * gates[2] = { build_lora_mm(l.ssm_alpha, x), build_lora_mm(l.ssm_beta, x) };
+    auto * states = inp->mctx->get_s_l(il);
+    ggml_tensor * state = nullptr;
     if (nemo_fuse()) {
         for (auto * t : mm) {
             ggml_build_forward_expand(gf, t);
         }
+        if (n_tokens > 4) {
+            // the kernel for a few tokens has these two in it, the ones for a prompt read the results
+            for (auto * t : gates) {
+                ggml_build_forward_expand(gf, t);
+            }
+        }
+        state = build_rs(inp, states, hparams.n_embd_s(), s); // a new sequence clears it here
     }
 
     auto * qkv = ggml_concat(ctx0, mm[0], mm[1], 0);
@@ -461,8 +471,8 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
     auto * q     = build_gdn_l2_norm(ctx0, part(0,   d, 1), 1e-6f);
     auto * k     = build_gdn_l2_norm(ctx0, part(h*d, d, r), 1e-6f);
     auto * value = part(h*d*(1 + r), v, r);
-    auto * beta = ggml_sigmoid(ctx0, build_lora_mm(l.ssm_beta, x));
-    auto * g = ggml_softplus(ctx0, ggml_add(ctx0, build_lora_mm(l.ssm_alpha, x), l.ssm_dt_b));
+    auto * beta = ggml_sigmoid(ctx0, gates[1]);
+    auto * g = ggml_softplus(ctx0, ggml_add(ctx0, gates[0], l.ssm_dt_b));
     g = ggml_mul(ctx0, g, l.ssm_a);
     if (hparams.ssm_decay_min < 0.0f) {
         g = ggml_clamp(ctx0, g, hparams.ssm_decay_min, 0.0f);
@@ -474,8 +484,7 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
 
     // the delta-net kernel expects a square state
     value = ggml_pad(ctx0, value, d - v, 0, 0, 0);
-    auto * states = inp->mctx->get_s_l(il);
-    auto * state = ggml_reshape_4d(ctx0, build_rs(inp, states, hparams.n_embd_s(), s), d, d, h, s);
+    state = ggml_reshape_4d(ctx0, state != nullptr ? state : build_rs(inp, states, hparams.n_embd_s(), s), d, d, h, s);
     auto * out = build_recurrent_attn(inp, states,
             ggml_reshape_4d(ctx0, q,     d, h, t*r, s),
             ggml_reshape_4d(ctx0, k,     d, h, t*r, s),

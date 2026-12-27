@@ -152,6 +152,9 @@ struct nemo_gdp_nodes {
     float eps;
     float qk_scale;
     float out_eps;
+    const ggml_tensor * qk;      // q and k of all tokens, allocated while x is in use
+    const ggml_tensor * qkv;     // allocated while qk and v are in use
+    const ggml_tensor * gates[2]; // results for alpha and beta if they are computed before the run, else null
 
     // replay, else null
     const ggml_tensor * cols;
@@ -240,9 +243,10 @@ static inline bool nemo_gdp_match(const ggml_cgraph * graph, const int i, nemo_g
     const ggml_tensor * g      = src(g_pad,  0, GGML_OP_MUL);
     const ggml_tensor * g_soft = src(g,      0, GGML_OP_UNARY);
     const ggml_tensor * g_dt   = src(g_soft, 0, GGML_OP_ADD);
-    const ggml_tensor * alpha  = src(g_dt,   0, GGML_OP_MUL_MAT);
     const ggml_tensor * b      = src(gdn,    4, GGML_OP_UNARY);
-    const ggml_tensor * beta   = src(b,      0, GGML_OP_MUL_MAT);
+    const bool early = g_dt != nullptr && b != nullptr && g_dt->src[0]->op == GGML_OP_MUL_MAT && b->src[0]->op == GGML_OP_MUL_MAT && !run.member(g_dt->src[0]) && !run.member(b->src[0]);
+    const ggml_tensor * alpha  = early ? g_dt->src[0] : src(g_dt, 0, GGML_OP_MUL_MAT);
+    const ggml_tensor * beta   = early ? b->src[0]    : src(b,    0, GGML_OP_MUL_MAT);
 
     const bool replay = gdn != nullptr && gdn->src[6] != nullptr;
     const ggml_tensor * turned  = replay ? src(conv, 0, GGML_OP_CONT) : nullptr;
@@ -256,7 +260,7 @@ static inline bool nemo_gdp_match(const ggml_cgraph * graph, const int i, nemo_g
             pend[j] = src(gdn, 6 + j, GGML_OP_GET_ROWS);
         }
     }
-    if (n_found != n_nodes || n_cpy != (replay ? 6 : 2) || n_nodes != (replay ? 35 : 26)) {
+    if (n_found != n_nodes || n_cpy != (replay ? 6 : 2) || n_nodes != (replay ? 35 : 26) - (early ? 2 : 0)) {
         return no(__LINE__);
     }
     // the stores: the window, the state, then the pending k, v, gate and beta
@@ -279,6 +283,11 @@ static inline bool nemo_gdp_match(const ggml_cgraph * graph, const int i, nemo_g
         }
     }
 
+    m.qk       = qk;
+    m.qkv      = qkv;
+    m.gates[0] = early ? alpha : nullptr;
+    m.gates[1] = early ? beta  : nullptr;
+
     // gate and beta
     m.cur   = alpha->src[1];
     m.alpha = alpha->src[0];
@@ -287,7 +296,7 @@ static inline bool nemo_gdp_match(const ggml_cgraph * graph, const int i, nemo_g
     m.a     = g->src[1];
     const int64_t nt = m.cur->ne[1];
     if (!nemo_rows(m.cur, E, nt) || beta->src[1] != m.cur || !nemo_rows(m.alpha, E, H, GGML_TYPE_BF16) || !nemo_rows(m.beta, E, H*R, GGML_TYPE_BF16) || !nemo_rows(m.dt, H, 1) || !nemo_rows(m.a, H, 1) ||
-            g_dt->src[0] != alpha || !nemo_is(g_soft, GGML_UNARY_OP_SOFTPLUS) || g_soft->src[0] != g_dt || g->src[0] != g_soft || !nemo_is(b, GGML_UNARY_OP_SIGMOID) || b->src[0] != beta ||
+            !nemo_rows(alpha, H, nt) || !nemo_rows(beta, H*R, nt) || g_dt->src[0] != alpha || !nemo_is(g_soft, GGML_UNARY_OP_SOFTPLUS) || g_soft->src[0] != g_dt || g->src[0] != g_soft || !nemo_is(b, GGML_UNARY_OP_SIGMOID) || b->src[0] != beta ||
             !nemo_same(g_pad->src[0], g) || !nemo_pad_is(g_pad, { 0, 0, 0, (int) R - 1, 0, 0 })) {
         return no(__LINE__);
     }

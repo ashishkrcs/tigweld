@@ -5,8 +5,9 @@
 #include "ggml-backend-impl.h"
 
 // TIGWELD_NEMO_FUSE: the small ops between the matmuls of a NemoChonk block in a few kernels, see nemo.cuh.
-// Bits: 1 recurrent layer, 2 residual streams, 4 activation of a dense FFN, 8 sum of the routed experts, 16 print what does not match.
+// Bits: 1 recurrent layer, 2 residual streams, 4 activation of a dense FFN, 8 sum of the routed experts, 16 print what does not match, 32 recurrent layer in prompt batches, see nemo-pp.cuh.
 // Each of these bits also makes the model builder put the nodes next to each other.
+// TIGWELD_NEMO_AHEAD (2): tokens that the prompt kernel fetches ahead.
 
 // returns the number of nodes to skip
 int ggml_cuda_try_fuse_nemo(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i);
