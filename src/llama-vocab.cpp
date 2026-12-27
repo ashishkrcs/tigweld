@@ -2479,6 +2479,62 @@ struct llm_fragment_cache {
     }
 };
 
+// finds out in one pass which special tokens are in a text. A vocabulary can have thousands of them, and a search for each one is slow for the many short texts of a chat
+struct llm_special_finder {
+    static constexpr size_t MIN_TOKENS = 32; // with fewer tokens a search for each one is fast enough
+
+    std::vector<bool>   starts; // by the first two bytes
+    std::vector<size_t> sizes;
+    std::unordered_multimap<std::string_view, uint32_t> by_text; // position in the list of special tokens
+
+    void add(std::string_view text, uint32_t pos) {
+        starts.resize(1 << 16);
+        const size_t first = (uint8_t) text[0] << 8;
+        if (text.size() == 1) {
+            std::fill_n(starts.begin() + first, 256, true);
+        } else {
+            starts[first | (uint8_t) text[1]] = true;
+        }
+        if (std::find(sizes.begin(), sizes.end(), text.size()) == sizes.end()) {
+            sizes.push_back(text.size());
+        }
+        by_text.emplace(text, pos);
+    }
+
+    // sorted positions of the special tokens in the text, false if a search for each one is better
+    bool find(std::string_view text, std::vector<uint32_t> & found) const {
+        if (by_text.size() < MIN_TOKENS) {
+            return false;
+        }
+        std::vector<bool> seen(by_text.size());
+        size_t n_left = by_text.size()/4*(1 + text.size()/256); // the work must stay below that of a search for each token
+        for (size_t i = 0; i < text.size(); i++) {
+            const uint8_t next = i + 1 < text.size() ? text[i + 1] : 0;
+            if (!starts[(uint8_t) text[i] << 8 | next]) {
+                continue;
+            }
+            if (n_left < sizes.size()) {
+                return false;
+            }
+            n_left -= sizes.size();
+            for (const size_t size : sizes) {
+                if (size > text.size() - i) {
+                    continue;
+                }
+                const auto range = by_text.equal_range(text.substr(i, size));
+                for (auto it = range.first; it != range.second; ++it) {
+                    if (!seen[it->second]) {
+                        seen[it->second] = true;
+                        found.push_back(it->second);
+                    }
+                }
+            }
+        }
+        std::sort(found.begin(), found.end());
+        return true;
+    }
+};
+
 struct llama_vocab::impl {
     uint32_t n_token_types = 0; // for BERT-style token types
 
@@ -2532,6 +2588,7 @@ struct llama_vocab::impl {
     std::vector<token_data>                      id_to_token;
 
     std::vector<llama_token> cache_special_tokens;
+    llm_special_finder       special_finder;
     std::vector<std::string> cache_token_to_piece; // llama_token_to_piece(special = true);
     using bpe_rank_key = std::pair<std::string_view, std::string_view>;
     struct pair_hash {
@@ -3824,6 +3881,10 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
             }
         );
 
+        for (size_t i = 0; i < cache_special_tokens.size(); i++) {
+            special_finder.add(id_to_token[cache_special_tokens[i]].text, i);
+        }
+
         LLAMA_LOG_INFO("%s: special tokens cache size = %u\n", __func__, (uint32_t) cache_special_tokens.size());
     }
 
@@ -4041,8 +4102,13 @@ void llama_vocab::impl::init_tokenizer(enum llama_vocab_type type) {
 // #define PRETOKENIZERDEBUG
 
 void llama_vocab::impl::tokenizer_st_partition(std::forward_list<fragment_buffer_variant> & buffer, bool parse_special) const {
+    // the buffer has the whole text as its only fragment
+    std::vector<uint32_t> found;
+    const bool only_found = special_finder.find(buffer.front().raw_text, found);
+
     // for each special token
-    for (const llama_token special_id : cache_special_tokens) {
+    for (size_t i = 0; i < (only_found ? found.size() : cache_special_tokens.size()); i++) {
+        const llama_token special_id = cache_special_tokens[only_found ? found[i] : i];
         const auto & data = vocab.get_token_data(special_id);
         const auto & text = data.text;
 

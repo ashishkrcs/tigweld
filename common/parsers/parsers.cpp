@@ -2,6 +2,8 @@
 
 #include "log.h"
 
+#include <unordered_map>
+
 void foreach_function(const json & tools, const std::function<void(size_t, const json &)> & fn) {
     for (size_t i = 0; i < tools.size(); i++) {
         const auto & tool = tools[i];
@@ -23,4 +25,38 @@ void foreach_parameter(const json & function, const std::function<void(size_t, c
     for (size_t i = 0; i < object->properties.size(); i++) {
         fn(i, object->properties[i], doc);
     }
+}
+
+std::optional<json> messages_with_tool_names(const json & messages) {
+    const auto has_no_name = [](const json & msg) {
+        return msg.value("role", "") == "tool" && msg.value("name", "").empty() && msg.contains("tool_call_id");
+    };
+
+    std::vector<size_t> results;
+    std::unordered_map<std::string, std::string> names;
+    for (size_t i = 0; i < messages.size(); i++) {
+        const auto & msg = messages[i];
+        if (has_no_name(msg)) {
+            results.push_back(i);
+        }
+        if (msg.contains("tool_calls")) {
+            for (const auto & call : msg.at("tool_calls")) {
+                if (call.contains("id")) {
+                    names[call.at("id").get<std::string>()] = call.at("function").at("name").get<std::string>();
+                }
+            }
+        }
+    }
+    if (results.empty()) {
+        return std::nullopt;
+    }
+
+    json copy = messages;
+    for (const size_t i : results) {
+        const auto it = names.find(copy[i].at("tool_call_id").get<std::string>());
+        if (it != names.end()) {
+            copy[i]["name"] = it->second;
+        }
+    }
+    return copy;
 }
