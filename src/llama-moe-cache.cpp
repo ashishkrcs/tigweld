@@ -655,23 +655,26 @@ static size_t llama_moe_cache_mem_available() {
         ss << f.rdbuf();
         return ss.str();
     };
-    // the limits of the cgroup and of its parents, the file pages charged to them can be reclaimed
+    // the limits of the cgroup and of its parents, the file pages charged to them can be reclaimed, but not the shared memory among them
     while (!cg.empty()) {
         const std::string dir = "/sys/fs/cgroup" + cg;
         const std::string max = read_file(dir + "/memory.max");
         if (!max.empty() && max.rfind("max", 0) != 0) {
             const size_t limit   = std::strtoull(max.c_str(), nullptr, 10);
             const size_t current = std::strtoull(read_file(dir + "/memory.current").c_str(), nullptr, 10);
-            size_t file = 0;
+            size_t file  = 0;
+            size_t shmem = 0;
             std::istringstream stat(read_file(dir + "/memory.stat"));
             std::string key;
             size_t val;
             while (stat >> key >> val) {
                 if (key == "file") {
                     file = val;
-                    break;
+                } else if (key == "shmem") {
+                    shmem = val;
                 }
             }
+            file -= std::min(file, shmem);
             const size_t used     = current > file ? current - file : 0;
             const size_t cg_avail = limit > used ? limit - used : 0;
             avail = avail == 0 ? cg_avail : std::min(avail, cg_avail);

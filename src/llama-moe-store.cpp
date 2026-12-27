@@ -519,6 +519,7 @@ struct llama_moe_store::impl {
         std::unique_lock<std::mutex> lock(mtx);
         while (true) {
             if (looks && clock::now() >= t_look) {
+                cv.notify_one(); // resize() can wait for a graph, so another thread takes the work that woke this one
                 lock.unlock();
                 const size_t avail = llama_get_memory_available();
                 lock.lock();
