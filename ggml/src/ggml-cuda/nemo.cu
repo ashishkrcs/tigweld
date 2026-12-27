@@ -18,11 +18,6 @@ static int nemo_mode() {
     return mode;
 }
 
-// larger batches need bit 32
-static bool nemo_batch_ok(const int64_t n_tokens) {
-    return n_tokens < 32 || (nemo_mode() & 32) != 0;
-}
-
 enum nemo_kind {
     NEMO_KIND_GDP,
     NEMO_KIND_MIX,
@@ -117,10 +112,15 @@ int ggml_cuda_nemo_outputs(const ggml_cgraph * cgraph, const int i, const ggml_t
     return n;
 }
 
+// larger batches need bit 32. The activation of a dense FFN is not worth the memory that the plan of the graph needs for it then
+static bool nemo_batch_ok(const nemo_found & f) {
+    return f.n_tokens < 32 || ((nemo_mode() & 32) != 0 && f.kind != NEMO_KIND_RELU);
+}
+
 void ggml_cuda_nemo_add_alloc_deps(ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
     for (int i = 0; i < cgraph->n_nodes; ++i) {
         nemo_found f;
-        if (!nemo_find(cgraph, i, f) || !nemo_batch_ok(f.n_tokens)) {
+        if (!nemo_find(cgraph, i, f) || !nemo_batch_ok(f)) {
             continue;
         }
         if (f.kind == NEMO_KIND_GDP && f.gdp.gates[0] != nullptr) {
@@ -276,7 +276,7 @@ int ggml_cuda_try_fuse_nemo(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * 
         }
         return f.end - i;
     }
-    if (!nemo_batch_ok(f.n_tokens) || (f.kind == NEMO_KIND_GDP && (f.n_tokens > NEMO_TOKENS || f.gdp.n_pend > NEMO_PEND))) {
+    if (!nemo_batch_ok(f) || (f.kind == NEMO_KIND_GDP && (f.n_tokens > NEMO_TOKENS || f.gdp.n_pend > NEMO_PEND))) {
         return nemo_no(name, __LINE__);
     }
     for (int k = 0; k < f.n_out; ++k) {
