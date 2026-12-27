@@ -11,7 +11,7 @@ import time
 import pytest
 from utils import *
 
-# the switch TIGWELD_BACKGROUND=min[-max]: a long request without tools and without a cache key gives the slot to a chat, then it goes on
+# the switch TIGWELD_BACKGROUND=min[-max]: a request that is not part of a chat gives the slot to a chat, then it goes on
 
 server = ServerPreset.tinyllama2()
 
@@ -216,6 +216,24 @@ def test_chat_keeps_its_state(first, n_same):
     assert background.finish()["timings"]["predicted_n"] == N_JOB
 
 
+# a side turn has all of the chat, then the chat goes on without it
+@pytest.mark.parametrize("model", ["llama", "swa"])
+@pytest.mark.parametrize("n_job", [0, 20, 300])
+def test_chat_goes_on_after_a_side_turn(monkeypatch, tmp_path, model, n_job):
+    if model == "swa":
+        use_swa_model()
+    monkeypatch.setenv("TIGWELD_CKPT_SYSTEM", "1024")
+    server.cache_disk = str(tmp_path)
+    server.start()
+
+    prompt = rand_tokens(3, 500)
+    answer = chat(prompt, return_tokens=True, n_predict=100, ignore_eos=True)["tokens"]
+    if n_job > 0:
+        Stream(job(prompt + answer + rand_tokens(1, n_job), n_predict=N_MIN)).finish()
+    res = chat(prompt + answer + rand_tokens(4, 30))
+    assert res["timings"]["cache_n"] >= len(prompt) + len(answer) - 2
+
+
 def test_quiet_time_before_a_new_job():
     server.start()
 
@@ -291,7 +309,7 @@ TOOL = {"type": "function", "function": {"name": "f", "description": "d", "param
     ({}, True),
     ({"tools": [], "prompt_cache_key": ""}, True),
     ({"tools": [TOOL]}, False),
-    ({"prompt_cache_key": "a"}, False),
+    ({"prompt_cache_key": "a"}, True),
     ({"n": N_MIN - 1}, False),
     ({"n": N_JOB + 1}, False),
 ])
@@ -320,6 +338,61 @@ def test_which_requests(monkeypatch, api, extra, is_job):
         assert [e["choices"][0]["finish_reason"] for e in background.events if e.get("choices")][-1] == "length"
     else:
         assert background.events[-1]["type"] in ("response.completed", "response.incomplete")
+
+
+ANSWER = "Ok"
+
+
+def waits_for_the_chat(api: str, texts: list[str], n: int, extra: dict) -> bool:
+    server.jinja = True
+    server.start()
+
+    def request(texts: list[str], n: int, **kwargs) -> Stream:
+        roles = ["assistant" if t is ANSWER else "user" for t in texts]
+        if api == "completions":
+            return Stream({"messages": [{"role": r, "content": t} for r, t in zip(roles, texts)], "max_tokens": n, **kwargs}, "/v1/chat/completions")
+        if "tools" in kwargs:
+            kwargs["tools"] = [{"type": "function", **t["function"]} for t in kwargs["tools"]]
+        types = ["output_text" if t is ANSWER else "input_text" for t in texts]
+        messages = [{"type": "message", "role": r, "content": [{"type": y, "text": t}]} for r, y, t in zip(roles, types, texts)]
+        return Stream({"input": messages, "max_output_tokens": n, **kwargs}, "/v1/responses")
+
+    request(["Hi"], 8, tools=[TOOL], prompt_cache_key="chat").join(60)
+    stream = request(texts, n, **extra)
+    stream.join(60)
+    assert not stream.is_alive()
+    return stream.times[0] - stream.t_start > QUIET_S - 0.5
+
+
+# an agent has more requests than its chat: they have another cache key, and no tools or one that the model must call
+@pytest.mark.parametrize("api", ["completions", "responses"])
+@pytest.mark.parametrize("extra,is_job", [
+    ({"prompt_cache_key": "a"}, True),
+    ({"prompt_cache_key": "chat"}, False),
+    ({"tools": [TOOL], "prompt_cache_key": "a"}, False),
+    ({"tools": [TOOL], "tool_choice": "none"}, False),
+    ({"tools": [TOOL], "tool_choice": "required"}, True),
+    ({"tools": [TOOL], "tool_choice": {"type": "function", "function": {"name": "f"}}}, True),
+    ({"tools": [TOOL], "tool_choice": "required", "prompt_cache_key": "a"}, True),
+    ({"tools": [TOOL], "tool_choice": "required", "prompt_cache_key": "chat"}, False),
+])
+def test_waits_for_the_chat(monkeypatch, api, extra, is_job):
+    monkeypatch.setenv("TIGWELD_BACKGROUND", "1-1000")
+    assert waits_for_the_chat(api, ["Hi"], 50, extra) == is_job
+
+
+# a side turn of an agent has all of its chat, with the tools and the cache key, and then a message that says what it is
+@pytest.mark.parametrize("api", ["completions", "responses"])
+@pytest.mark.parametrize("texts,is_job", [
+    (["Hi"], False),
+    (["Hi", "<side turn> no tools"], True),
+    (["Hi", "<side turn> no tools", "Write a title"], True),
+    (["Hi", "What is a <side turn>"], False),
+    (["Hi", "<side turn> no tools", ANSWER, "Write a title"], False),
+])
+def test_side_turn_of_a_chat(monkeypatch, api, texts, is_job):
+    monkeypatch.setenv("TIGWELD_BACKGROUND_START", "<side turn>")
+    assert waits_for_the_chat(api, texts, 50, {"tools": [TOOL], "prompt_cache_key": "chat"}) == is_job
 
 
 @pytest.mark.parametrize("n_slots,cache_ram", [(2, 100), (1, 0)])

@@ -32,6 +32,7 @@
 #include <exception>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <filesystem>
 #include <random>
 #include <utility>
@@ -1379,10 +1380,68 @@ public:
     // env: TIGWELD_KEEP_SPLITS, the next prompt of a chat keeps the tokens that the model wrote
     bool keep_splits = false;
 
-    // env: TIGWELD_BACKGROUND=min[-max], a request for so many tokens without tools and without a cache key is not part of a chat, 0 = off
+    // env: TIGWELD_BACKGROUND=min[-max], a request for so many tokens is not part of a chat, see is_background(), 0 = off
     // a chat takes the slot from it, and it goes on when no chat has used the slot for some seconds
     int32_t background_min = 0;
     int32_t background_max = INT32_MAX;
+
+    std::string background_start; // env: TIGWELD_BACKGROUND_START, the start of a message that an agent adds to its chat for a side turn
+
+    std::mutex              mutex_chat_keys;
+    std::deque<std::string> chat_keys; // the cache keys of the last chats
+
+    // true if a message after the last answer starts with this text
+    static bool has_user_message(const json & messages, const std::string & start) {
+        for (size_t i = messages.is_array() ? messages.size() : 0; i > 0; i--) {
+            const json & message = messages.at(i - 1);
+            if (json_value(message, "role", std::string()) != "user") {
+                return false;
+            }
+
+            const json content = json_value(message, "content", json());
+            const bool in_part = content.is_array() && !content.empty();
+
+            const std::string text = content.is_string() ? content.get<std::string>() : in_part ? json_value(content.at(0), "text", std::string()) : "";
+            if (string_starts_with(text, start)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    // memory updates, summaries, titles and the like: few tokens, and no tools or one that the model must call
+    // the HTTP threads call this
+    bool is_background(const server_task & task, const json & data) {
+        if (background_min <= 0) {
+            return false;
+        }
+
+        const bool is_side_turn = !background_start.empty() && data.contains("messages") && has_user_message(data.at("messages"), background_start);
+
+        const json tool_choice = json_value(data, "tool_choice", json("auto"));
+        const bool must_call   = tool_choice == "required" || (tool_choice.is_object() && tool_choice.value("type", json()) == "function");
+        const bool can_call    = !json_value(data, "tools", json::array()).empty() && !must_call;
+
+        const std::string cache_key = json_value(data, "prompt_cache_key", std::string());
+
+        std::lock_guard<std::mutex> lock(mutex_chat_keys);
+
+        const auto it      = std::find(chat_keys.begin(), chat_keys.end(), cache_key);
+        const bool is_chat = !is_side_turn && (it != chat_keys.end() || can_call || task.params.n_predict < background_min || task.params.n_predict > background_max);
+
+        if (is_chat && !cache_key.empty()) {
+            if (it != chat_keys.end()) {
+                chat_keys.erase(it);
+            }
+            chat_keys.push_front(cache_key);
+            if (chat_keys.size() > 64) {
+                chat_keys.pop_back();
+            }
+        }
+
+        return !is_chat && task.type == SERVER_TASK_TYPE_COMPLETION && !task.params.sampling.backend_sampling && task.tokens.n_media() == 0;
+    }
 
     server_token_splits token_splits;
     server_token_splits::vocab_fns splits_fns;
@@ -2168,6 +2227,8 @@ private:
             if (env) {
                 sscanf(env, "%d-%d", &background_min, &background_max);
             }
+            env = getenv("TIGWELD_BACKGROUND_START");
+            background_start = env ? env : "";
 
             // the state of eagle3 cannot be saved at any point
             const auto & types = params_base.speculative.types;
@@ -4055,6 +4116,7 @@ private:
 
                     if (task.background) {
                         // it starts in update_slots()
+                        SRV_INF("a chat goes before this request, id_task = %d, n_predict = %d\n", id_task, task.params.n_predict);
                         background_tasks.push_back(std::move(task));
                         break;
                     }
@@ -6711,15 +6773,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
 
             task.apply_chat_session(chat_session);
 
-            // memory updates and summaries of an agent
-            task.background = ctx_server.background_min > 0
-                && type == SERVER_TASK_TYPE_COMPLETION
-                && task.params.n_predict >= ctx_server.background_min
-                && task.params.n_predict <= ctx_server.background_max
-                && !task.params.sampling.backend_sampling
-                && task.tokens.n_media() == 0
-                && json_value(data, "tools", json::array()).empty()
-                && json_value(data, "prompt_cache_key", std::string()).empty();
+            task.background = ctx_server.is_background(task, data);
 
             task.id_slot = json_value(data, "id_slot", -1);
             sse_ping_interval = task.params.sse_ping_interval;
