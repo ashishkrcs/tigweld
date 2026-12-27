@@ -283,6 +283,36 @@ def test_same_text_after_a_restart(monkeypatch, tmp_path, model):
     assert texts[0] == texts[1]
 
 
+# the state goes from the slot to its file and back, it is never in the RAM as a whole
+@pytest.mark.parametrize("model", ["llama", "swa", "hybrid"])
+def test_same_text_without_room_in_the_ram(monkeypatch, tmp_path, model):
+    if model == "swa":
+        use_swa_model()
+    if model == "hybrid":
+        use_hybrid_model(monkeypatch)
+    monkeypatch.setenv("TIGWELD_CKPT_SYSTEM", "1024")
+    monkeypatch.setenv("TIGWELD_RAM_KEEP_MIB", "100000000")
+
+    texts = []
+    for switch in (False, True):
+        server.cache_disk = str(tmp_path / str(switch))
+        os.mkdir(server.cache_disk)
+        server.cache_disk_min_tokens = 0
+        server.start()
+        prompt = rand_tokens(3, 500)
+        prompt += chat(prompt, return_tokens=True, n_predict=100, ignore_eos=True)["tokens"]
+        n_files = len(os.listdir(server.cache_disk))
+        if switch:
+            chat(rand_tokens(5, 300))
+            assert "goes straight to the disk" in read_log()
+            assert len(os.listdir(server.cache_disk)) > n_files
+        res = chat(prompt + rand_tokens(4, 30), return_tokens=True, n_predict=200, ignore_eos=True)
+        assert res["timings"]["cache_n"] >= len(prompt) - 2
+        texts.append(res["tokens"])
+        server.stop()
+    assert texts[0] == texts[1]
+
+
 def test_quiet_time_before_a_new_job():
     server.start()
 

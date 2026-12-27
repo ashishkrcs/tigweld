@@ -557,6 +557,8 @@ struct server_slot {
     std::string  debug_generated_text;
     llama_tokens generated_tokens;
     server_loop_guard loop_guard;
+    int32_t n_think = 0; // generated tokens that belong to a thinking
+    llama_moe_uses moe_uses_last = {}; // at the end of the last task
     size_t n_sent_text = 0; // number of sent text character (i.e. handle partial UTF-8 on streaming)
 
     std::vector<completion_token_output> generated_token_probs;
@@ -599,12 +601,17 @@ struct server_slot {
     uint64_t     preempt_epoch = 0;
 
     // keep: see server_prompt_cache::alloc
-    bool prompt_save(server_prompt_cache & prompt_cache, const server_prompt_cache_state * keep = nullptr) const {
+    // to_disk: without a copy in the RAM
+    bool prompt_save(server_prompt_cache & prompt_cache, const server_prompt_cache_state * keep = nullptr, bool to_disk = false) const {
         if (prompt.tokens.size() == 0) {
             return false;
         }
 
         const int64_t t_start = ggml_time_us();
+
+        if (to_disk) {
+            return prompt_cache.save_slot(prompt, { ctx_tgt, ctx_dft, id }, keep);
+        }
 
         const size_t cur_size_tgt =           llama_state_seq_get_size_ext(ctx_tgt, id, LLAMA_STATE_SEQ_FLAGS_NONE);
         const size_t cur_size_dft = ctx_dft ? llama_state_seq_get_size_ext(ctx_dft, id, LLAMA_STATE_SEQ_FLAGS_NONE) : 0;
@@ -614,9 +621,10 @@ struct server_slot {
         SRV_TRC(" - saving prompt with length %d, total state size = %.3f MiB (draft: %.3f MiB)\n",
                 (int) prompt.tokens.size(), cur_size / (1024.0 * 1024.0), cur_size_dft / (1024.0 * 1024.0));
 
-        auto * cur = prompt_cache.alloc(prompt, cur_size_tgt, cur_size_dft, keep);
+        bool no_room = false;
+        auto * cur = prompt_cache.alloc(prompt, cur_size_tgt, cur_size_dft, keep, 0, &no_room);
         if (cur == nullptr) {
-            return false;
+            return no_room && prompt_cache.save_slot(prompt, { ctx_tgt, ctx_dft, id }, keep);
         }
 
         const size_t n_tgt = llama_state_seq_get_data_ext(ctx_tgt, cur->data.main.data(), cur_size_tgt, id, LLAMA_STATE_SEQ_FLAGS_NONE);
@@ -727,6 +735,7 @@ struct server_slot {
         generated_tokens.clear();
         generated_token_probs.clear();
         loop_guard.clear();
+        n_think = 0;
         json_schema = json();
 
         preempt_tokens.clear();
@@ -1065,7 +1074,7 @@ struct server_slot {
                 (int) stats.n_prompt_processed, f_progress, t_prompt_total / 1e3, n_prompt_second);
     }
 
-    void print_timings() const {
+    void print_timings() {
         const double t_prompt_total = stats.t_prompt_ms();
         const double t_gen_total    = stats.t_gen_ms();
 
@@ -1086,6 +1095,22 @@ struct server_slot {
         SLT_INF(*this,
                 "      total time = %10.2f ms / %5d tokens\n",
                 t_prompt_total + t_gen_total, (int) (stats.n_prompt_processed + stats.n_gen));
+
+        if (n_think > 0) {
+            SLT_INF(*this,
+                    "        thinking = %10d    / %5d tokens\n",
+                    n_think, (int) stats.n_gen);
+        }
+
+        llama_moe_uses uses;
+        if (llama_get_moe_uses(ctx_tgt, &uses)) {
+            SLT_INF(*this,
+                    "         experts = %10lld on the device, %lld in memory, %lld from the disk with %.2f ms of waiting\n",
+                    (long long) (uses.n_device - moe_uses_last.n_device),
+                    (long long) (uses.n_host - moe_uses_last.n_host - (uses.n_late - moe_uses_last.n_late)),
+                    (long long) (uses.n_late - moe_uses_last.n_late), (uses.t_late - moe_uses_last.t_late)*1e-3);
+            moe_uses_last = uses;
+        }
 
         SLT_INF(*this,
                 "   graphs reused = %10d\n",
@@ -1607,7 +1632,7 @@ private:
         for (auto & slot : slots) {
             // an unfinished answer stays in the prompt, same as after a cancel
             slot.release();
-            slot.prompt_save(*prompt_cache);
+            slot.prompt_save(*prompt_cache, nullptr, true);
         }
 
         prompt_cache->flush_to_disk();
@@ -3204,7 +3229,9 @@ private:
         if (slot.task->params.return_tokens) {
             slot.generated_tokens.push_back(result.tok);
         }
-        if (n_loop_guard > 0 && common_sampler_is_reasoning(slot.smpl.get()) && slot.loop_guard.push(result.tok)) {
+        const bool is_think = common_sampler_is_reasoning(slot.smpl.get());
+        slot.n_think += is_think;
+        if (n_loop_guard > 0 && is_think && slot.loop_guard.push(result.tok)) {
             SLT_WRN(slot, "the thinking goes in circles, it is ended after %d tokens\n", (int) slot.stats.n_gen);
             common_sampler_reasoning_budget_force(slot.smpl.get());
             slot.loop_guard.clear();
@@ -6684,6 +6711,11 @@ void server_context::start_loop() {
         });
     }
     impl->queue_tasks.start_loop(params.sleep_idle_seconds * 1000);
+
+    // now, because the HTTP threads can wait for a slow client for a long time and the process can be killed before they end
+    if (!impl->sleeping) {
+        impl->flush_prompt_cache();
+    }
 }
 
 void server_context::terminate() {

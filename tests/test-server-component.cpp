@@ -259,6 +259,8 @@ static void test_server_prompt_cache_disk(testing & t) {
         t.assert_true("MTP without a separate draft model", mtp != plain);
         t.assert_true("MTP disabled at runtime", server_prompt_cache_disk_compat(params, 1, std::nullopt) != mtp);
         t.assert_true("different draft layout", server_prompt_cache_disk_compat(params, 1, 3) != mtp);
+        params.model.shards = { "weights.gguf" };
+        t.assert_true("weights in another file", server_prompt_cache_disk_compat(params, 1, 2) != mtp);
     }
 
     {

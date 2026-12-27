@@ -280,6 +280,14 @@ LLAMA_API bool llama_model_classifier_free_guidance(const struct llama_model * m
 LLAMA_API size_t llama_state_seq_get_size_until(struct llama_context * ctx, llama_seq_id seq_id, llama_pos pos_end, llama_state_seq_flags flags);
 LLAMA_API size_t llama_state_seq_get_data_until(struct llama_context * ctx, uint8_t * dst, size_t size, llama_seq_id seq_id, llama_pos pos_end, llama_state_seq_flags flags);
 
+// the bytes of llama_state_seq_get_data() and llama_state_seq_set_data() in order and in pieces: a file can get a long state without a copy of it in RAM
+// a callback returns false to stop. result: the number of bytes, 0 if it failed. The sequence is empty after a failed read
+typedef bool (*llama_state_write_callback)(const void * data, size_t size, void * user_data);
+typedef bool (*llama_state_read_callback) (      void * data, size_t size, void * user_data);
+
+LLAMA_API size_t llama_state_seq_write(struct llama_context * ctx, llama_seq_id seq_id, llama_state_write_callback write, void * user_data);
+LLAMA_API size_t llama_state_seq_read (struct llama_context * ctx, llama_seq_id seq_id, llama_state_read_callback  read,  void * user_data);
+
 // TIGWELD_PLE_AHEAD=1: start to read the rows of a lazy token table for a batch that comes later, does not wait for the reads
 // tokens holds n_prev tokens before the batch and the n_tokens tokens of the batch
 LLAMA_API void llama_prefetch_tokens(struct llama_context * ctx, const llama_token * tokens, int32_t n_prev, int32_t n_tokens);

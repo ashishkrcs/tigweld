@@ -7,6 +7,8 @@
 
 #include <atomic>
 #include <filesystem>
+#include <functional>
+#include <iosfwd>
 #include <list>
 #include <memory>
 #include <optional>
@@ -115,6 +117,14 @@ struct server_prompt_cache_state {
     }
 };
 
+// a sequence in the contexts of a slot. Its state goes to a file and back in pieces, a long prompt needs no room in the RAM for that
+struct server_state_slot {
+    llama_context * ctx_tgt = nullptr;
+    llama_context * ctx_dft = nullptr; // optional
+
+    int32_t id = -1;
+};
+
 // prompt cache on disk, one file per prompt in a flat directory: {compat}-{prompt hash}.cache
 // file: header | tokens | state | draft state | checkpoints
 // the directory can be shared by many servers, every operation holds a lock on it
@@ -159,6 +169,9 @@ struct server_prompt_cache_disk {
     // t_used: the oldest files are removed first
     bool save(const server_prompt_cache_state & state, std::filesystem::file_time_type t_used = std::filesystem::file_time_type::clock::now()) { wait(); return write(state, t_used); }
 
+    // the same for the state that is in the slot now
+    bool save(const server_prompt & prompt, const server_state_slot & slot);
+
     // same as save() for each state, the newest one is the last, but on another thread. The other functions wait until it is done
     void save_later(std::list<server_prompt_cache_state> && states);
 
@@ -169,7 +182,9 @@ struct server_prompt_cache_disk {
     // n_prefix_min: the saved prompt must share over min_tokens more tokens than this
     // n_tokens_max: longer saved prompts are skipped
     // f_keep_min: fraction of the slot or RAM prompt kept by the best match so far, not used with share_start
-    bool load(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max, server_prompt_cache_state & state, float f_keep_min = -1.0f);
+    // slot: the state goes there and not to `state`. lost: this failed too late, the old state of the slot is gone
+    bool load(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max, server_prompt_cache_state & state, float f_keep_min = -1.0f,
+            const server_state_slot * slot = nullptr, bool * lost = nullptr);
 
     // same match as load(), but only among the files that are already known: the directory is not accessed
     bool has_better(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max, float f_keep_min);
@@ -183,9 +198,12 @@ private:
     // the prompts are compared by their tokens in RAM, no file is read
     entry_list::iterator find(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max, float f_keep_min);
 
-    bool read(entry_list::iterator it, server_prompt_cache_state & state);
+    bool read(entry_list::iterator it, server_prompt_cache_state & state, const server_state_slot * slot, bool * lost);
 
     bool write(const server_prompt_cache_state & state, std::filesystem::file_time_type t_used);
+
+    // write_state: writes the state and the draft state, false if it failed
+    bool write(const server_prompt & prompt, size_t size_main, size_t size_drft, const std::function<bool(std::ofstream &)> & write_state, std::filesystem::file_time_type t_used);
 
     size_t size_entries() const;
 
@@ -255,7 +273,11 @@ struct server_prompt_cache {
 
     // keep: this state is not dropped to make room, if there is not enough room without it then `prompt` is not saved
     // size_other: RAM that the caller needs for something else before the state is written
-    server_prompt_cache_state * alloc(const server_prompt & prompt, size_t state_size_main, size_t state_size_drft, const server_prompt_cache_state * keep = nullptr, size_t size_other = 0);
+    // no_room: there is not enough RAM for the state, use save_slot()
+    server_prompt_cache_state * alloc(const server_prompt & prompt, size_t state_size_main, size_t state_size_drft, const server_prompt_cache_state * keep = nullptr, size_t size_other = 0, bool * no_room = nullptr);
+
+    // saves the state of the slot to the disk without a copy in the RAM, false if this is not possible
+    bool save_slot(const server_prompt & prompt, const server_state_slot & slot, const server_prompt_cache_state * keep = nullptr);
 
     // drops the oldest states until server_ram_room() has `size` bytes, false if it cannot
     // all: drop them even if it is not enough
@@ -282,6 +304,9 @@ struct server_prompt_cache {
     void flush_to_disk();
 
 private:
+    // removes the saved prompts that are the start of this one
+    void drop_starts(const server_prompt & prompt, const server_prompt_cache_state * keep);
+
     // the states that have to leave the RAM, update() saves them to the disk
     std::list<server_prompt_cache_state> dropped;
 

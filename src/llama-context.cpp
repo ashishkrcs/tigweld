@@ -4986,6 +4986,71 @@ private:
     std::vector<uint8_t> temp_buffer;
 };
 
+// long tensors go through a buffer of this size
+static constexpr size_t IO_PIECE_SIZE = 32u << 20;
+
+class llama_io_write_callback : public llama_io_write_i {
+public:
+    llama_io_write_callback(llama_state_write_callback fn, void * user_data) : fn(fn), user_data(user_data) {}
+
+    void write(const void * src, size_t size) override {
+        if (size > 0 && !fn(src, size, user_data)) {
+            throw std::runtime_error("the state cannot be written");
+        }
+        size_written += size;
+    }
+
+    void write_tensor(ggml_tensor * tensor, size_t offset, size_t size) override {
+        temp_buffer.resize(std::max(temp_buffer.size(), std::min(size, IO_PIECE_SIZE)));
+        for (size_t i = 0; i < size; i += IO_PIECE_SIZE) {
+            const size_t n = std::min(size - i, IO_PIECE_SIZE);
+            ggml_backend_tensor_get(tensor, temp_buffer.data(), offset + i, n);
+            write(temp_buffer.data(), n);
+        }
+    }
+
+    size_t n_bytes() override {
+        return size_written;
+    }
+
+private:
+    llama_state_write_callback fn;
+    void * user_data;
+    size_t size_written = 0;
+    std::vector<uint8_t> temp_buffer;
+};
+
+class llama_io_read_callback : public llama_io_read_i {
+public:
+    llama_io_read_callback(llama_state_read_callback fn, void * user_data) : fn(fn), user_data(user_data) {}
+
+    void read(void * dst, size_t size) override {
+        if (size > 0 && !fn(dst, size, user_data)) {
+            throw std::runtime_error("the state cannot be read");
+        }
+        size_read += size;
+    }
+
+    void read_tensor(ggml_tensor * tensor, size_t offset, size_t size) override {
+        temp_buffer.resize(std::max(temp_buffer.size(), std::min(size, IO_PIECE_SIZE)));
+        for (size_t i = 0; i < size; i += IO_PIECE_SIZE) {
+            const size_t n = std::min(size - i, IO_PIECE_SIZE);
+            read(temp_buffer.data(), n);
+            ggml_backend_tensor_set(tensor, temp_buffer.data(), offset + i, n);
+        }
+    }
+
+    size_t n_bytes() override {
+        return size_read;
+    }
+
+private:
+    llama_state_read_callback fn;
+    void * user_data;
+    size_t size_read = 0;
+    std::vector<uint8_t> temp_buffer;
+};
+
 class llama_io_write_device : public llama_io_write_i {
 public:
     llama_io_write_device(uint8_t * p, size_t len, llama_memory_buffers & mbufs) : ptr(p), buf_size(len), mbufs(mbufs)  {
@@ -5442,6 +5507,43 @@ size_t llama_context::state_seq_set_data(llama_seq_id seq_id, const uint8_t * sr
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: error loading state: %s\n", __func__, err.what());
         io->discard();
+        return 0;
+    }
+}
+
+size_t llama_context::state_seq_write(llama_seq_id seq_id, llama_state_write_callback fn, void * user_data) {
+    llama_io_write_callback io(fn, user_data);
+
+    try {
+        io.write(&io_magic, sizeof(io_magic));
+        io.write(&seq_id, sizeof(seq_id));
+
+        return state_seq_write_data(io, seq_id, LLAMA_STATE_SEQ_FLAGS_NONE);
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: error saving state: %s\n", __func__, err.what());
+        return 0;
+    }
+}
+
+size_t llama_context::state_seq_read(llama_seq_id seq_id, llama_state_read_callback fn, void * user_data) {
+    llama_io_read_callback io(fn, user_data);
+
+    try {
+        uint32_t magic_read;
+        io.read(&magic_read, sizeof(magic_read));
+        if (io_magic != magic_read) {
+            throw std::runtime_error("wrong sequence state magic");
+        }
+
+        llama_seq_id seq_id_read;
+        io.read(&seq_id_read, sizeof(seq_id_read));
+
+        return state_seq_read_data(io, seq_id, LLAMA_STATE_SEQ_FLAGS_NONE);
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: error loading state: %s\n", __func__, err.what());
+        if (memory) {
+            memory->seq_rm(seq_id, -1, -1);
+        }
         return 0;
     }
 }
@@ -6656,6 +6758,19 @@ size_t llama_state_seq_set_data_ext(llama_context * ctx, const uint8_t * src, si
     ctx->synchronize();
 
     return ctx->state_seq_set_data(seq_id, src, size, flags);
+}
+
+size_t llama_state_seq_write(llama_context * ctx, llama_seq_id seq_id, llama_state_write_callback write, void * user_data) {
+    ctx->state_seq_wait();
+    ctx->synchronize();
+
+    return ctx->state_seq_write(seq_id, write, user_data);
+}
+
+size_t llama_state_seq_read(llama_context * ctx, llama_seq_id seq_id, llama_state_read_callback read, void * user_data) {
+    ctx->synchronize();
+
+    return ctx->state_seq_read(seq_id, read, user_data);
 }
 
 struct llama_parked_rows {
