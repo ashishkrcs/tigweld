@@ -43,6 +43,13 @@ std::string common_chat_template_generation_prompt_impl(
     const std::optional<json> & tools_override = std::nullopt,
     const std::optional<json> & additional_context = std::nullopt);
 
+// both of the above. TIGWELD_ONE_RENDER=1: one render in place of three if only the last statement of the template needs add_generation_prompt, 2: compares the results
+void common_chat_template_apply_both_impl(
+    const common_chat_template & tmpl,
+    const autoparser::generation_params & inputs,
+    common_chat_prompt & prompt,
+    std::string & generation_prompt);
+
 bool is_lfm2_template(const std::string & src);
 
 bool is_inkling_template(const std::string & src);

@@ -19,6 +19,7 @@
 #include <forward_list>
 #include <limits>
 #include <map>
+#include <mutex>
 #include <queue>
 #include <set>
 #include <string_view>
@@ -2419,6 +2420,65 @@ struct fragment_buffer_variant {
     const uint64_t length;
 };
 
+// TIGWELD_TOKEN_CACHE=1: the tokens of the text fragments of the last calls. An agent sends its whole chat with each request, and all of it but the end is known
+struct llm_fragment_cache {
+    static constexpr size_t MIN_LEN  = 32;
+    static constexpr size_t MAX_SIZE = 8u << 20; // text of one generation
+
+    struct entry {
+        std::string text;
+        std::vector<llama_token> tokens;
+    };
+
+    std::mutex mutex;
+    std::unordered_map<size_t, entry> cur;
+    std::unordered_map<size_t, entry> old; // the generation before, what is not used until cur is full is dropped
+    size_t size = 0;
+
+    static bool enabled() {
+        static const bool res = getenv("TIGWELD_TOKEN_CACHE") != nullptr && atoi(getenv("TIGWELD_TOKEN_CACHE")) != 0;
+        return res;
+    }
+
+    bool get(std::string_view text, std::vector<llama_token> & output) {
+        if (text.size() < MIN_LEN) {
+            return false;
+        }
+        const size_t key = std::hash<std::string_view>{}(text);
+        std::lock_guard<std::mutex> lock(mutex);
+        auto it = cur.find(key);
+        if (it == cur.end()) {
+            const auto it_old = old.find(key);
+            if (it_old == old.end()) {
+                return false;
+            }
+            size += it_old->second.text.size();
+            it = cur.insert(old.extract(it_old)).position;
+        }
+        if (it->second.text != text) {
+            return false;
+        }
+        output.insert(output.end(), it->second.tokens.begin(), it->second.tokens.end());
+        return true;
+    }
+
+    void put(std::string_view text, const llama_token * tokens, size_t n_tokens) {
+        if (text.size() < MIN_LEN || text.size() > MAX_SIZE) {
+            return;
+        }
+        const size_t key = std::hash<std::string_view>{}(text);
+        std::lock_guard<std::mutex> lock(mutex);
+        if (size + text.size() > MAX_SIZE) {
+            old = std::move(cur);
+            cur.clear();
+            size = 0;
+        }
+        if (cur.emplace(key, entry { std::string(text), { tokens, tokens + n_tokens } }).second) {
+            size += text.size();
+        }
+    }
+};
+
 struct llama_vocab::impl {
     uint32_t n_token_types = 0; // for BERT-style token types
 
@@ -2491,6 +2551,8 @@ struct llama_vocab::impl {
     std::unique_ptr<llm_tokenizer> tokenizer;
 
     std::vector<char> precompiled_charsmap;
+
+    mutable llm_fragment_cache fragment_cache;
 
     impl(const llama_vocab & vocab) : vocab(vocab) {
     }
@@ -4212,12 +4274,15 @@ std::vector<llama_token> llama_vocab::impl::tokenize(
                 const llm_tokenizer_bpe * tok_bpe = static_cast<const llm_tokenizer_bpe *>(tokenizer.get());
 
                 std::unique_ptr<llm_tokenizer_bpe_session> session;
+                bool use_cache = false;
                 if (vocab.get_tokenizer_model() == "hybriddna") {
                     session = std::make_unique<llm_tokenizer_hybriddna_session>(vocab, *tok_bpe);
                 } else if (vocab.get_tokenizer_model() == "whitespace") {
                     session = std::make_unique<llm_tokenizer_whitespace_session>(vocab, *tok_bpe);
                 } else {
                     session = std::make_unique<llm_tokenizer_bpe_session>(vocab, *tok_bpe);
+                    // the tokens of a fragment must not depend on its place
+                    use_cache = llm_fragment_cache::enabled() && metaspace_prepend_scheme == LLAMA_METASPACE_PREPEND_SCHEME_NEVER;
                 }
 
                 if (add_special) {
@@ -4225,6 +4290,12 @@ std::vector<llama_token> llama_vocab::impl::tokenize(
                 }
                 for (const auto & fragment : fragment_buffer) {
                     if (fragment.type == FRAGMENT_BUFFER_VARIANT_TYPE_RAW_TEXT) {
+                        const std::string_view raw(fragment.raw_text.data() + fragment.offset, fragment.length);
+                        if (use_cache && fragment_cache.get(raw, output)) {
+                            continue;
+                        }
+                        const size_t n_output = output.size();
+
                         std::string text = fragment.raw_text.substr(fragment.offset, fragment.length);
 
                         if (escape_whitespaces) {
@@ -4241,6 +4312,9 @@ std::vector<llama_token> llama_vocab::impl::tokenize(
                         LLAMA_LOG_WARN("TT: (%ld %ld %ld) '%s'\n", text.length(), fragment.offset, fragment.length, text.c_str());
 #endif
                         session->tokenize(text, output);
+                        if (use_cache) {
+                            fragment_cache.put(raw, output.data() + n_output, output.size() - n_output);
+                        }
                     } else { // if (fragment.type == FRAGMENT_BUFFER_VARIANT_TYPE_TOKEN)
                         session->append(fragment.token, output);
                     }
