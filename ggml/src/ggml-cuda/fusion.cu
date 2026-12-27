@@ -2403,6 +2403,21 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
 
         n_fuse++;
 
+        // the last result can have the memory of an earlier term that was free again when the graph was planned
+        const auto overwrites = [&](const ggml_tensor * dst, const ggml_tensor * src) {
+            return ggml_cuda_tensors_overlap(dst, src) && (dst->data != src->data || !ggml_are_same_layout(dst, src));
+        };
+        for (; n_fuse > 1; --n_fuse) {
+            const ggml_tensor * dst = cgraph->nodes[i + n_fuse - 1];
+            bool ok = !overwrites(dst, node->src[0]);
+            for (int j = 0; j < n_fuse && ok; ++j) {
+                ok = !overwrites(dst, cgraph->nodes[i + j]->src[1]);
+            }
+            if (ok) {
+                break;
+            }
+        }
+
         if (n_fuse > 1) {
             ggml_tensor fused_node;
             memcpy(&fused_node, node, sizeof(ggml_tensor));
