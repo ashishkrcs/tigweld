@@ -2619,10 +2619,11 @@ static void ggml_backend_sched_prefetch_inputs(ggml_backend_sched_t sched, int s
 // input copies, waits for the previous split's backend, tail synchronization).
 // A rolling window of TIGWELD_TRACE_EVERY (default 100) graph computations is
 // printed to stderr on every window boundary; the cumulative summary prints at exit.
-// TIGWELD_TRACE_MOE: dump the selected experts (GGML_OP_MUL_MAT_ID ids) of
+// TIGWELD_TRACE_MOE: dump the selected experts (GGML_OP_MUL_MAT_ID ids, with the
+// expert cache these are its slots) of
 // every graph computation, in graph order, to stderr, up to TIGWELD_TRACE_MOE_MAX
 // graphs (default 1500), at most 32 tokens per node.
-// Both are off by default. The counters are global; the server runs a single context.
+// Both are off by default. The counters are global: the graphs of all contexts are in them, also those of the drafts and of the image encoder.
 static const bool TRACE_TIMES   = getenv("TIGWELD_TRACE") != nullptr;
 static const bool TRACE_MOE     = getenv("TIGWELD_TRACE_MOE") != nullptr;
 static const long TRACE_EVERY   = getenv("TIGWELD_TRACE_EVERY") ? atol(getenv("TIGWELD_TRACE_EVERY")) : 100;

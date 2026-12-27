@@ -1,8 +1,8 @@
 #pragma once
 
 // Q8_0 matmuls for the large batches of a prompt, for GPUs with the m8n8k16 int8 MMA (Turing).
-// A warp owns a tile of 64 rows x 64 columns and all of K, it reads both sides through the L1 cache.
-// There is no shared memory and no barrier, the warps of a block only share the cache lines.
+// A warp owns a tile of 64 rows x 64 columns and a part of K (see split_k), it reads both sides through the L1 cache.
+// The sums of the parts are added through shared memory at the end.
 
 #include <cstdint>
 

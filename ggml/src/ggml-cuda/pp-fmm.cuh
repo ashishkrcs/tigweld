@@ -2,7 +2,7 @@
 
 // Matmuls with BF16 or F32 weights for the large batches of a prompt, with the m16n8k8 FP16 MMA (Turing) and FP32 sums.
 // Both sides go to FP16 in the kernel: BF16 weights keep all their bits, the activations are rounded to 11 bits.
-// A warp owns a tile of nrg*16 rows x ncg*8 columns, the warps of a block only share the cache lines.
+// A warp owns a tile of nrg*16 rows x ncg*8 columns, the warps of a block share the cache lines, with split_k > 1 also their sums.
 
 #include "pp-mm.cuh"
 #include "pp-qsa.cuh"

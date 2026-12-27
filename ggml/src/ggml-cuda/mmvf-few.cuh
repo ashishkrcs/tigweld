@@ -1,7 +1,7 @@
 #pragma once
 
 // Matmul of a BF16 or F32 matrix with 1 to 8 columns.
-// mul_mat_vec_f has a block per row, and each block reads all the columns of src1 again. A GPU holds about 140 of these blocks, so 512 rows need 4 rounds
+// mul_mat_vec_f has a block per row, and each block reads all the columns of src1 again. An RTX 2070 holds about 140 of these blocks, so 512 rows need 4 rounds
 // that wait for the memory one after the other. Here one block per SM keeps its part of src1 in registers and requests 8 rows at a time.
 // The order of the additions is that of mul_mat_vec_f, so the results have the same bits.
 

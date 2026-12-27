@@ -1,6 +1,6 @@
 #pragma once
 
-// One kernel for the shared expert of a MoE layer, for batches of 1 to 8 tokens of 2048 values with 512 hidden values:
+// One kernel for the shared expert of a MoE layer, for batches of 2 to 8 tokens of 2048 values with 512 hidden values:
 //   tmp = silu(gate*x)*(up*x), dst = (down*tmp)*sigmoid(gate_inp*x)
 // It also does the small steps around it: the q8_1 rows of x for the matmuls of the routed experts, the table with the slots of the experts and its lookup.
 // As 10 kernels, the starts and ends cost more time than the reads of the three matrices. Here the weights are requested long before their use,

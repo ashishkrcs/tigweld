@@ -26,7 +26,7 @@ bool ggml_cuda_flash_attn_ext_lists_supported(const int device, const ggml_tenso
     memcpy(&max_bias,      (const float *) dst->op_params + 1, sizeof(float));
     memcpy(&logit_softcap, (const float *) dst->op_params + 2, sizeof(float));
 
-    // only this device has a build of the kernel that was checked
+    // only the Turing version of the kernel was tested
     if (!GGML_CUDA_CC_IS_NVIDIA(cc) || !turing_mma_available(cc) || cp_async_available(cc) || max_bias != 0.0f || logit_softcap != 0.0f) {
         return false;
     }
