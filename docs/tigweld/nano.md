@@ -14,7 +14,7 @@ All numbers are from an uncensored copy of this file. Its experts are the same, 
 
 ## Speed
 
-December 29, 2026, RAM at 3600, context 1,048,576, the start script with its [side files](../../scripts/tigweld/README.md#side-files), which are not in this repository. [bench.py](../../scripts/tigweld/bench.py) sends source files of this repository and a question or a small task, and the model writes 512 tokens. Nothing comes from a cache. Every single run, the first one with 4,137 tokens is the first request after the start:
+December 29, 2026, RAM at 3600, context 1,048,576, the start script with its [side files](../../scripts/tigweld/README.md#side-files). The directions and the use counts of the experts are not in this repository. [bench.py](../../scripts/tigweld/bench.py) sends source files of this repository and a question or a small task, and the model writes 512 tokens. Nothing comes from a cache. Every single run, the first one with 4,137 tokens is the first request after the start:
 
 | tokens in the prompt | reads, tok/s | writes, tok/s | ms per step |
 |---|---|---|---|

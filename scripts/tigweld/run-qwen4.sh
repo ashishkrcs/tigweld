@@ -5,15 +5,19 @@
 #   MODELS=<folder with the gguf files> [BIN=<folder of llama-server>] [FILES=<folder with the side files>] ./run-qwen4.sh [more arguments for llama-server]
 #   CTX=131072 for a shorter context, KV=q8_0 for K/V in 8 bits (up to CTX=262144), IMAGES=0 without the image encoder
 #
-# side files, see scripts/tigweld/README.md. Without one of them the switches that need it stay off:
+# side files, see scripts/tigweld/README.md. All but the directions are in the folder files next to this script. Without one of them the switches that need it stay off:
 #   qwen4-next.gguf    guesses the experts of the next layer
 #   qwen4-words.i32    word list for the drafts
-#   qwen4-dirs.f32     directions for the split output matrix (needs the word list too)
+#   qwen4-dirs.f32     directions for the split output matrix (needs the word list too). Make it with make_dirs.py
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 MODELS="${MODELS:?folder with the gguf files}"
 BIN="${BIN:-$HERE/../../build/bin}"
-FILES="${FILES:-$MODELS}"
+# where a side file is: in FILES, or if that is not set in MODELS or in the folder files next to this script
+side() {
+  if [ -z "${FILES:-}" ] && [ ! -e "$MODELS/$1" ] && [ -e "$HERE/files/$1" ]; then echo "$HERE/files/$1"; else echo "${FILES:-$MODELS}/$1"; fi
+}
+NEXT="$(side qwen4-next.gguf)" LIST="$(side qwen4-words.i32)" DIRS="$(side qwen4-dirs.f32)"
 MODEL="${MODEL:-$MODELS/Qwen4-35B-A3B-GSQ-RCO-Q3_K-00001-of-00002.gguf}"
 WORDS="${WORDS:-$MODELS/Qwen4-35B-A3B-ngram-BF16.gguf}"
 [ -e "$WORDS" ] || WORDS="$MODELS/ngram/Qwen4-35B-A3B-ngram-BF16.gguf"
@@ -30,19 +34,19 @@ export TIGWELD_MOE_CACHE_ELASTIC=3 TIGWELD_MOE_CACHE_REST=1 TIGWELD_LEND_ALL=1 T
 export TIGWELD_SPARE_MIB=3000 TIGWELD_SPARE_KEEP_MIB=300 TIGWELD_SPARE_IDLE_S=30
 export TIGWELD_HOST_SUM=1
 
-if [ -e "$FILES/qwen4-next.gguf" ]; then
+if [ -e "$NEXT" ]; then
   # the CPU reads the experts that it will need into its L3 cache, and the card gets the work of a step in a few launches
-  export TIGWELD_MOE_CACHE_NEXT="$FILES/qwen4-next.gguf" TIGWELD_MOE_CACHE_NEXT_N=0 TIGWELD_LATE_FILL=1 TIGWELD_L3_READ=1 TIGWELD_HOST_FAST=2
+  export TIGWELD_MOE_CACHE_NEXT="$NEXT" TIGWELD_MOE_CACHE_NEXT_N=0 TIGWELD_LATE_FILL=1 TIGWELD_L3_READ=1 TIGWELD_HOST_FAST=2
   export TIGWELD_ONE_LAUNCH=1 TIGWELD_HC_HOST=1 TIGWELD_ROUTER_FLAG=1 TIGWELD_ROWS_LATE=1
 else
   export TIGWELD_HOST_FAST=1
 fi
 
-if [ -e "$FILES/qwen4-words.i32" ]; then
-  export TIGWELD_DRAFT_VOCAB="$FILES/qwen4-words.i32" TIGWELD_DRAFT_VOCAB_N=8192 TIGWELD_DRAFT_VOCAB_SEEN=8192
-  if [ -e "$FILES/qwen4-dirs.f32" ]; then
+if [ -e "$LIST" ]; then
+  export TIGWELD_DRAFT_VOCAB="$LIST" TIGWELD_DRAFT_VOCAB_N=8192 TIGWELD_DRAFT_VOCAB_SEEN=8192
+  if [ -e "$DIRS" ]; then
     # the output matrix stays in RAM, the card has a rough copy
-    export TIGWELD_SPLIT_HEAD="$FILES/qwen4-dirs.f32"
+    export TIGWELD_SPLIT_HEAD="$DIRS"
     args+=(-ot '^output\.weight$=CPU')
   fi
 fi

@@ -72,7 +72,7 @@ cmake --build build -j 8 --target llama-server
 MODELS=~/models scripts/tigweld/run-qwen4.sh
 ```
 
-[scripts/tigweld](scripts/tigweld/README.md) has one start script per model, the links to the model files and a small benchmark. The speeds in the table were measured with side files. The two of Glimmer are in this repository, those of Qwen4 and Nano are not. Without them the scripts still run these two models, but they write 17 to 23% slower (one test per model), and Nano has no drafts. The same page tells what the files hold.
+[scripts/tigweld](scripts/tigweld/README.md) has one start script per model, the links to the model files and a small benchmark. The speeds in the table were measured with side files. Most of them are in this repository. The draft layer of Nano (1.1 GB) is not public yet, and one small file each for Qwen4 and Nano is yours to make [from your own chats](scripts/tigweld/README.md#directions-from-your-own-chats), because ours are not public. Without any side files these two models write 17 to 23% slower (one test per model), and Nano has no drafts. The same page tells what the files hold.
 
 Most changes are switches (`TIGWELD_...`), and nearly all of these are off by default. [switches.md](docs/tigweld/switches.md) lists them, with what each one needs and if it can change the text. A few changes are [always on](docs/tigweld/switches.md#always-on).
 

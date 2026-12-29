@@ -27,16 +27,54 @@ All of them go directly into the folder `MODELS`, the word table of Qwen4 can al
 
 ## Side files
 
-Some switches need a side file that we made for one model. The draft file of Nano has 1.1 GB, the others have less than 100 MB. The two files of Glimmer are in the folder [files](files), and `run-glimmer.sh` takes them from there. The files of Qwen4 and Nano are not in this repository, and neither are the tools that made them, apart from the one that packs `qwen4-next.gguf`. Their scripts look for them in `FILES` (the same folder as `MODELS` if it is not set). All scripts leave the switches out when a file is not there. Then the model is slower and can need more card memory. We measured the first answer after the start with a build of December 27, behind a prompt of 4,100 to 4,300 tokens (one run each). With and without the files: Qwen4 139 and 107 tok/s, Nano 70 and 58. Glimmer, with a build of December 29: 64 and 46 tok/s, and without the files its context has 400,128 tokens in place of 1M. This is what the files hold:
+Some switches need a side file that we made for one model. The draft file of Nano has 1.1 GB, the others have less than 100 MB. Where they are:
+
+- **In the folder [files](files):** all of Glimmer, `qwen4-words.i32`, `qwen4-next.gguf`, `nano-words.i32` and `nano-router-bf16.gguf`. The scripts take them from there.
+- **Not public yet:** `NemoChonk-Nano-draft-IQ2_S.gguf`. It is too large for this repository. The script looks for it in `MODELS`, without it Nano has no drafts.
+- **To make yourself:** `qwen4-dirs.f32` and `nano-dirs.f32`, see [below](#directions-from-your-own-chats). Ours are not here, because the one of Nano comes from our own chats.
+- **Made by the server:** `nano.heat`. It comes from your chats, so do not give it to others.
+
+If `FILES` is set, the scripts look only in that folder, otherwise in `MODELS` and then in [files](files) (Glimmer: only in [files](files)). They leave the switches out when a file is not there. Then the model is slower and can need more card memory. The tools that counted the words and fitted `qwen4-next.gguf` are not in this repository.
+
+`nano-router-bf16.gguf` is a part of the model of Mistral, under its license: [LICENSE-nano.md](files/LICENSE-nano.md).
+
+We measured the first answer after the start with a build of December 27, behind a prompt of 4,100 to 4,300 tokens (one run each). With all files and with none of them: Qwen4 139 and 107 tok/s, Nano 70 and 58. We have not run them with only the directions missing. Then the output matrix is on the card. If Nano runs out of card memory at the start, a smaller `CELLS` makes room, for example `CELLS=262144`. Glimmer, with a build of December 29: 64 and 46 tok/s, and without the files its context has 400,128 tokens in place of 1M. This is what the files hold:
 
 | File | Content | How it was made | Used for |
 |---|---|---|---|
 | `qwen4-words.i32`, `nano-words.i32`, `glimmer-words.i32` | the ids of all tokens as int32, the most used first | count of the tokens in public code and text. For Glimmer: source code, documentation and manual pages of free software, some pages of Wikipedia, answers of the model and our notes about this project | the short draft head, the split output matrix |
-| `qwen4-dirs.f32`, `nano-dirs.f32`, `glimmer-dirs.f32` | 16 directions of `n_embd` float32 values | the 16 eigenvectors with the most energy of the inputs of the output matrix, over some text | the split output matrix |
+| `qwen4-dirs.f32`, `nano-dirs.f32`, `glimmer-dirs.f32` | 16 directions of `n_embd` float32 values | the 16 eigenvectors with the most energy of the inputs of the output matrix, over some text. [make_dirs.py](make_dirs.py) does the same | the split output matrix |
 | `qwen4-next.gguf` | `moe_next.<layer>.weight` in Q8_0 and `moe_next.<layer>.bias` | a linear map from the input of a router to the output of the next one, by ridge regression, packed with [make_moe_next.py](../../tools/make_moe_next.py) | the CPU reads the next experts ahead, the card gets a step in few launches |
 | `nano-router-bf16.gguf` (88 MB) | the tensors `blk.<n>.ffn_gate_inp.weight` in BF16 | copied from the model, where they are in FP32. All values fit without loss | 84 MiB less card memory |
 | `NemoChonk-Nano-draft-IQ2_S.gguf` (1.1 GB) | the draft layer of `mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf` (in the same repository as the model) with its experts in IQ2_S, without the word table and the output matrix | each expert matrix converted from MXFP4 | drafts |
 | `nano.heat` | use counts of the experts | the server writes it when it stops | the most used experts are loaded first at the next start |
+
+### Directions from your own chats
+
+[make_dirs.py](make_dirs.py) makes `qwen4-dirs.f32` and `nano-dirs.f32`. It needs Python with numpy, and about 25,000 tokens of text like the text that you use the model for: exported chats, notes, source code. Stop the usual server, then start one that gives out the inputs of the output matrix:
+
+```sh
+# Qwen4
+build/bin/llama-server -m ~/models/Qwen4-35B-A3B-GSQ-RCO-Q3_K-00001-of-00002.gguf --ple ~/models/Qwen4-35B-A3B-ngram-BF16.gguf \
+  --fit off -ngl 99 -cmoe -c 4096 -np 1 -b 512 -ub 512 --embeddings --pooling none
+# or Nano
+build/bin/llama-server -m ~/models/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_S.gguf \
+  --fit off -ngl 99 -cmoe -c 4096 -np 1 -b 512 -ub 512 --embeddings --pooling none
+```
+
+In a second terminal, with your own files or folders at the end:
+
+```sh
+scripts/tigweld/make_dirs.py ~/models/qwen4-dirs.f32 ~/my-chats ~/notes.md   # or nano-dirs.f32
+```
+
+- `.json` and `.jsonl` files are searched for chats: lists named `messages` whose entries have `role` and `content`. They get the chat template of the model. All other files are read as plain text.
+- It uses 48 blocks of 512 tokens, spread evenly over all inputs (`--blocks` changes the number). The texts go only to your own server.
+- Then stop this server and start the usual script. It finds the file in `MODELS`. The log of the server says `cannot read` if something is wrong with it.
+- The file has no text in it, but it is computed from your chats. Think about that before you publish it. For a file to share, use public text.
+- With a file that does not fit your texts, the server reads more rows of the output matrix from RAM.
+
+The script is tested with a very small model. We made our own files with other tools and the same calculation, and have not yet run this script with Qwen4 or Nano.
 
 ## Hints
 

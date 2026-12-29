@@ -6,19 +6,23 @@
 #   CTX=131072, CTX=262144 or CTX=409600 for a shorter context, POOL=<MiB of RAM for experts>, KEEP=<MiB of RAM that stay free for other programs>
 #   CHATS=<folder> keeps chats on the SSD, IMAGES=0 without the image encoder, TEMPLATE=<file> for another chat template
 #
-# side files, see scripts/tigweld/README.md. Without one of them the switches that need it stay off:
+# side files, see scripts/tigweld/README.md. The word list and the routers are in the folder files next to this script. Without one of them the switches that need it stay off:
 #   NemoChonk-Nano-draft-IQ2_S.gguf   the draft layer, without it there are no drafts
 #   nano-words.i32                    word list for the drafts
-#   nano-dirs.f32                     directions for the split output matrix (needs the word list too)
+#   nano-dirs.f32                     directions for the split output matrix (needs the word list too). Make it with make_dirs.py
 #   nano-router-bf16.gguf             the routers in BF16
 #   nano.heat                         which experts were used most. The server writes it when it stops
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 MODELS="${MODELS:?folder with the gguf files}"
 BIN="${BIN:-$HERE/../../build/bin}"
-FILES="${FILES:-$MODELS}"
+# where a side file is: in FILES, or if that is not set in MODELS or in the folder files next to this script
+side() {
+  if [ -z "${FILES:-}" ] && [ ! -e "$MODELS/$1" ] && [ -e "$HERE/files/$1" ]; then echo "$HERE/files/$1"; else echo "${FILES:-$MODELS}/$1"; fi
+}
+LIST="$(side nano-words.i32)" DIRS="$(side nano-dirs.f32)" ROUTER="$(side nano-router-bf16.gguf)"
 MODEL="${MODEL:-$MODELS/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_S.gguf}"
-DRAFT="${DRAFT:-$FILES/NemoChonk-Nano-draft-IQ2_S.gguf}"
+DRAFT="${DRAFT:-$(side NemoChonk-Nano-draft-IQ2_S.gguf)}"
 MMPROJ="${MMPROJ:-$MODELS/mmproj-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf}"
 export LD_LIBRARY_PATH="$BIN${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
@@ -37,7 +41,7 @@ export TIGWELD_KV_DEVICE_CELLS="${CELLS:-400640}"
 
 # experts: the most used ones are on the card, the next ones in pinned RAM, the rest is read from the SSD. The RAM part gives memory back when other programs need it
 export TIGWELD_MOE_STORE_MIB="${POOL:-22016}" TIGWELD_MOE_STORE_KEEP_MIB="${KEEP:-2048}" TIGWELD_MOE_STORE_AHEAD=2 TIGWELD_MOE_STORE_HALF_LIVES=64,8192,1024
-export TIGWELD_MOE_STORE_HEAT="${HEAT:-$FILES/nano.heat}"
+export TIGWELD_MOE_STORE_HEAT="${HEAT:-${FILES:-$MODELS}/nano.heat}"
 # RAM: the last large batch of a prompt spares the experts that the answer will probably need, then the 600 most used ones that are missing come back. Experts that are on the card too leave the RAM first
 export TIGWELD_MOE_STORE_TWICE=0 TIGWELD_MOE_STORE_LAST=1 TIGWELD_MOE_STORE_REFILL=600 TIGWELD_MOE_STORE_MOVE=1 TIGWELD_MOE_STORE_CHUNK_MIB=128 TIGWELD_MOE_LENT_ONLY=1
 
@@ -61,16 +65,16 @@ if [ -e "$DRAFT" ]; then
   export TIGWELD_SPEC_ADAPTIVE=1 TIGWELD_SPEC_ADAPTIVE_CURVE=15.8,21.2,27.4
 fi
 
-if [ -e "$FILES/nano-words.i32" ]; then
-  export TIGWELD_DRAFT_VOCAB="$FILES/nano-words.i32"
-  if [ -e "$FILES/nano-dirs.f32" ]; then
+if [ -e "$LIST" ]; then
+  export TIGWELD_DRAFT_VOCAB="$LIST"
+  if [ -e "$DIRS" ]; then
     # the output matrix stays in RAM, the card has a rough copy
-    export TIGWELD_SPLIT_HEAD="$FILES/nano-dirs.f32"
+    export TIGWELD_SPLIT_HEAD="$DIRS"
     args+=(-ot '^output\.weight$=CPU')
   fi
 fi
-if [ -e "$FILES/nano-router-bf16.gguf" ]; then
-  export TIGWELD_MTP_WEIGHTS="$FILES/nano-router-bf16.gguf"
+if [ -e "$ROUTER" ]; then
+  export TIGWELD_MTP_WEIGHTS="$ROUTER"
 fi
 
 # kernels
