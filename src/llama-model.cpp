@@ -2226,6 +2226,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         ablate    = llama_ablate::create(*this);
         ffn_split = llama_ffn_split::create(*this);
     }
+    if (arch == LLM_ARCH_DFLASH) {
+        ffn_split = llama_ffn_split::create_draft(*this);
+    }
 
     return true;
 }

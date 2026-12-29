@@ -16,7 +16,10 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <clocale>
+#include <cstdlib>
+#include <cstring>
 #include <exception>
 #include <mutex>
 #include <signal.h>
@@ -25,6 +28,13 @@
 
 #if defined(_WIN32)
 #include <windows.h>
+#endif
+
+#if defined(__linux__)
+#include <sys/prctl.h>
+#ifndef PR_THP_DISABLE_EXCEPT_ADVISED
+#define PR_THP_DISABLE_EXCEPT_ADVISED (1 << 1)
+#endif
 #endif
 
 static std::function<void(int)> shutdown_handler;
@@ -992,6 +1002,26 @@ static int server_run(common_params & params, int argc, char ** argv, server_rol
     GGML_ABORT("invalid server role");
 }
 
+// TIGWELD_THP=madvise: huge pages only for memory that asks for them, =never: none, for this process
+// to make huge pages for all new memory the kernel moves other pages, and that takes RAM bandwidth from the CPU part of the model
+static void server_limit_huge_pages() {
+    const char * env = getenv("TIGWELD_THP");
+    if (env == nullptr) {
+        return;
+    }
+#if defined(__linux__)
+    const bool madvise = strcmp(env, "madvise") == 0;
+    if (!madvise && strcmp(env, "never") != 0) {
+        SRV_WRN("TIGWELD_THP=%s is not known, use madvise or never\n", env);
+        return;
+    }
+    // Linux before 6.18 does not know the flag
+    if (prctl(PR_SET_THP_DISABLE, 1, madvise ? PR_THP_DISABLE_EXCEPT_ADVISED : 0, 0, 0) != 0) {
+        SRV_WRN("TIGWELD_THP=%s has no effect: %s\n", env, strerror(errno));
+    }
+#endif
+}
+
 int llama_server(int argc, char ** argv) {
     server_role role;
 
@@ -1006,6 +1036,8 @@ int llama_server(int argc, char ** argv) {
     common_params params;
 
     common_init();
+
+    server_limit_huge_pages();
 
     // start the stream session manager GC right after common init, before any HTTP route can
     // touch it. lifecycle is symmetric, stop_gc() runs in clean_up() before backend free

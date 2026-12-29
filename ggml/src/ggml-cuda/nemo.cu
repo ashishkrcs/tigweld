@@ -1,7 +1,9 @@
 #include "nemo-op.cuh"
 #include "common-launch.cuh"
 #include "fusion.cuh"
+#include "graph.cuh"
 #include "nemo.cuh"
+#include "nemo-hand.cuh"
 #include "no-memory.h"
 #include "nemo-pp.cuh"
 #include "q8-share.cuh"
@@ -118,9 +120,42 @@ static bool nemo_batch_ok(const nemo_found & f) {
     return f.n_tokens < 32 || ((nemo_mode() & 32) != 0 && f.kind != NEMO_KIND_RELU);
 }
 
+static bool nemo_hand_find(const ggml_cgraph * cgraph, const int i, nemo_hand_nodes & m) {
+    const int mode = nemo_mode();
+    int line = 0;
+    if ((mode & 64) == 0) {
+        return false;
+    }
+    const bool found = nemo_hand_match(cgraph, i, m, line);
+    if (!found && line != 0 && (mode & 16) != 0) {
+        GGML_LOG_INFO("nemo: %s: no hand-over in line %d\n", cgraph->nodes[i]->name, line);
+    }
+    return found && m.n_tokens <= NEMO_TOKENS;
+}
+
 void ggml_cuda_nemo_add_alloc_deps(ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
     const bool no_memory = ggml_cuda_no_memory_part() > 0 && params->set_no_memory != nullptr;
     for (int i = 0; i < cgraph->n_nodes; ++i) {
+        // the parts of a hand-over get their own ones too, because it can still be computed in parts
+        nemo_hand_nodes h = {};
+        if (nemo_hand_find(cgraph, i, h)) {
+            ggml_tensor * last = cgraph->nodes[h.end];
+            const auto keep = [&](std::initializer_list<const ggml_tensor *> ts) {
+                for (const ggml_tensor * t : ts) {
+                    if (t != nullptr && t != last) {
+                        params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(t), last);
+                    }
+                }
+            };
+            keep({ h.mix.y[0], h.mix.y[1], h.mix.streams, h.mix.next, h.mix.out[0] });
+            if (h.front) {
+                keep({ h.latent.y[0], h.latent.y[1] });
+            }
+            if (h.back) {
+                keep({ h.mix.out[1], h.probs, h.scores, h.sort, h.weights, h.down });
+            }
+        }
+
         nemo_found f;
         if (!nemo_find(cgraph, i, f) || !nemo_batch_ok(f)) {
             continue;
@@ -151,6 +186,13 @@ void ggml_cuda_nemo_add_alloc_deps(ggml_cgraph * cgraph, ggml_backend_graph_opti
 static int nemo_no(const char * name, const int line) {
     if ((nemo_mode() & 16) != 0) {
         GGML_LOG_INFO("nemo: %s: not possible, line %d\n", name, line);
+    }
+    return 0;
+}
+
+static int nemo_over(const char * name, const ggml_tensor * a, const ggml_tensor * b) {
+    if ((nemo_mode() & 16) != 0) {
+        GGML_LOG_INFO("nemo: %s: not possible, %s lies over %s\n", name, a->name, b->name);
     }
     return 0;
 }
@@ -262,7 +304,210 @@ static int nemo_pp_gdp(ggml_backend_cuda_context & ctx, const nemo_gdp_nodes & m
     return 0;
 }
 
+static bool nemo_aligned(std::initializer_list<const void *> ps) {
+    for (const void * p : ps) {
+        if ((uintptr_t) p % sizeof(float4) != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// The CPU part ends, the next one starts: all that the card has to do between them as one kernel, see nemo-hand.cuh
+static int nemo_hand_try(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i) {
+    nemo_hand_nodes m = {};
+    if (!nemo_hand_find(cgraph, i, m)) {
+        return 0;
+    }
+    const nemo_mix_nodes & mix = m.mix;
+    const char * name    = cgraph->nodes[m.end]->name;
+    const int    nt      = (int) m.n_tokens;
+    uint32_t *   arrived = ggml_cuda_barrier_counter(ctx, 25);
+    // a block fills an SM. With a front the kernel waits for the CPU, which can wait for a kernel of the second stream: that one needs a free SM
+    if (arrived == nullptr || !ggml_cuda_can_launch_together(ctx.device, NEMO_HAND_BLOCKS + nt + m.front)) {
+        return nemo_no(name, __LINE__);
+    }
+
+    ggml_tensor * scratch_lat  = nullptr;
+    ggml_tensor * scratch_x[2] = {};
+    block_q8_1  * lat     = m.front ? ggml_cuda_q8_scratch(ctx, m.latent.out, scratch_lat, true) : nullptr;
+    block_q8_1  * x_q8[2] = {};
+    for (int k = 0; k < mix.n_reads; ++k) {
+        x_q8[k] = ggml_cuda_q8_scratch(ctx, mix.out[k], scratch_x[k]);
+    }
+    if ((m.front && lat == nullptr) || (m.back && x_q8[0] == nullptr)) {
+        return nemo_no(name, __LINE__);
+    }
+
+    // The steps in which the kernel needs a tensor: 0 inputs, 1 lat, 2 up, 3 the streams and their readers, 4 the experts, 5 ids_cont. A result is needed until the end.
+    // All blocks are behind a step before the next one starts, so memory can have a new use then. Only without a front the tokens do not wait for each other before step 4
+    struct use {
+        const ggml_tensor * t;
+        int first;
+        int last;
+    };
+    const int  inputs = m.front ? 0 : 3;
+    const auto front  = [&](const ggml_tensor * t) { return m.front ? t : nullptr; };
+    const auto back   = [&](const ggml_tensor * t) { return m.back  ? t : nullptr; };
+    const auto rows_8 = [&](const int k) { return x_q8[k] != nullptr ? scratch_x[k] : nullptr; };
+    const use reads[] = {
+        { front(m.latent.y[0]), 0, inputs }, { front(m.latent.y[1]), 0, inputs }, { mix.y[0], 0, inputs }, { m.front ? nullptr : mix.y[1], 0, inputs }, { mix.streams, 0, inputs },
+    };
+    const use writes[] = {
+        { scratch_lat,       0, 1 }, // while other tokens still read
+        { front(m.up),       1, 3 },
+        { mix.next,          3, 5 },
+        { mix.out[0],        3, 5 },
+        { back(mix.out[1]),  3, 5 },
+        { rows_8(0),         3, m.back ? 4 : 5 },
+        { rows_8(1),         3, 5 },
+        { back(m.probs),     4, 4 },
+        { back(m.scores),    4, 4 },
+        { back(m.sort),      4, 5 },
+        { back(m.weights),   4, 5 },
+        { back(m.down),      4, 5 },
+        { back(m.ids_cont),  5, 5 },
+    };
+    const auto conflict = [](const use & a, const use & b) {
+        return a.t != nullptr && b.t != nullptr && a.first <= b.last && b.first <= a.last && ggml_cuda_tensors_overlap(a.t, b.t);
+    };
+    for (const use & w : writes) {
+        for (const use & r : reads) {
+            // the new streams can lie over the old ones, but not shifted
+            const bool in_place = w.t == mix.next && r.t == mix.streams && w.t->data == r.t->data;
+            if (!in_place && conflict(w, r)) {
+                return nemo_over(name, w.t, r.t);
+            }
+        }
+        for (const use * o = writes; o != &w; ++o) {
+            if (conflict(w, *o)) {
+                return nemo_over(name, w.t, o->t);
+            }
+        }
+    }
+
+    const auto data = [](const ggml_tensor * t) { return t != nullptr ? (float *) t->data : nullptr; };
+    nemo_hand_args a = {};
+    a.arrived     = arrived;
+    a.mix.y[0]    = data(mix.y[0]);
+    a.mix.y[1]    = m.front ? nullptr : data(mix.y[1]);
+    a.mix.w       = data(mix.w);
+    a.mix.mix     = data(mix.mix);
+    a.mix.streams = data(mix.streams);
+    a.mix.next    = data(mix.next);
+    a.mix.eps     = mix.eps;
+    bool ok = nemo_aligned({ a.mix.y[0], a.mix.y[1], a.mix.w, a.mix.mix, a.mix.streams, a.mix.next });
+    for (int k = 0; k < mix.n_reads; ++k) {
+        a.mix.read  [k] = data(mix.read [k]);
+        a.mix.gamma [k] = data(mix.gamma[k]);
+        a.mix.out   [k] = data(mix.out  [k]);
+        a.mix.out_q8[k] = x_q8[k];
+        ok = ok && nemo_aligned({ a.mix.read[k], a.mix.gamma[k], a.mix.out[k], x_q8[k] });
+    }
+    const ggml_tensor * rows = nullptr;
+    if (m.front) {
+        rows        = m.latent.y[1];
+        a.part      = data(m.latent.y[0]);
+        a.host      = data(rows);
+        a.gamma     = data(m.latent.gamma);
+        a.latent_up = (const char *) m.latent_up->data;
+        a.lat       = lat;
+        a.up        = data(m.up);
+        a.eps       = m.latent.eps;
+        ok = ok && nemo_aligned({ a.part, a.host, a.gamma, a.latent_up, lat, a.up });
+    }
+    if (m.back) {
+        a.router      = m.router->data;
+        a.bias        = data(m.bias);
+        a.latent_down = (const char *) m.latent_down->data;
+        a.probs       = data(m.probs);
+        a.scores      = data(m.scores);
+        a.down        = data(m.down);
+        a.weights     = data(m.weights);
+        a.ids         = (int32_t *) m.ids->data;
+        a.ids_cont    = m.ids_cont != nullptr ? (int32_t *) m.ids_cont->data : nullptr;
+        a.n_used      = (int) m.ids->ne[0];
+        a.clamp_val   = m.clamp_val;
+        a.scale       = m.scale;
+        ok = ok && nemo_aligned({ a.router, a.latent_down });
+    }
+    if (!ok) {
+        return nemo_no(name, __LINE__);
+    }
+
+    // The copy of the rows of the CPU can still wait in the list, then the kernel reads them in host memory.
+    // If nothing else is in the list, it waits for the CPU too, see hc_mix_host_try
+    auto & copies = ctx.copies;
+    if (m.front && ctx.stream_context().recording) {
+        for (int k = 0; k < copies.n; ++k) {
+            const bool first = copies.dst[k] == m.latent.y[0]->data;
+            if ((!first && copies.dst[k] != rows->data) || copies.size[k] != ggml_nelements(rows) || !nemo_aligned({ copies.src[k] })) {
+                continue;
+            }
+            a.part = data(m.latent.y[first ? 1 : 0]);
+            a.host = (const float *) copies.src[k];
+            copies.n--;
+            for (int j = k; j < copies.n; ++j) {
+                copies.dst [j] = copies.dst [j + 1];
+                copies.src [j] = copies.src [j + 1];
+                copies.size[j] = copies.size[j + 1];
+            }
+            if (copies.n == 1 && copies.size[0] == 0) {
+                a.flag   = copies.src[0];
+                a.late   = copies.dst[0];
+                copies.n = 0;
+            }
+            break;
+        }
+    }
+    if (m.back) {
+        // the ids of one token have no gaps
+        const ggml_tensor * ids = m.ids_cont != nullptr ? m.ids_cont : nt == 1 ? m.ids : nullptr;
+        a.host_down    = (float *)   ggml_cuda_host_memory(ctx, cgraph, m.end, m.down);
+        a.host_weights = (float *)   ggml_cuda_host_memory(ctx, cgraph, m.end, m.weights);
+        a.host_ids[0]  = (int32_t *) ggml_cuda_host_memory(ctx, cgraph, m.end, ids);
+        a.host_ids[1]  = (int32_t *) ggml_cuda_host_memory(ctx, cgraph, m.end, ids);
+    }
+
+    const ggml_cuda_kernel_launch_params params = ggml_cuda_kernel_launch_params(dim3(NEMO_HAND_BLOCKS + nt), dim3(NEMO_HAND_THREADS), 0, ctx.stream());
+    const auto launch = [&](auto n_tokens) {
+        constexpr int n = decltype(n_tokens)::value;
+        if (!m.back) {
+            ggml_cuda_kernel_launch_together(nemo_hand<nv_bfloat16, n, true, false>, params, a);
+        } else if (!m.front) {
+            ggml_cuda_kernel_launch_together(nemo_hand<nv_bfloat16, n, false, true>, params, a);
+        } else {
+            ggml_cuda_kernel_launch_together(nemo_hand<nv_bfloat16, n, true, true>, params, a);
+        }
+    };
+    switch (nt) {
+        case 1: launch(std::integral_constant<int, 1>{}); break;
+        case 2: launch(std::integral_constant<int, 2>{}); break;
+        case 3: launch(std::integral_constant<int, 3>{}); break;
+        case 4: launch(std::integral_constant<int, 4>{}); break;
+    }
+    if (m.back && ctx.stream_context().recording) {
+        ggml_cuda_flag_kernel_set(ctx, &a, sizeof(a), offsetof(nemo_hand_args, host_done));
+    }
+    // with a back the memory of the first rows can have a new use now, and nobody else reads them
+    for (int k = m.back ? 1 : 0; k < mix.n_reads; ++k) {
+        if (x_q8[k] != nullptr) {
+            ggml_cuda_q8_written(ctx, mix.out[k], scratch_x[k]);
+        }
+    }
+
+    static std::atomic<int> n_kernels[3];
+    if (n_kernels[m.front + 2*m.back - 1]++ == 0) {
+        static const char * const names[3] = { "from the experts to a recurrent layer", "to the experts", "from the experts to the next ones" };
+        GGML_LOG_INFO("nemo: the hand-over %s is one kernel, first %s, %d tokens%s\n", names[m.front + 2*m.back - 1], name, nt, a.flag != nullptr ? ", it waits for the CPU" : "");
+    }
+    return m.end - i;
+}
+
 int ggml_cuda_try_fuse_nemo(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    if (const int n = nemo_hand_try(*cuda_ctx, cgraph, i)) {
+        return n;
+    }
     nemo_found f;
     if (!nemo_find(cgraph, i, f)) {
         return 0;

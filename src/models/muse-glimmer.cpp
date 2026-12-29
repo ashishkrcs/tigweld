@@ -87,6 +87,8 @@ llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
         // pre-attention norm (weight+1 folded at conversion time)
         cur = build_norm(inpL, model.layers[il].attn_norm, NULL, LLM_NORM_RMS, il);
         cb(cur, "attn_norm", il);
+        ggml_build_forward_expand(gf, cur);
+        build_layer_inp_dev(il);
 
         // self-attention: attention output gate around SDPA (afmoe.cpp:147-191)
         {

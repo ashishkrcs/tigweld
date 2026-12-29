@@ -115,6 +115,9 @@ public:
     // after the computation of each graph, ok: it had no error. False if the device did not get all experts in time, then the results are wrong
     bool scratch_done(bool ok);
 
+    // before the graph of a larger ubatch starts, not for the graphs of a draft model
+    void scratch_begin(uint32_t n_tokens);
+
     // the experts of w that these slots are for
     ggml_tensor * get_scratch(const ggml_tensor * w, int32_t il) const;
 
@@ -192,7 +195,8 @@ public:
     uint32_t elastic_mid_plan() const;
 
     // a tensor of the owner: fixed bytes that are always in use, then row bytes per cell. The owner uses all of it until the first elastic_use
-    void elastic_add(const void * owner, ggml_tensor * t, size_t fixed, size_t row);
+    // the cache gets only memory of the first size bytes
+    void elastic_add(const void * owner, ggml_tensor * t, size_t fixed, size_t row, size_t size);
 
     // the tensors of the owner are about to be freed
     void elastic_remove(const void * owner);
@@ -203,6 +207,12 @@ public:
     // give the free device memory back that the cache took for more experts (see TIGWELD_SPARE_MIB), a later small ubatch takes it again
     bool spare_active() const;
     void spare_release();
+
+    // no request is there, see llama_moe_idle
+    void idle();
+
+    // between two graphs: waits until the experts that are on their way to the device are there
+    void finish_uploads();
 
     // memory of the device that has no data until the next graph, nullptr if there is none. No graph may be running
     void * lend(ggml_backend_dev_t dev, size_t & size);

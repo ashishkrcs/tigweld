@@ -92,6 +92,28 @@ static uint32_t kv_slots_rows(const llama_hparams & hparams, ggml_type type_k, g
     return n_rows < kv_size ? n_rows : 0;
 }
 
+// TIGWELD_KV_DEVICE_CELLS=<n>: K and V of long sequences are in host memory too, see llama_kv_pages
+// only for one sequence and for an attention that reads listed cells, with one row per cell in each tensor
+static std::shared_ptr<llama_kv_pages> make_pages(const llama_model & model, bool no_alloc, bool v_trans, bool offload, llama_swa_type swa_type, uint32_t kv_size, uint32_t n_seq_max,
+        const std::function<bool(int32_t)> & filter_attn, const std::function<bool(int32_t)> & filter_idx) {
+    const auto & hparams = model.hparams;
+    if (no_alloc || v_trans || !offload || n_seq_max != 1 || swa_type != LLAMA_SWA_TYPE_NONE || filter_idx == nullptr || hparams.indexer_kpool != 0 || env_int("TIGWELD_INDEXER_LISTS", 0) == 0) {
+        return nullptr;
+    }
+    ggml_backend_dev_t dev = nullptr;
+    for (int32_t il = 0; il < (int32_t) hparams.n_layer_all; ++il) {
+        if (!(filter_attn ? filter_attn(il) : !hparams.is_recr(il)) && !filter_idx(il)) {
+            continue;
+        }
+        if (dev != nullptr && dev != model.dev_layer(il)) {
+            LLAMA_LOG_WARN("%s: K and V are on more than one device, all cells stay there\n", __func__);
+            return nullptr;
+        }
+        dev = model.dev_layer(il);
+    }
+    return dev != nullptr ? llama_kv_pages::create(dev, kv_size) : nullptr;
+}
+
 llama_memory_hybrid_idx::llama_memory_hybrid_idx(
         const llama_model & model,
                      bool   no_alloc,
@@ -124,7 +146,8 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
         type_r, type_s, rs_size,
         n_seq_max, n_rs_seq, rs_replay, offload, unified,
         filter_attn, filter_recr,
-        filter_idx == nullptr ? 0 : kv_slots_rows(model.hparams, type_k, type_v, v_trans, kv_size, n_seq_max, n_ubatch)),
+        filter_idx == nullptr ? 0 : kv_slots_rows(model.hparams, type_k, type_v, v_trans, kv_size, n_seq_max, n_ubatch),
+        make_pages(model, no_alloc, v_trans, offload, swa_type, kv_size, n_seq_max, filter_attn, filter_idx)),
     hparams_idx(model.hparams),
     mem_idx(filter_idx == nullptr ? nullptr : [&] {
         // MQA with a single key head of indexer_head_size, as llama_kv_cache_dsa shapes its own
@@ -146,7 +169,8 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
         return new llama_kv_cache(
             model, no_alloc, hparams_idx, kpool_type(type_k), type_v, v_trans, offload, unified,
             kv_size, n_seq_max, n_swa, swa_type,
-            nullptr, filter_idx, nullptr, nullptr, "idx_", false, kpool_pack_layout(hparams_idx, kpool_type(type_k), kv_size, n_seq_max, n_ubatch).n_rows);
+            nullptr, filter_idx, nullptr, nullptr, "idx_", false, kpool_pack_layout(hparams_idx, kpool_type(type_k), kv_size, n_seq_max, n_ubatch).n_rows, 0,
+            get_mem_attn()->get_pages());
     }()),
     pack_bufs(no_alloc) {}
 
@@ -1045,7 +1069,7 @@ bool llama_memory_hybrid_idx_context::apply() {
     bool res = llama_memory_hybrid_context::apply();
 
     if (ctx_idx) {
-        res = res & ctx_idx->apply();
+        res = res && ctx_idx->apply();
     }
 
     if (reserve_stale) {

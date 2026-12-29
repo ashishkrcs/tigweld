@@ -106,7 +106,7 @@ ggml_tensor * llama_model_dflash::build_dflash2_conv(
         ggml_tensor * weight = ggml_view_2d(ctx0, weight_all, hidden_size, n_tokens,
                 weight_all->nb[3], tap * weight_all->nb[2]);
 
-        ggml_tensor * term = ggml_mul(ctx0, weight, values);
+        ggml_tensor * term = ggml_mul(ctx0, values, weight); // in this order the nodes of the convolution follow each other in the graph
         result = result ? ggml_add(ctx0, result, term) : term;
     }
     return result;

@@ -1591,6 +1591,67 @@ struct test_snake_fuse : public test_case {
     }
 };
 
+// grouped convolution over the tokens of a block, see build_dflash2_conv
+struct test_group_conv : public test_case {
+    const int64_t group;
+    const int64_t n_groups;
+    const int64_t n_tokens; // of a block
+    const int64_t n_blocks;
+    const bool    residual;
+    const bool    in_place; // x has no other use, so the result can take its memory
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "GROUP_CONV";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    double max_nmse_err() override {
+        return 1e-10;
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR6(group, n_groups, n_tokens, n_blocks, residual, in_place);
+    }
+
+    test_group_conv(int64_t group = 32, int64_t n_groups = 208, int64_t n_tokens = 8, int64_t n_blocks = 1, bool residual = false, bool in_place = false)
+        : group(group), n_groups(n_groups), n_tokens(n_tokens), n_blocks(n_blocks), residual(residual), in_place(in_place) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t n_embd = group*n_groups;
+        const int64_t n_rows = n_tokens*n_blocks;
+
+        ggml_tensor * inp     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_rows);
+        ggml_tensor * dynamic = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_groups*4, n_rows);
+        ggml_tensor * base    = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, 2, 2);
+
+        ggml_tensor * out = inp;
+        for (int side = 0; side < 2; ++side) {
+            ggml_tensor * x      = ggml_reshape_3d(ctx, in_place ? ggml_scale(ctx, out, 1.5f) : out, n_embd, n_tokens, n_blocks);
+            ggml_tensor * coeffs = ggml_reshape_4d(ctx, dynamic, n_groups, 2, 2, n_rows);
+            ggml_tensor * coeff  = ggml_view_4d(ctx, coeffs, 1, n_groups, 2, n_rows, coeffs->nb[0], coeffs->nb[1], coeffs->nb[3], side*coeffs->nb[2]);
+            ggml_tensor * weight = ggml_add(ctx, ggml_repeat_4d(ctx, coeff, group, n_groups, 2, n_rows),
+                    ggml_reshape_4d(ctx, ggml_view_1d(ctx, base, n_embd*2, side*base->nb[2]), group, n_groups, 2, 1));
+
+            ggml_tensor * weight0 = ggml_view_2d(ctx, weight, n_embd, n_rows, weight->nb[3], 0);
+            ggml_tensor * term0   = ggml_mul(ctx, ggml_reshape_2d(ctx, x, n_embd, n_rows), weight0);
+
+            ggml_tensor * shifted = ggml_pad_ext(ctx, ggml_view_3d(ctx, x, n_embd, n_tokens - 1, n_blocks, x->nb[1], x->nb[2], 0), 0, 0, 1, 0, 0, 0, 0, 0);
+            ggml_tensor * weight1 = ggml_view_2d(ctx, weight, n_embd, n_rows, weight->nb[3], weight->nb[2]);
+            ggml_tensor * term1   = ggml_mul(ctx, ggml_reshape_2d(ctx, shifted, n_embd, n_rows), weight1);
+
+            out = ggml_add(ctx, term0, term1);
+            if (residual) {
+                out = ggml_add(ctx, out, inp);
+            }
+        }
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+};
+
 // MUL -> ADD -> SIGMOID -> SCALE of the pre/post weights, used by HC_PRE and HC_POST
 struct test_dsv4_hc_weights : public test_case {
     const int64_t n_embd;
@@ -4436,6 +4497,16 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         test_cases.emplace_back(new test_snake_fuse(type, {  64,  32, 2, 3}));   // ne[2] > 1 and ne[3] > 1
     }
     test_cases.emplace_back(new test_snake_fuse(GGML_TYPE_F32, {16776961, 1, 1, 1}));
+
+    // the convolution of the DFlash2 drafter
+    for (bool residual : { false, true }) {
+        for (bool in_place : { false, true }) {
+            test_cases.emplace_back(new test_group_conv(32, 208,  8, 1, residual, in_place));
+            test_cases.emplace_back(new test_group_conv(32, 208,  2, 1, residual, in_place));
+            test_cases.emplace_back(new test_group_conv(32,  33, 16, 3, residual, in_place));
+            test_cases.emplace_back(new test_group_conv( 5,  13,  7, 2, residual, in_place));
+        }
+    }
 
     // the fused op chains of the Inkling 2 graph
     for (int64_t n_tokens : { 1, 3, 32 }) {

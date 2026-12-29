@@ -12,6 +12,7 @@
 // When K and V are in host memory, one more block of threads has the work of ks_kernel (kv-slots.cuh). It reads the blocks of the keys that are sure to be
 // in a list while the others still look for the rest. An SM returns its reads in order, so the slow ones of host memory need an SM without other work.
 
+#include "common-launch.cuh"
 #include "kv-slots.cuh"
 #include "qsa-rows.cuh"
 
@@ -948,11 +949,11 @@ static inline bool qs_store_fits(const ks_args & s, const int nsm) {
         QR_MEMBERS*(s.words[0] + s.words[1]) <= 32*QS_WORDS_8;
 }
 
-// nsm: 8 or more
+// nsm: 8 or more, see ggml_cuda_can_launch_together
 static inline void qs_launch(qs_args a, const int nsm, cudaStream_t stream) {
     a.n_warps = nsm*QR_NWARPS;
     const size_t smem = std::max(qs_smem(a.r.n_max), a.store.tab != nullptr ? ks_smem(a.store.n_cache) : 0);
     auto * kernel = a.r.n_tokens <= 4 ? qs_kernel<1> : qs_kernel<2>;
     cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem); // more than the 48 KB that a kernel can use without asking
-    kernel<<<dim3(nsm), dim3(32, QR_NWARPS), smem, stream>>>(a);
+    ggml_cuda_kernel_launch_together(kernel, ggml_cuda_kernel_launch_params(dim3(nsm), dim3(32, QR_NWARPS), smem, stream), a);
 }

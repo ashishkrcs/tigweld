@@ -37,9 +37,9 @@
 // llama_context
 //
 
-// the contexts with a MoE cache, for llama_release_spare_memory
-static std::mutex                   g_moe_cache_mutex;
-static std::vector<llama_context *> g_moe_cache_ctxs;
+// contexts that can have device memory for others, see llama_release_spare_memory and llama_lend_device_memory
+static std::mutex                   g_lending_mutex;
+static std::vector<llama_context *> g_lending_ctxs;
 
 // check that each folded weight in the graph gets its Hadamard transform, and each latent lookup gets the inverse
 // without this check, an arch that skips the transform helpers loads and computes wrong results
@@ -721,10 +721,13 @@ llama_context::llama_context(
     // registered last, so that a constructor that throws leaves no dangling child in the parent
     if (sched_child) {
         ctx_parent->ctx_children.push_back(this);
+        if (model.ffn_split && ctx_parent->model.ffn_split && &ctx_parent->model != &model) {
+            model.ffn_split->follow(ctx_parent->model.ffn_split.get());
+        }
     }
-    if (moe_cache) {
-        std::lock_guard<std::mutex> lock(g_moe_cache_mutex);
-        g_moe_cache_ctxs.push_back(this);
+    if (moe_cache || ffn_split_lent) {
+        std::lock_guard<std::mutex> lock(g_lending_mutex);
+        g_lending_ctxs.push_back(this);
     }
 }
 
@@ -823,9 +826,9 @@ struct llama_context::rows_reader {
 };
 
 llama_context::~llama_context() {
-    if (moe_cache) {
-        std::lock_guard<std::mutex> lock(g_moe_cache_mutex);
-        g_moe_cache_ctxs.erase(std::remove(g_moe_cache_ctxs.begin(), g_moe_cache_ctxs.end(), this), g_moe_cache_ctxs.end());
+    if (moe_cache || ffn_split_lent) {
+        std::lock_guard<std::mutex> lock(g_lending_mutex);
+        g_lending_ctxs.erase(std::remove(g_lending_ctxs.begin(), g_lending_ctxs.end(), this), g_lending_ctxs.end());
     }
 
     reader.reset();
@@ -857,6 +860,9 @@ llama_context::~llama_context() {
     if (sched_child) {
         auto & children = ctx_parent->ctx_children;
         children.erase(std::remove(children.begin(), children.end(), this), children.end());
+        if (model.ffn_split && ctx_parent->model.ffn_split && &ctx_parent->model != &model) {
+            model.ffn_split->follow(nullptr);
+        }
     }
 
     // when training, ggml_opt allocates extra buffers through the scheduler, so the sizes no longer match the expectation
@@ -1166,6 +1172,11 @@ llama_moe_store * llama_context::moe_store_graph() const {
     return moe_store.get();
 }
 
+// the CPU has a part of the work of such a batch, and the memory that only the larger ones need has weights
+static bool small_batch(const llama_ffn_split * split, uint32_t n_tokens) {
+    return split != nullptr ? n_tokens <= llama_ffn_split::max_cpu_tokens() : llama_moe_cache::elastic_small(n_tokens);
+}
+
 llama_ffn_split * llama_context::ffn_split_tail() const {
     llama_ffn_split * res = sched_child ? ctx_parent->model.ffn_split.get() : model.ffn_split.get();
     return res != nullptr && res->has_tail() ? res : nullptr;
@@ -1206,6 +1217,46 @@ llama_kv_slots * llama_context::get_kv_slots() const {
     return nullptr;
 }
 
+size_t llama_context::kv_size_grow(uint32_t n_tokens) const {
+    for (const llama_kv_cache * kv : kv_caches_lent()) {
+        if (kv->get_slots()) {
+            return kv->get_slots()->size_grow(n_tokens);
+        }
+        if (kv->get_pages()) {
+            return kv->size_grow(n_tokens); // the other caches have the same pages
+        }
+    }
+    return 0;
+}
+
+size_t llama_context::ram_spare() const {
+    const llama_moe_store * store = moe_store ? moe_store.get() : ctx_parent != nullptr ? ctx_parent->moe_store.get() : nullptr;
+    return store != nullptr ? store->spare() : 0;
+}
+
+bool llama_context::make_ram_room(size_t size) {
+    const size_t room = llama_kv_slots::ram_room();
+    llama_context * owner = moe_store || ctx_parent == nullptr ? this : ctx_parent;
+    if (owner->moe_store == nullptr || room >= size + 512ull*1024*1024) {
+        return room >= size;
+    }
+    sched_sync_family();
+    ggml_backend_sched_synchronize(sched.get());
+    if (owner->moe_cache) {
+        owner->moe_cache->finish_uploads(); // an expert on its way to the device cannot leave the host memory
+    }
+    owner->moe_store->give_back(size, llama_kv_slots::ram_min()); // if it can, the store gives back more than size
+    return llama_kv_slots::ram_room() >= size;
+}
+
+void llama_context::moe_cache_idle() {
+    if (moe_cache) {
+        ggml_backend_sched_synchronize(sched.get());
+        sched_sync_family();
+        moe_cache->idle();
+    }
+}
+
 void llama_context::moe_cache_release_spare() {
     if (moe_cache && moe_cache->spare_active()) {
         ggml_backend_sched_synchronize(sched.get());
@@ -1214,7 +1265,10 @@ void llama_context::moe_cache_release_spare() {
     }
 }
 
-void * llama_context::moe_cache_lend(ggml_backend_dev_t dev, size_t & size) {
+void * llama_context::lend_memory(ggml_backend_dev_t dev, size_t & size) {
+    if (ffn_split_lent) {
+        return model.ffn_split->lend_memory(dev, size);
+    }
     if (!moe_cache) {
         return nullptr;
     }
@@ -1368,6 +1422,9 @@ void llama_context::sched_reserve() {
                 }
                 slots->stage_init(stage);
             }
+            if (kv->get_pages()) {
+                kv->get_pages()->set_make_ram([this](size_t size) { return make_ram_room(size); });
+            }
         }
     }
 
@@ -1382,13 +1439,13 @@ void llama_context::sched_reserve() {
         };
         for (llama_kv_cache * kv : kv_caches_lent()) {
             for (const auto & t : kv->lend_cells([use, kv](uint32_t n, bool shrink) { use(kv, n, shrink); })) {
-                cache->elastic_add(kv, t.tensor, t.fixed, t.row);
+                cache->elastic_add(kv, t.tensor, t.fixed, t.row, t.size);
             }
             if (llama_kv_slots * slots = kv->get_slots()) {
                 const llama_kv_slots::stage * stage = slots->get_stage().get();
                 if (slots->get_stage_own()) {
                     for (ggml_tensor * t : stage->kv) {
-                        cache->elastic_add(stage, t, 0, t->nb[1]);
+                        cache->elastic_add(stage, t, 0, t->nb[1], ggml_nbytes(t));
                     }
                 }
                 slots->set_stage_use([use, stage](uint32_t n) { use(stage, n, true); });
@@ -1908,6 +1965,12 @@ void llama_context::logits_top_release() {
         logits_top_fetch();
     }
     logits_top.t = nullptr;
+}
+
+void llama_context::set_tokens_after(int32_t n_tokens) {
+    if (llama_moe_store * store = moe_store_graph()) {
+        store->set_tokens_after(n_tokens);
+    }
 }
 
 void llama_context::prefetch_tokens(const llama_token * tokens, int32_t n_prev, int32_t n_tokens) {
@@ -2507,12 +2570,8 @@ std::vector<ggml_tensor *> llama_context::layer_inp_dev_lend() {
         LLAMA_LOG_WARN("%s: needs n_batch <= n_ubatch and one device\n", __func__);
         return {};
     }
-    int64_t n_small = 1;
-    while (llama_moe_cache::elastic_small(n_small + 1)) {
-        n_small++;
-    }
     const size_t row  = n_layer_inp*model.hparams.n_embd*sizeof(float);
-    const size_t used = GGML_PAD(n_small*row, 4096);
+    const size_t used = GGML_PAD(llama_ffn_split::max_cpu_tokens()*row, 4096);
     const size_t size = cparams.n_batch*row;
     if (size < used + 32u*1024*1024) {
         return {};
@@ -2977,8 +3036,8 @@ static void kv_slots_check(ggml_backend_sched_t sched, ggml_cgraph * gf, int32_t
     }
 }
 
-llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
-    if (mctx && !mctx->apply()) {
+llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret, bool again) {
+    if (mctx && !again && !mctx->apply()) {
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
         ret = GGML_STATUS_FAILED;
         return nullptr;
@@ -3063,7 +3122,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         if (moe_cache_elastic() != nullptr || ffn_split_tail() != nullptr) {
             // a small graph that fits in the plan of a large one would keep the experts out of the whole compute buffer
             bool & plan_large = on_main ? sched_plan_large : arena.plan_large;
-            const bool large = !llama_moe_cache::elastic_small(ubatch.n_tokens);
+            const bool large = !small_batch(ffn_split_tail(), ubatch.n_tokens);
             if (plan_large && !large) {
                 ggml_backend_sched_reset_plan(sched_ub);
             }
@@ -3077,6 +3136,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
                 moe_cache->borrow_invalidate();
             }
             moe_cache_elastic_drop();
+            if (auto * split = ffn_split_tail()) {
+                split->drop_tail();
+            }
             ret = GGML_STATUS_ALLOC_FAILED;
             return nullptr;
         }
@@ -3111,12 +3173,15 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
     if (auto * split = ffn_split_tail()) {
         // the graphs of a context that shares the buffer do not read the weights
-        const bool dirty = !sched_child && !llama_moe_cache::elastic_small(ubatch.n_tokens) && buf_layer_inp_lent;
-        const bool fits  = split->use_tail(arena.range.base != nullptr ? &arena.range : nullptr, sched_child ? 0 : ubatch.n_tokens, dirty, [this] {
+        const bool dirty = !sched_child && !small_batch(split, ubatch.n_tokens) && buf_layer_inp_lent;
+        const bool fits  = split->use_tail(arena.range.base != nullptr ? &arena.range : nullptr, sched_child ? 0 : ubatch.n_tokens, n_outputs >= ubatch.n_tokens, dirty, [this] {
             sched_sync_family();
             synchronize();
         });
         if (!fits) {
+            if (!again) {
+                return process_ubatch(ubatch, gtype, mctx, ret, true); // the split has made room, the graph has to be built for it
+            }
             ret = GGML_STATUS_ALLOC_FAILED;
             return nullptr;
         }
@@ -3143,6 +3208,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         res->set_inputs(&ubatch);
 
         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
+    }
+
+    if (auto * cache = moe_cache_elastic(); cache != nullptr && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && !sched_child && !cparams.training) {
+        cache->scratch_begin(ubatch.n_tokens);
     }
 
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1, sched_ub);
@@ -4403,6 +4472,11 @@ ggml_cgraph * llama_context::graph_reserve(
     }
     gf_res_invalidate();
 
+    // the reserve can allocate the compute buffer again, so the graph must not have weights in it
+    if (auto * split = ffn_split_tail(); split != nullptr && !split_only) {
+        split->drop_tail();
+    }
+
     // store the n_outputs as it is, and restore it afterwards
     // TODO: not sure if needed, might simplify in the future by removing this
     const auto save_n_outputs = this->n_outputs;
@@ -4526,7 +4600,7 @@ ggml_status llama_context::graph_compute(
     }
 
     if (auto * split = ffn_split_tail(); split != nullptr && !tail_checked) {
-        split->use_tail(nullptr, 0, false, nullptr);
+        split->use_tail(nullptr, 0, false, false, nullptr);
     }
     tail_checked = false;
 
@@ -4788,6 +4862,9 @@ uint64_t llama_state_seq_compat_id(const llama_context * ctx) {
         io.write_string(rp.factors ? ggml_get_name(rp.factors) : "");
     }
 
+    if (model.ablate) {
+        add(model.ablate->get_id());
+    }
     if (const auto * memory = ctx->get_memory()) {
         memory->state_write(io, 0);
     }
@@ -5089,6 +5166,13 @@ private:
     std::vector<uint8_t> temp_buffer;
 };
 
+// for the copies of the cells: with a buffer type in pages each of them would take whole pages
+static ggml_backend_buffer_type_t state_buffer_type(const ggml_tensor * t) {
+    ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(t->buffer);
+    ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+    return dev != nullptr && !ggml_backend_buffer_is_host(t->buffer) ? ggml_backend_dev_buffer_type(dev) : buft;
+}
+
 class llama_io_write_device : public llama_io_write_i {
 public:
     llama_io_write_device(uint8_t * p, size_t len, llama_memory_buffers & mbufs) : ptr(p), buf_size(len), mbufs(mbufs)  {
@@ -5098,7 +5182,7 @@ public:
         llama_memory_buffers mbufs_new;
 
         for (const auto & winfo : winfos) {
-            auto * buft = ggml_backend_buffer_get_type(winfo.tensor->buffer);
+            auto * buft = state_buffer_type(winfo.tensor);
 
             mbufs_new[buft].n_tensors++;
             mbufs_new[buft].total_size += winfo.size;
@@ -5118,7 +5202,7 @@ public:
         }
 
         for (const auto & winfo : winfos) {
-            auto * buft = ggml_backend_buffer_get_type(winfo.tensor->buffer);
+            auto * buft = state_buffer_type(winfo.tensor);
 
             GGML_ASSERT(winfo.size % ggml_type_size(winfo.tensor->type) == 0);
             const int64_t n = winfo.size/ggml_type_size(winfo.tensor->type)*ggml_blck_size(winfo.tensor->type);
@@ -5156,12 +5240,17 @@ public:
             }
 
             if (need_alloc) {
-                if (!mbuf_cur.buf || mbuf_cur.total_size != mbuf.total_size) {
+                // the same data in more pieces can need more memory
+                if (!mbuf_cur.buf || mbuf_cur.total_size != mbuf.total_size ||
+                        ggml_backend_alloc_ctx_tensors_from_buft_size(mbuf.ctx.get(), buft) > ggml_backend_buffer_get_size(mbuf_cur.buf.get())) {
                     mbuf_cur = std::move(mbuf);
 
                     mbuf_cur.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(mbuf_cur.ctx.get(), buft));
+                    if (!mbuf_cur.buf) {
+                        GGML_ABORT("%s: no memory for a state of %.3f MiB on the device\n", __func__, mbuf_cur.total_size/1024.0/1024.0);
+                    }
 
-                    LLAMA_LOG_INFO("%s: allocated '%s' buffer %.3f MiB\n", __func__, ggml_backend_buft_name(buft), mbuf.total_size/1024.0/1024.0);
+                    LLAMA_LOG_INFO("%s: allocated '%s' buffer %.3f MiB\n", __func__, ggml_backend_buft_name(buft), mbuf_cur.total_size/1024.0/1024.0);
                 } else {
                     //LLAMA_LOG_INFO("%s: reallocating tensors in '%s' buffer %.3f MiB\n", __func__, ggml_backend_buft_name(buft), mbuf.total_size/1024.0/1024.0);
 
@@ -5231,7 +5320,7 @@ public:
         llama_memory_buffers mbufs_new;
 
         for (const auto & rinfo : rinfos) {
-            auto * buft = ggml_backend_buffer_get_type(rinfo.tensor->buffer);
+            auto * buft = state_buffer_type(rinfo.tensor);
 
             mbufs_new[buft].n_tensors++;
             mbufs_new[buft].total_size += rinfo.size;
@@ -5250,7 +5339,7 @@ public:
         }
 
         for (const auto & rinfo : rinfos) {
-            auto * buft = ggml_backend_buffer_get_type(rinfo.tensor->buffer);
+            auto * buft = state_buffer_type(rinfo.tensor);
 
             GGML_ASSERT(rinfo.size % ggml_type_size(rinfo.tensor->type) == 0);
             const int64_t n = rinfo.size/ggml_type_size(rinfo.tensor->type)*ggml_blck_size(rinfo.tensor->type);
@@ -6504,21 +6593,29 @@ bool llama_get_moe_uses(const llama_context * ctx, llama_moe_uses * uses) {
     return ctx->moe_cache_uses(*uses);
 }
 
+void llama_set_tokens_after(llama_context * ctx, int32_t n_tokens) {
+    ctx->set_tokens_after(n_tokens);
+}
+
 void llama_prefetch_tokens(llama_context * ctx, const llama_token * tokens, int32_t n_prev, int32_t n_tokens) {
     ctx->prefetch_tokens(tokens, n_prev, n_tokens);
 }
 
+void llama_moe_idle(llama_context * ctx) {
+    ctx->moe_cache_idle();
+}
+
 void llama_release_spare_memory() {
-    std::lock_guard<std::mutex> lock(g_moe_cache_mutex);
-    for (llama_context * ctx : g_moe_cache_ctxs) {
+    std::lock_guard<std::mutex> lock(g_lending_mutex);
+    for (llama_context * ctx : g_lending_ctxs) {
         ctx->moe_cache_release_spare();
     }
 }
 
 void * llama_lend_device_memory(ggml_backend_dev_t dev, size_t * size) {
-    std::lock_guard<std::mutex> lock(g_moe_cache_mutex);
-    for (llama_context * ctx : g_moe_cache_ctxs) {
-        if (void * res = ctx->moe_cache_lend(dev, *size)) {
+    std::lock_guard<std::mutex> lock(g_lending_mutex);
+    for (llama_context * ctx : g_lending_ctxs) {
+        if (void * res = ctx->lend_memory(dev, *size)) {
             return res;
         }
     }
@@ -6826,8 +6923,11 @@ size_t llama_state_seq_park_size(llama_context * ctx, llama_seq_id seq_id, int32
 }
 
 size_t llama_state_seq_grow_size(llama_context * ctx, llama_seq_id seq_id, int32_t n_tokens) {
-    const llama_kv_slots * slots = seq_id == 0 && ctx->get_cparams().n_seq_max == 1 ? ctx->get_kv_slots() : nullptr;
-    return slots == nullptr ? 0 : slots->size_grow(n_tokens);
+    return seq_id == 0 && ctx->get_cparams().n_seq_max == 1 ? ctx->kv_size_grow(n_tokens) : 0;
+}
+
+size_t llama_state_grow_spare(llama_context * ctx) {
+    return ctx->ram_spare();
 }
 
 size_t llama_state_grow_room() {

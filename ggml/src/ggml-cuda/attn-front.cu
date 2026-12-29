@@ -276,7 +276,7 @@ int ggml_cuda_try_fuse_attn_front(ggml_backend_cuda_context * cuda_ctx, ggml_cgr
     const int     nk      = (ATTN_FRONT_ROWS + 2*nsm - 1)/(2*nsm); // rows of the matmuls per block and set of 8 warps
     const size_t  smem    = m.cur != nullptr ? sizeof(float)*MMVF_FEW_THREADS/WARP_SIZE*nk*mmvq_few_pow2(nt) : 0;
     uint32_t *    arrived = ggml_cuda_barrier_counter(ctx, 24);
-    if (nt > ATTN_FRONT_TOKENS || arrived == nullptr || smem > 32*1024) {
+    if (nt > ATTN_FRONT_TOKENS || arrived == nullptr || smem > 32*1024 || !ggml_cuda_can_launch_together(ctx.device, 1)) {
         return no(__LINE__);
     }
     // other blocks can still read their inputs when a block writes its results
@@ -366,7 +366,7 @@ int ggml_cuda_try_fuse_attn_front(ggml_backend_cuda_context * cuda_ctx, ggml_cgr
     const auto launch = [&](auto n_tokens) {
         constexpr int n = decltype(n_tokens)::value;
         const int     n_threads = n > 0 ? MMVF_FEW_THREADS : ATTN_FRONT_WARPS*WARP_SIZE;
-        ggml_cuda_kernel_launch(attn_front<n>, ggml_cuda_kernel_launch_params(dim3(nsm), dim3(n_threads), smem, ctx.stream()), a);
+        ggml_cuda_kernel_launch_together(attn_front<n>, ggml_cuda_kernel_launch_params(dim3(nsm), dim3(n_threads), smem, ctx.stream()), a);
     };
     switch (m.cur != nullptr ? nt : 0) {
         case 0:  launch(std::integral_constant<int, 0>{}); break;

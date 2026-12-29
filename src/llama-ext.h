@@ -208,6 +208,9 @@ LLAMA_API size_t llama_state_seq_grow_size(struct llama_context * ctx, llama_seq
 // RAM that K and V of all contexts can take now
 LLAMA_API size_t llama_state_grow_room();
 
+// more RAM that the context makes free when its K and V need it: it reads the experts from the model file again
+LLAMA_API size_t llama_state_grow_spare(struct llama_context * ctx);
+
 // Turn the KV cache attention rotation on or off for the contexts created from this model.
 // Useful for testing purposes.
 LLAMA_API void llama_model_set_attn_rot(struct llama_model * model, bool value);
@@ -292,11 +295,18 @@ LLAMA_API size_t llama_state_seq_read (struct llama_context * ctx, llama_seq_id 
 // tokens holds n_prev tokens before the batch and the n_tokens tokens of the batch
 LLAMA_API void llama_prefetch_tokens(struct llama_context * ctx, const llama_token * tokens, int32_t n_prev, int32_t n_tokens);
 
+// TIGWELD_MOE_STORE_LAST=1: tells the store of the experts how many tokens of the prompts come after the next batch
+LLAMA_API void llama_set_tokens_after(struct llama_context * ctx, int32_t n_tokens);
+
+// there is no request now: with TIGWELD_MOE_LENT_ONLY=1 the experts that are only in lent device memory go back to the RAM, so the next prompt does not wait for them
+LLAMA_API void llama_moe_idle(struct llama_context * ctx);
+
 // TIGWELD_SPARE_MIB: the MoE caches of all contexts give back the device memory that they only borrowed, call it before a large allocation
 // no context may compute at the same time
 LLAMA_API void llama_release_spare_memory();
 
 // memory of the device that no context needs before its next llama_decode(), NULL if there is none. For the buffer of another model, see ggml_backend_dev_lend()
+// size: how much is wanted, then how much it is, which can be less or more
 // no context may compute at the same time
 LLAMA_API void * llama_lend_device_memory(ggml_backend_dev_t dev, size_t * size);
 

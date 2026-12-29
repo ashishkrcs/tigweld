@@ -1664,7 +1664,8 @@ struct mtmd_model_loader {
                 loaded_tensor_names.insert(name);
                 cur = data_tensor;
                 // add to weight memory counter
-                model.mem_weights[ggml_backend_buft_get_device(buft)] += ggml_nbytes(cur);
+                ggml_backend_dev_t dev = ggml_backend_buft_is_host(buft) ? ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU) : ggml_backend_buft_get_device(buft);
+                model.mem_weights[dev] += ggml_nbytes(cur);
             }
             return cur;
         };
@@ -4776,8 +4777,11 @@ struct mtmd_model_loader {
                 model.buf.reset(ggml_backend_cpu_buffer_from_ptr(model.mapping.get(), size));
                 for (auto & t : tensors_to_load) {
                     ggml_tensor * cur = ggml_get_tensor(model.ctx_data.get(), t->name);
-                    GGML_ASSERT(cur && tensor_offset.at(t->name) + ggml_nbytes(cur) <= size);
-                    ggml_backend_tensor_alloc(model.buf.get(), cur, (char *) model.mapping.get() + tensor_offset.at(t->name));
+                    const size_t offset = tensor_offset.at(t->name);
+                    if (offset > size || ggml_nbytes(cur) > size - offset) {
+                        throw std::runtime_error(mtmd_format("%s: the file ends before the end of tensor %s\n", __func__, t->name));
+                    }
+                    ggml_backend_tensor_alloc(model.buf.get(), cur, (char *) model.mapping.get() + offset);
                 }
                 LOG_INF("%s: the weights are read from the mapped file\n", __func__);
             } else {
@@ -4807,6 +4811,9 @@ struct mtmd_model_loader {
                         read_buf.resize(num_bytes);
                         fin.read(reinterpret_cast<char *>(read_buf.data()), num_bytes);
                         ggml_backend_tensor_set(cur, read_buf.data(), 0, num_bytes);
+                    }
+                    if (!fin) {
+                        throw std::runtime_error(mtmd_format("%s: the file ends before the end of tensor %s\n", __func__, t->name));
                     }
                     data_loaded += num_bytes;
                     if (progress_callback && total_data_size > 0) {

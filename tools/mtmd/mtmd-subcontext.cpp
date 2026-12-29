@@ -870,6 +870,7 @@ bool mtmd_subcontext::encode_batch(int n_threads, const mtmd_image_f32_batch * i
 
     if (held.empty()) {
         llama_release_spare_memory();
+        lent.size = 512*1024*1024; // enough for the largest image with the default limit of tokens
         // with held weights the compute buffer stays from one image to the next
         lent.base = mtmd_weights_hold() ? nullptr : llama_lend_device_memory(dev, &lent.size);
         if (lent.base && !ggml_backend_dev_lend(dev, lent.base, lent.size)) {
@@ -880,8 +881,11 @@ bool mtmd_subcontext::encode_batch(int n_threads, const mtmd_image_f32_batch * i
     // a failed allocation within a device op aborts, so check first
     // for the input of the ops (36 MiB) and for other programs, an allocation can fail with 90 MiB free
     const size_t reserve = 160*1024*1024;
+    // when also the pool of the ops is in the lent memory
+    const size_t reserve_lent = 48*1024*1024;
+    const size_t pool_inputs  = 40*1024*1024;
     size_t free = 0;
-    size_t need = reserve;
+    size_t need = lent.base ? reserve_lent : reserve;
     size_t total = 0;
     ggml_backend_dev_memory(dev, &free, &total);
     if (free >= need) {
@@ -894,9 +898,11 @@ bool mtmd_subcontext::encode_batch(int n_threads, const mtmd_image_f32_batch * i
             return sizes[0];
         };
         size_t weight_max = 0; // the ops convert a weight
+        const bool convert_f16 = // their ops ask for more than F16
+            model.proj_type == PROJECTOR_TYPE_PIXTRAL || model.proj_type == PROJECTOR_TYPE_MUSE_GLIMMER || model.proj_type == PROJECTOR_TYPE_MUSE_GLIMMER_1_5;
         for (ggml_tensor * t = ggml_get_first_tensor(model.ctx_data.get()); t; t = ggml_get_next_tensor(model.ctx_data.get(), t)) {
-            if (t->type != GGML_TYPE_F16 && t->type != GGML_TYPE_F32) {
-                weight_max = std::max(weight_max, ggml_nelements(t)*sizeof(float));
+            if (t->type != GGML_TYPE_F32 && (convert_f16 || t->type != GGML_TYPE_F16)) {
+                weight_max = std::max(weight_max, (size_t) ggml_nelements(t)*sizeof(float));
             }
         }
         const size_t n_plan = plan();
@@ -904,7 +910,11 @@ bool mtmd_subcontext::encode_batch(int n_threads, const mtmd_image_f32_batch * i
             ggml_backend_dev_lend(dev, nullptr, 0);
             lent.base = nullptr;
         }
-        need += (lent.base ? 0 : n_plan) + weight_max;
+        if (lent.base && n_plan + pool_inputs + weight_max <= lent.size) {
+            need = reserve_lent;
+        } else {
+            need = reserve + (lent.base ? 0 : n_plan) + weight_max;
+        }
         // the first query is from before the plan, which can make a stream
         ggml_backend_dev_memory(dev, &free, &total);
         if (mtmd_weights_hold() && held.empty() && free >= need + held_size()) {
@@ -931,10 +941,12 @@ bool mtmd_subcontext::encode_batch(int n_threads, const mtmd_image_f32_batch * i
     const int64_t t_start = ggml_time_ms();
     bool on_cpu = free < need;
     bool ok = false;
+    size_t free_after = 0;
     if (!on_cpu) {
         backends.new_sched();
         ok = encode(&params);
         on_cpu = !ok; // another program took the memory
+        ggml_backend_dev_memory(dev, &free_after, &total);
     }
     if (on_cpu) {
         LOG_WRN("%s: %zu MiB of device memory free, %zu MiB needed: this image is encoded on the CPU\n", __func__, free >> 20, need >> 20);
@@ -942,8 +954,8 @@ bool mtmd_subcontext::encode_batch(int n_threads, const mtmd_image_f32_batch * i
         backends.new_sched(true);
         ok = encode(&params);
     }
-    LOG_INF("%s: %s, %zu MiB free, %zu MiB needed%s, %" PRId64 " ms\n", __func__,
-            on_cpu ? "CPU" : held.empty() ? "device, weights in host memory" : "device", free >> 20, need >> 20, lent.base ? " next to lent memory" : "", ggml_time_ms() - t_start);
+    LOG_INF("%s: %s, %zu MiB free, %zu MiB needed%s, %zu MiB free at the end, %" PRId64 " ms\n", __func__,
+            on_cpu ? "CPU" : held.empty() ? "device, weights in host memory" : "device", free >> 20, need >> 20, lent.base ? " next to lent memory" : "", free_after >> 20, ggml_time_ms() - t_start);
     return ok;
 }
 

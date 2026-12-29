@@ -152,8 +152,13 @@ static llm_attn_mask build_attn_inp_attn_mask(
 
 // impl
 
+// the input path of a batch: 0 tokens, 1 embeddings, 2 both
+static int llm_graph_input_path(const llama_ubatch & ubatch) {
+    return ubatch.is_mixed() ? 2 : ubatch.token ? 0 : 1;
+}
+
 void llm_graph_input_embd::set_input(const llama_ubatch * ubatch) {
-    if (ubatch->token) {
+    if (ubatch->token && path != 2) {
         const int64_t n_tokens = ubatch->n_tokens;
 
         ggml_backend_tensor_set(tokens, ubatch->token, 0, n_tokens*ggml_element_size(tokens));
@@ -173,7 +178,7 @@ void llm_graph_input_embd::set_input(const llama_ubatch * ubatch) {
         ggml_backend_tensor_set(embd, ubatch->embd, 0, n_tokens*n_embd*ggml_element_size(embd));
     }
 
-    if (ubatch->is_mixed() && embd) {
+    if (ubatch->is_mixed() && (embd || path == 2)) {
         GGML_ASSERT(mixed_tokens && mixed_slots && mixed_embd && "mixed token/embd ubatch is not supported here");
 
         std::vector<int32_t> ids;
@@ -217,10 +222,10 @@ static int64_t llm_graph_n_tok_rows(const llama_ubatch & ubatch) {
 }
 
 bool llm_graph_input_embd::can_reuse(const llm_graph_params & params) {
-    bool res = true;
+    bool res = path < 0 || path == llm_graph_input_path(params.ubatch);
 
     res &= (!params.ubatch.token) || (tokens && tokens->ne[0] == params.ubatch.n_tokens);
-    res &= (!params.ubatch.embd)  || (embd   &&   embd->ne[1] == params.ubatch.n_tokens);
+    res &= (!params.ubatch.embd)  || path == 2 || (embd && embd->ne[1] == params.ubatch.n_tokens);
     res &= (!mixed_tokens) || mixed_tokens->ne[0] == llm_graph_n_tok_rows(params.ubatch);
     res &= (!mixed_embd)   || mixed_embd->ne[1]   == params.ubatch.n_tokens;
     res &= (!scale_rows) || scale_rows->ne[1] == params.ubatch.n_tokens;
@@ -3020,9 +3025,16 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
 
     auto inp = std::make_unique<llm_graph_input_embd>(n_embd_inp);
 
+    // TIGWELD_INPUT_PATHS=1: the graph of 32 or more tokens has only the path that the batch needs. The others are never computed, but each one needs host memory for the embeddings of all tokens
+    static const bool only_path = getenv("TIGWELD_INPUT_PATHS") != nullptr && atoi(getenv("TIGWELD_INPUT_PATHS")) == 1;
+    const int idx = llm_graph_input_path(ubatch);
+    if (only_path && ubatch.n_tokens >= 32) {
+        inp->path = idx;
+    }
+
     // mixed path (ubatch.is_mixed()): set_rows the token rows into a copy of the embd rows, with its own inputs as select branches must not share tensors
     // TODO: use inp->tokens and inp->embd once ggml_build_forward_select allows it
-    const bool has_mixed = llm_arch_supports_mixed_batch(model.arch) && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT;
+    const bool has_mixed = llm_arch_supports_mixed_batch(model.arch) && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && (inp->path < 0 || inp->path == 2);
 
     const int64_t n_tok_rows = has_mixed ? llm_graph_n_tok_rows(ubatch) : 0;
 
@@ -3041,9 +3053,11 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
         ggml_set_input(inp->tokens);
         res->t_inp_tokens = inp->tokens;
 
-        inp->embd = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd_inp, ubatch.n_tokens);
-        cb(inp->embd, "inp_embd", -1);
-        ggml_set_input(inp->embd);
+        if (inp->path < 0 || inp->path == 1) {
+            inp->embd = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd_inp, ubatch.n_tokens);
+            cb(inp->embd, "inp_embd", -1);
+            ggml_set_input(inp->embd);
+        }
 
         if (has_mixed) {
             inp->mixed_tokens = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tok_rows);
@@ -3056,8 +3070,10 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
     // we use ggml_build_forward_order to make the GET_ROWS ops stick at the beginning of the compute graph
     // this way the embeddings remain in the host buffer, and the GET_ROWS run before any other computations
     {
-        embd0 = ggml_get_rows(ctx0, tok_embd, inp->tokens);
-        ggml_build_forward_order(gf, embd0);
+        if (inp->path <= 0) {
+            embd0 = ggml_get_rows(ctx0, tok_embd, inp->tokens);
+            ggml_build_forward_order(gf, embd0);
+        }
 
         embd1 = inp->embd;
 
@@ -3117,13 +3133,15 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
     std::array<ggml_tensor *, 3> inps = {};
 
     // token embeddings path (ubatch.token != nullptr)
-    inps[0] = build_tok(embd0, inp->tokens);
+    if (embd0) {
+        inps[0] = build_tok(embd0, inp->tokens);
+    }
 
     // vector embeddings path (ubatch.embd != nullptr)
     inps[1] = embd1;
 
-    assert(ggml_are_same_shape (inps[0], inps[1]));
-    assert(ggml_are_same_stride(inps[0], inps[1]));
+    assert(inp->path >= 0 || ggml_are_same_shape (inps[0], inps[1]));
+    assert(inp->path >= 0 || ggml_are_same_stride(inps[0], inps[1]));
 
     if (has_mixed) {
         inp->mixed_slots = ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, n_tok_rows);
@@ -3159,13 +3177,11 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
             ggml_backend_sched_set_tensor_backend(sched, inps[2], backend_cpu);
         }
 
-        assert(ggml_are_same_shape (inps[0], inps[2]));
-        assert(ggml_are_same_stride(inps[0], inps[2]));
+        assert(inp->path >= 0 || ggml_are_same_shape (inps[0], inps[2]));
+        assert(inp->path >= 0 || ggml_are_same_stride(inps[0], inps[2]));
     }
 
-    const int idx = ubatch.is_mixed() ? 2 : ubatch.token ? 0 : 1;
-
-    ggml_tensor * cur = ggml_build_forward_select(gf, inps.data(), has_mixed ? 3 : 2, idx);
+    ggml_tensor * cur = inp->path < 0 ? ggml_build_forward_select(gf, inps.data(), has_mixed ? 3 : 2, idx) : inps[idx];
 
     if (n_embd_inp != n_embd) {
         cur = ggml_view_2d(ctx0, cur, n_embd, n_tokens, cur->nb[1], 0);
@@ -4976,34 +4992,43 @@ void llm_graph_context::build_logits() const {
     }
 }
 
-void llm_graph_context::build_layer_inp_dev() const {
+void llm_graph_context::build_layer_inp_dev(int il) {
     if (!cparams.embeddings_layer_inp_dev || layer_inp_dev == nullptr) {
         return;
     }
+    // a small batch needs little memory, and at its end nothing waits for these rows
+    if (il >= 0 && n_tokens <= 64) {
+        return;
+    }
 
-    auto inp = std::make_unique<llm_graph_input_batch_idxs>();
+    if (layer_inp_idxs == nullptr) {
+        auto inp = std::make_unique<llm_graph_input_batch_idxs>();
 
-    inp->idxs = ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, n_tokens);
-    ggml_set_input(inp->idxs);
+        inp->idxs = ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, n_tokens);
+        ggml_set_input(inp->idxs);
+
+        layer_inp_idxs = inp->idxs;
+        res->add_input(std::move(inp));
+    }
 
     // row layout: [layer_0 | layer_1 | ...] in ascending layer id order
     int64_t col = 0;
-    for (size_t il = 0; il < cparams.embeddings_layer_inp.size(); ++il) {
-        if (!cparams.embeddings_layer_inp[il]) {
+    for (size_t i = 0; i < cparams.embeddings_layer_inp.size(); ++i) {
+        if (!cparams.embeddings_layer_inp[i]) {
             continue;
         }
 
-        ggml_tensor * src = res->t_layer_inp[il];
-        GGML_ASSERT(src != nullptr && "layer input tensor is null");
-        GGML_ASSERT(src->ne[0] == n_embd);
+        if ((il < 0 || (size_t) il == i) && layer_inp_done.insert(i).second) {
+            ggml_tensor * src = res->t_layer_inp[i];
+            GGML_ASSERT(src != nullptr && "layer input tensor is null");
+            GGML_ASSERT(src->ne[0] == n_embd);
 
-        ggml_tensor * dst = ggml_view_2d(ctx0, layer_inp_dev, n_embd, layer_inp_dev->ne[1], layer_inp_dev->nb[1], col*n_embd*ggml_element_size(layer_inp_dev));
-        ggml_build_forward_expand(gf, ggml_set_rows(ctx0, dst, ggml_reshape_2d(ctx0, src, n_embd, n_tokens), inp->idxs));
+            ggml_tensor * dst = ggml_view_2d(ctx0, layer_inp_dev, n_embd, layer_inp_dev->ne[1], layer_inp_dev->nb[1], col*n_embd*ggml_element_size(layer_inp_dev));
+            ggml_build_forward_expand(gf, ggml_set_rows(ctx0, dst, ggml_reshape_2d(ctx0, src, n_embd, n_tokens), layer_inp_idxs));
+        }
         col++;
     }
     GGML_ASSERT(col*n_embd == layer_inp_dev->ne[0]);
-
-    res->add_input(std::move(inp));
 }
 
 void llm_graph_context::build_h_nextn_dev() const {

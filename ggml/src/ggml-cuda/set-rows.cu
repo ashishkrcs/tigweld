@@ -96,8 +96,8 @@ static void set_rows_cuda_quant(
 
     GGML_ASSERT(ne00 % qk == 0);
     const int64_t ne_total = (ne00 * ne01 * ne02 * ne03) / qk;
-    const int num_blocks = (ne_total + CUDA_SET_ROWS_BLOCK_SIZE - 1) / CUDA_SET_ROWS_BLOCK_SIZE;
-    const dim3 block_size(CUDA_SET_ROWS_BLOCK_SIZE);
+    const int num_blocks = (ne_total + CUDA_SET_ROWS_QUANT_BLOCK_SIZE - 1) / CUDA_SET_ROWS_QUANT_BLOCK_SIZE;
+    const dim3 block_size(CUDA_SET_ROWS_QUANT_BLOCK_SIZE);
     const dim3 grid_size(num_blocks);
 
     const int64_t s01 = nb01/sizeof(src_t);

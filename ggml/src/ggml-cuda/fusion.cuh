@@ -43,3 +43,6 @@ const void * ggml_cuda_convert_lookup(const ggml_backend_cuda_context & ctx, con
 
 // [TAG_CONVERT_SCRATCH] the scratch that the first matmul that reads src1 fills for the others, or nullptr
 ggml_tensor * ggml_cuda_convert_link_src1(const ggml_backend_cuda_context & ctx, const ggml_tensor * src1);
+
+// [TAG_CONVERT_SCRATCH] the q8_1 rows of src1: the ones that are there already, or new ones in the scratch of the matmuls that read src1 or in tmp
+const void * ggml_cuda_convert_q8_1(ggml_backend_cuda_context & ctx, const ggml_tensor * src1, ggml_cuda_pool_alloc<char> & tmp);

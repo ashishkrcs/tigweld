@@ -134,7 +134,8 @@ ggml_tensor * mtmd_graph::build_vit(
     }
 
     // with the weights in host memory the graph is made for little device memory
-    const bool save_memory = mtmd_weights_on_host() && proj_type == PROJECTOR_TYPE_PIXTRAL;
+    const bool save_memory = mtmd_weights_on_host() &&
+        (proj_type == PROJECTOR_TYPE_PIXTRAL || proj_type == PROJECTOR_TYPE_MUSE_GLIMMER || proj_type == PROJECTOR_TYPE_MUSE_GLIMMER_1_5);
 
     // loop over layers
     for (int il = 0; il < n_layer; il++) {

@@ -92,6 +92,10 @@ ggml_backend_buffer_t llama_memory_bufs::emplace(ggml_context_ptr ctx, ggml_back
     // initialize the buffer to avoid NaNs in the padding
     ggml_backend_buffer_clear(buf.get(), 0);
 
+    return emplace(std::move(ctx), std::move(buf));
+}
+
+ggml_backend_buffer_t llama_memory_bufs::emplace(ggml_context_ptr ctx, ggml_backend_buffer_ptr buf) {
     bufs.emplace_back(std::move(ctx), std::move(buf));
 
     return bufs.back().second.get();

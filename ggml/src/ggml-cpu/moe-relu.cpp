@@ -17,7 +17,7 @@
 // The experts of a MoE layer without a gate, computed by the CPU in one op: the sum of w*down(relu(c*tanh(up x/c))^2).
 // An expert has blocks of 256 hidden units. A block needs its rows of up and its columns of down, and nothing of the other blocks:
 // a thread computes a block from the input to its part of the output, the threads do not wait for each other until the last sum.
-// The order of the float sums is fixed, so the result does not depend on the threads or on the other tokens of the batch.
+// The result does not depend on the threads. Its last bits can depend on the other tokens of the batch: an op with few experts rounds in another way.
 
 #if defined(GGML_MOE_RELU)
 
@@ -27,7 +27,8 @@ using moe_relu::in_x;
 using moe_relu::hidden;
 
 constexpr int    N_ROWS    = 8;       // input rows per call of the kernels
-constexpr size_t MAX_PARTS = 8 << 20; // bytes of results that the threads share for the blocks of the experts
+constexpr int    SPLIT_TOKENS = 16;   // the threads share the blocks of the experts in an op with at most so many tokens
+constexpr size_t SPLIT_CHUNKS = 48;   // and with less chunks
 
 struct pair  { int32_t e; int32_t t; float w; };              // expert, token, weight
 struct chunk { int32_t i; int32_t first; int32_t n; };        // some pairs of the expert experts[i]
@@ -48,6 +49,30 @@ struct buffer {
     }
     ~buffer() { free(data); }
 };
+
+// Sums of multiples of 2^-32 below 2^21 are exact in 64 bits, so their order does not matter: each thread has a sum of its own, and the threads add them as they come.
+inline __m256d to_grid(__m256d v, __m256d k) {
+    const __m256d big = _mm256_set1_pd(0x1.8p20);
+    return _mm256_sub_pd(_mm256_fmadd_pd(v, k, big), big);
+}
+
+// sum += w*v, each product as a multiple of 2^-32
+inline void add_exact(double * sum, const float * v, float w, int64_t n) {
+    const __m256d k = _mm256_set1_pd(w);
+    for (int64_t i = 0; i < n; i += 8) {
+        const __m256 f = _mm256_loadu_ps(v + i);
+        const __m256d a = to_grid(_mm256_cvtps_pd(_mm256_castps256_ps128(f)), k);
+        const __m256d b = to_grid(_mm256_cvtps_pd(_mm256_extractf128_ps(f, 1)), k);
+        _mm256_store_pd(sum + i,     _mm256_add_pd(_mm256_load_pd(sum + i),     a));
+        _mm256_store_pd(sum + i + 4, _mm256_add_pd(_mm256_load_pd(sum + i + 4), b));
+    }
+}
+
+inline void add_sums(double * sum, const double * v, int64_t n) {
+    for (int64_t i = 0; i < n; i += 4) {
+        _mm256_store_pd(sum + i, _mm256_add_pd(_mm256_load_pd(sum + i), _mm256_load_pd(v + i)));
+    }
+}
 
 inline void add_scaled(float * y, const float * v, float w, int64_t n) {
     const __m256 k = _mm256_set1_ps(w);
@@ -71,8 +96,14 @@ struct ggml_cpu_moe_relu_work {
     bool    split   = false;          // a unit is a block of a chunk, else it is a chunk
     int64_t n_units = 0;
 
-    buffer<in_x>  x;                  // [n_embd/256] per token
-    buffer<float> out;                // [n_embd] per pair, with split per block of a pair
+    buffer<in_x>   x;                 // [n_embd/256] per token
+    buffer<float>  out;               // [n_embd] per pair, not with split
+    buffer<double> sums;              // [n_embd, n_tokens] per thread, with split
+
+    // the sums of a thread that found nobody to add them to
+    struct alignas(64) sum_info { int64_t n_units = 0; };
+    std::vector<sum_info>            sum_of;      // per thread
+    alignas(64) std::atomic<int32_t> waiting{-1}; // the thread
 
     alignas(64) std::atomic<int64_t> list_taken{0};
     std::atomic<int64_t>             list_done{0};
@@ -339,7 +370,7 @@ static void moe_relu_make_list(const ggml_cpu_moe_relu & l, const ggml_tensor * 
         }
     };
     make_chunks(N_ROWS);
-    w.split = w.chunks.size() < (size_t) 4*nth && n_pairs*l.n_blocks*l.p.n_embd*sizeof(float) <= MAX_PARTS;
+    w.split = w.chunks.size() < SPLIT_CHUNKS && n_tokens <= SPLIT_TOKENS;
     if (!w.split) {
         make_chunks(std::clamp(n_pairs/(6*nth)/N_ROWS, 1, 4)*N_ROWS);
     }
@@ -362,7 +393,12 @@ static void moe_relu_make_list(const ggml_cpu_moe_relu & l, const ggml_tensor * 
     }
 
     w.x.reserve(n_tokens*(l.p.n_embd/QK_K));
-    w.out.reserve((size_t) n_pairs*(w.split ? l.n_blocks : 1)*l.p.n_embd);
+    if (w.split) {
+        w.sums.reserve((size_t) nth*n_tokens*l.p.n_embd);
+        w.sum_of.resize(std::max(w.sum_of.size(), (size_t) nth));
+    } else {
+        w.out.reserve((size_t) n_pairs*l.p.n_embd);
+    }
 }
 
 void ggml_cpu_moe_relu_compute(ggml_tensor * dst, int ith, int nth, void * userdata) {
@@ -386,6 +422,9 @@ void ggml_cpu_moe_relu_compute(ggml_tensor * dst, int ith, int nth, void * userd
         GGML_ASSERT(x->type == GGML_TYPE_F32 && weights->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 && ids->type == GGML_TYPE_I32);
         GGML_ASSERT(x->ne[0] == n_embd && x->ne[1] == n_tokens && dst->ne[0] == n_embd && dst->ne[1] == n_tokens && ggml_nelements(weights) == ggml_nelements(ids));
         moe_relu_make_list(l, dst, nth);
+        if (w.split && w.n_units == 0) {
+            memset(dst->data, 0, ggml_nbytes(dst));
+        }
         w.list_done.store(1, std::memory_order_release);
     }
     w.wait(w.list_done, 1);
@@ -398,7 +437,10 @@ void ggml_cpu_moe_relu_compute(ggml_tensor * dst, int ith, int nth, void * userd
     }
     w.wait(w.done_x, n_tokens);
 
-    const int n_blocks = l.n_blocks;
+    const int     n_blocks = l.n_blocks;
+    const int64_t n_sum    = n_tokens*n_embd;
+    double *      sum      = w.split ? w.sums.data + ith*n_sum : nullptr;
+    int64_t       n_added  = 0; // units in sum
     for (int64_t u0, u1; w.take(w.next_u, w.n_units, nth, w.split ? 4 : 1, u0, u1); ) {
         for (int64_t u = u0; u < u1; ) {
             const chunk & c = w.chunks[w.split ? u/n_blocks : u];
@@ -414,13 +456,22 @@ void ggml_cpu_moe_relu_compute(ggml_tensor * dst, int ith, int nth, void * userd
                 px[i] = w.x.data + w.pairs[c.first + i].t*nx;
             }
             if (w.split) {
-                for (int b = b0; b < b1; ++b) {
-                    for (int i = 0; i < c.n; ++i) {
-                        po[i] = w.out.data + ((int64_t) (c.first + i)*n_blocks + b)*n_embd;
-                        memset(po[i], 0, n_embd*sizeof(float));
-                    }
-                    l.compute(up, down, b, b + 1, c.n, px, po);
+                alignas(32) float y[N_ROWS*moe_relu::max_rows];
+                for (int i = 0; i < c.n; ++i) {
+                    po[i] = y + i*n_embd;
                 }
+                if (n_added == 0) {
+                    memset(sum, 0, n_sum*sizeof(double));
+                }
+                for (int b = b0; b < b1; ++b) {
+                    memset(y, 0, c.n*n_embd*sizeof(float));
+                    l.compute(up, down, b, b + 1, c.n, px, po);
+                    for (int i = 0; i < c.n; ++i) {
+                        const pair & p = w.pairs[c.first + i];
+                        add_exact(sum + p.t*n_embd, po[i], p.w, n_embd);
+                    }
+                }
+                n_added += b1 - b0;
             } else {
                 for (int i = 0; i < c.n; ++i) {
                     po[i] = w.out.data + (int64_t) (c.first + i)*n_embd;
@@ -437,35 +488,35 @@ void ggml_cpu_moe_relu_compute(ggml_tensor * dst, int ith, int nth, void * userd
         }
     }
 
-    // the sum of the experts of each token, all threads need the units of the others
-    for (int32_t i = 0; i < (int32_t) w.experts.size(); ++i) {
-        while (w.left[i].load(std::memory_order_acquire) > 0) {
-            _mm_pause();
-        }
-    }
     if (w.split) {
-        const int64_t part = 64;
-        for (int64_t s0, s1; w.take(w.next_s, (n_embd + part - 1)/part, nth, 1, s0, s1); ) {
-            const int64_t r0 = s0*part;
-            const int64_t r1 = std::min(n_embd, s1*part);
-            for (int64_t t = 0; t < n_tokens; ++t) {
-                float * y = (float *) dst->data + t*n_embd;
-                memset(y + r0, 0, (r1 - r0)*sizeof(float));
-                for (int32_t i = w.first_t[t]; i < w.first_t[t + 1]; ++i) {
-                    const int32_t p = w.pairs_t[i];
-                    const float * v = w.out.data + (int64_t) p*n_blocks*n_embd;
-                    const __m256  k = _mm256_set1_ps(w.pairs[p].w);
-                    for (int64_t r = r0; r < r1; r += 8) {
-                        __m256 sum = _mm256_loadu_ps(v + r);
-                        for (int b = 1; b < n_blocks; ++b) {
-                            sum = _mm256_add_ps(sum, _mm256_loadu_ps(v + b*n_embd + r));
-                        }
-                        _mm256_storeu_ps(y + r, _mm256_fmadd_ps(k, sum, _mm256_loadu_ps(y + r)));
-                    }
-                }
+        // the thread that has all units writes the result. The others leave their sums to the next one that comes
+        while (n_added > 0 && n_added < w.n_units) {
+            const int32_t other = w.waiting.exchange(-1, std::memory_order_acquire);
+            if (other >= 0) {
+                add_sums(sum, w.sums.data + other*n_sum, n_sum);
+                n_added += w.sum_of[other].n_units;
+                continue;
+            }
+            w.sum_of[ith].n_units = n_added;
+            int32_t none = -1;
+            if (w.waiting.compare_exchange_strong(none, ith, std::memory_order_release, std::memory_order_relaxed)) {
+                n_added = 0;
+            }
+        }
+        if (n_added > 0) {
+            for (int64_t i = 0; i < n_sum; i += 8) {
+                const __m128 lo = _mm256_cvtpd_ps(_mm256_load_pd(sum + i));
+                const __m128 hi = _mm256_cvtpd_ps(_mm256_load_pd(sum + i + 4));
+                _mm256_storeu_ps((float *) dst->data + i, _mm256_insertf128_ps(_mm256_castps128_ps256(lo), hi, 1));
             }
         }
     } else {
+        // the sum of the experts of each token, all threads need the units of the others
+        for (int32_t i = 0; i < (int32_t) w.experts.size(); ++i) {
+            while (w.left[i].load(std::memory_order_acquire) > 0) {
+                _mm_pause();
+            }
+        }
         for (int64_t t0, t1; w.take(w.next_s, n_tokens, nth, 16, t0, t1); ) {
             for (int64_t t = t0; t < t1; ++t) {
                 float * y = (float *) dst->data + t*n_embd;

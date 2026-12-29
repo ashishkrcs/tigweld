@@ -6,6 +6,7 @@
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #if CUDART_VERSION >= 12000 || defined(GGML_USE_MUSA)
@@ -86,6 +87,12 @@ struct ggml_cuda_device_info {
 };
 
 const ggml_cuda_device_info & ggml_cuda_info();
+
+// for ggml_cuda_kernel_launch_together, with one block per SM
+static inline bool ggml_cuda_can_launch_together(const int device, const int n_blocks) {
+    const auto & info = ggml_cuda_info().devices[device];
+    return info.supports_cooperative_launch && info.nsm >= n_blocks;
+}
 
 bool ggml_cuda_pool_debug_enabled();
 
@@ -258,6 +265,10 @@ struct ggml_backend_cuda_context {
 #endif // USE_CUDA_GRAPH
 
     explicit ggml_backend_cuda_context(int device);
+
+    // TIGWELD_PP: the scratch tensors that hold packed inputs of matmuls (pp-packed.cu), for one call of graph_compute
+    std::unordered_set<const ggml_tensor *> packed;
+    bool packed_loaded = false;
 
     std::unique_ptr<ggml_cuda_stream_context> concurrent_stream_context;
     std::unique_ptr<ggml_cuda_internal_async> internal_async;

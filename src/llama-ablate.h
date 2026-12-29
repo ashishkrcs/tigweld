@@ -2,6 +2,7 @@
 
 #include "ggml-cpp.h"
 
+#include <cstdint>
 #include <memory>
 #include <vector>
 
@@ -18,11 +19,15 @@ public:
 
     ggml_tensor * norm(ggml_context * ctx, ggml_tensor * cur, float eps, int il, bool ffn) const;
 
+    // of the directions and the scale: K and V that were made with others are not for this model
+    uint64_t get_id() const { return id; }
+
 private:
     ggml_context_ptr        ctx;
     ggml_backend_buffer_ptr buf;
 
     std::vector<ggml_tensor *> dirs; // attention and FFN of each layer
 
-    float scale = 1.0f;
+    float    scale = 1.0f;
+    uint64_t id    = 14695981039346656037ull;
 };

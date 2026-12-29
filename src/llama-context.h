@@ -89,6 +89,13 @@ struct llama_context {
     // K and V of long sequences in host memory, nullptr if there is no such store
     llama_kv_slots * get_kv_slots() const;
 
+    // see llama_state_seq_grow_size and llama_state_grow_spare
+    size_t kv_size_grow(uint32_t n_tokens) const;
+    size_t ram_spare() const;
+
+    // before K and V take size bytes of host memory: the experts in host memory make room for them. false if there is not enough
+    bool make_ram_room(size_t size);
+
     // return true if the memory was updated
     bool memory_update(bool optimize);
 
@@ -101,9 +108,15 @@ struct llama_context {
 
     void prefetch_tokens(const llama_token * tokens, int32_t n_prev, int32_t n_tokens);
 
+    // see llama_set_tokens_after
+    void set_tokens_after(int32_t n_tokens);
+
+    // see llama_moe_idle
+    void moe_cache_idle();
+
     // see llama_release_spare_memory and llama_lend_device_memory
     void   moe_cache_release_spare();
-    void * moe_cache_lend(ggml_backend_dev_t dev, size_t & size);
+    void * lend_memory(ggml_backend_dev_t dev, size_t & size);
 
     bool moe_cache_uses(struct llama_moe_uses & uses) const;
 
@@ -178,12 +191,14 @@ struct llama_context {
     // process a single ubatch with a specific graph type
     // if memory_context is provided, it will be applied first to the context's memory
     // ret contains the status of the graph computation
+    // again: the same ubatch once more, the memory context is applied already
     // returns nullptr only if ret != GGML_STATUS_SUCCESS
     llm_graph_result * process_ubatch(
                 const llama_ubatch & ubatch,
                     llm_graph_type   gtype,
             llama_memory_context_i * mctx,
-                       ggml_status & ret);
+                       ggml_status & ret,
+                              bool   again = false);
 
     int encode(const llama_batch_ext & batch_inp);
     int decode(const llama_batch_ext & batch_inp);

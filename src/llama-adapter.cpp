@@ -1,5 +1,6 @@
 #include "llama-adapter.h"
 
+#include "llama-ffn-split.h"
 #include "llama-impl.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
@@ -338,6 +339,9 @@ static void llama_adapter_lora_init_impl(llama_model & model, FILE * file, llama
         // a latent lookup table (token_embd, also the head when the output is tied) stores rotated rows, refuse it
         if (model.hdmd.inverse_blocks.count(name)) {
             throw std::runtime_error("LoRA tensor '" + name + "' targets a prism.hadamard latent lookup table, which is not supported");
+        }
+        if (model.ffn_split && model.ffn_split->has(model_tensor)) {
+            throw std::runtime_error("LoRA tensor '" + name + "' targets an FFN weight that TIGWELD_FFN_CPU_MIB or TIGWELD_DRAFT_FFN_CPU splits, which is not supported");
         }
 
         auto * buft = ggml_backend_buffer_get_type(model_tensor->buffer);

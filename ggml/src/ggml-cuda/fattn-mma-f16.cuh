@@ -75,6 +75,9 @@ static constexpr __host__ __device__ fattn_mma_config ggml_cuda_fattn_mma_get_co
     GGML_CUDA_FATTN_MMA_CONFIG_CASE(128, 128, 16, 128, 2,  64,  64,  64,  64, 2, true);
     GGML_CUDA_FATTN_MMA_CONFIG_CASE(128, 128, 32, 128, 2,  64,  64,  64,  64, 2, true);
     GGML_CUDA_FATTN_MMA_CONFIG_CASE(128, 128, 64, 128, 2,  64,  64,  64,  64, 2, true);
+    // 3 or 5 tokens and 16 heads
+    GGML_CUDA_FATTN_MMA_CONFIG_CASE(128, 128, 48,  96, 3,  64,  64,  64,  64, 2, true);
+    GGML_CUDA_FATTN_MMA_CONFIG_CASE(128, 128, 80, 160, 2,  64,  64,  64,  64, 2, true);
 
     GGML_CUDA_FATTN_MMA_CONFIG_CASE(192, 128,  8,  64, 4,  64,  96,  64,  64, 2, true);
     GGML_CUDA_FATTN_MMA_CONFIG_CASE(192, 128, 16,  64, 4,  32,  96,  64,  64, 2, true);
@@ -103,10 +106,6 @@ static constexpr __host__ __device__ fattn_mma_config ggml_cuda_fattn_mma_get_co
 }
 
 static constexpr __host__ __device__ fattn_mma_config ggml_cuda_fattn_mma_get_config_turing(const int DKQ, const int DV, const int ncols) {
-    // 3 or 5 tokens and 16 heads
-    GGML_CUDA_FATTN_MMA_CONFIG_CASE(128, 128, 48,  96, 3,  64,  64,  64,  64, 2, true);
-    GGML_CUDA_FATTN_MMA_CONFIG_CASE(128, 128, 80, 160, 2,  64,  64,  64,  64, 2, true);
-
     GGML_CUDA_FATTN_MMA_CONFIG_CASE(256, 256,  8, 128, 2,  64, 128, 128, 128, 2, true);
     GGML_CUDA_FATTN_MMA_CONFIG_CASE(256, 256, 16, 128, 2,  64, 128, 128, 128, 2, true);
     GGML_CUDA_FATTN_MMA_CONFIG_CASE(256, 256, 32, 128, 2,  64, 128, 128,  64, 2, true);
@@ -555,20 +554,26 @@ static __device__ __forceinline__ int flash_attn_ext_f16_lens_min(const half * c
 // The bits of the float 1.5*2^23 + n are the bits of 1.5*2^23 plus the integer n. With this start value an integer sum is a float without a conversion.
 static constexpr float flash_attn_ext_f16_i8_start = 12582912.0f;
 
-// The Q4_0 rows of a K or V tile. Each thread loads whole blocks with aligned 32-bit words and writes their values as FP16.
+// K/V types that the kernel reads in place
+template<typename T>
+static constexpr bool flash_attn_ext_f16_in_place = std::is_same_v<T, block_q4_0> || std::is_same_v<T, block_q8_0>;
+
+// The Q4_0 or Q8_0 rows of a K or V tile. Each thread loads whole blocks with aligned 32-bit words and writes their values as FP16.
 // load() and store() are apart, so that the words of K and V can be on the way at the same time.
 // The rows have to start at a multiple of 4 bytes.
-template<int nwarps, int I, int J>
-struct flash_attn_ext_f16_q4_tile {
+template<typename T_block, int nwarps, int I, int J>
+struct flash_attn_ext_f16_q_tile {
+    static constexpr bool is_q8         = std::is_same_v<T_block, block_q8_0>;
+    static constexpr int nwords         = is_q8 ? 9 : 5; // that hold a block
     static constexpr int blocks_per_row = J / QK4_0;
     static constexpr int rows_per_warp  = 32 / blocks_per_row;
     static constexpr int stride_i       = nwarps * rows_per_warp;
     static constexpr int npass          = (I + stride_i - 1) / stride_i;
 
-    static_assert(sizeof(block_q4_0) == 18, "bad block size");
+    static_assert(sizeof(block_q4_0) == 18 && sizeof(block_q8_0) == 34 && QK4_0 == QK8_0, "bad block size");
     static_assert(J % (2*QK4_0) == 0 && 32 % blocks_per_row == 0, "bad J");
 
-    uint32_t words[npass][5];
+    uint32_t words[npass][nwords];
 
     static __device__ __forceinline__ int get_row(const int ip) {
         return ip*stride_i + threadIdx.y*rows_per_warp + threadIdx.x/blocks_per_row;
@@ -576,7 +581,7 @@ struct flash_attn_ext_f16_q4_tile {
 
     // rows >= i_sup are filled with the last row, they have to be masked
     template<bool oob_check>
-    __device__ __forceinline__ void load(const block_q4_0 * const __restrict__ KV, const int stride_KV, const int k_VKQ_0, const int i_sup) {
+    __device__ __forceinline__ void load(const T_block * const __restrict__ KV, const int stride_KV, const int k_VKQ_0, const int i_sup) {
         const int ib = threadIdx.x % blocks_per_row;
 #pragma unroll
         for (int ip = 0; ip < npass; ++ip) {
@@ -587,7 +592,7 @@ struct flash_attn_ext_f16_q4_tile {
             // the odd blocks start 2 bytes after a word
             const uint32_t * src = (const uint32_t *) ((const char *) (KV + int64_t(k_VKQ_0 + i)*stride_KV + ib) - 2*(ib % 2));
 #pragma unroll
-            for (int l = 0; l < 5; ++l) {
+            for (int l = 0; l < nwords; ++l) {
                 words[ip][l] = src[l];
             }
         }
@@ -598,7 +603,7 @@ struct flash_attn_ext_f16_q4_tile {
         constexpr int cpy_nb = 16;
         constexpr int cpy_ne = cpy_nb / sizeof(half2);
         const int      ib    = threadIdx.x % blocks_per_row;
-        const uint32_t shift = ib % 2 == 0 ? 16 : 32;     // of the 16 data bytes, 32 is the next word
+        const uint32_t shift = ib % 2 == 0 ? 16 : 32;     // of the data bytes, 32 is the next word
         const uint32_t sel_d = ib % 2 == 0 ? 0x1010 : 0x3232;
 #pragma unroll
         for (int ip = 0; ip < npass; ++ip) {
@@ -609,38 +614,34 @@ struct flash_attn_ext_f16_q4_tile {
 
             const uint32_t d_bits = __byte_perm(words[ip][0], 0, sel_d);
             const half2    d      = *((const half2 *) &d_bits);
+            // groups of 8 values
 #pragma unroll
-            for (int l0 = 0; l0 < 4; l0 += cpy_ne/2) {
-                uint32_t q[cpy_ne/2];
+            for (int g = 0; g < QK4_0/8; ++g) {
+                __align__(16) half2 val[cpy_ne];
 #pragma unroll
                 for (int l = 0; l < cpy_ne/2; ++l) {
-                    q[l] = __funnelshift_rc(words[ip][l0 + l], words[ip][l0 + l + 1], shift);
+                    // Q4_0: the first 16 values are in the low nibbles of the bytes, the other ones in the high nibbles
+                    const int      iw = is_q8 ? 2*g + l : 2*(g % 2) + l;
+                    const uint32_t q  = __funnelshift_rc(words[ip][iw], words[ip][iw + 1], shift);
+                    // the values without a sign in the mantissa of 1024.0
+                    const uint32_t v   = is_q8 ? q ^ 0x80808080 : (q >> (4*(g/2))) & 0x0F0F0F0F;
+                    const uint32_t v01 = __byte_perm(v, 0x64646464, 0x4140);
+                    const uint32_t v23 = __byte_perm(v, 0x64646464, 0x4342);
+                    constexpr float zero = is_q8 ? -1152.0f : -1032.0f;
+                    val[2*l + 0] = __hmul2(d, __hadd2(*((const half2 *) &v01), make_half2(zero, zero)));
+                    val[2*l + 1] = __hmul2(d, __hadd2(*((const half2 *) &v23), make_half2(zero, zero)));
                 }
-                // the first 16 values are in the low nibbles of the bytes, the other ones in the high nibbles
-#pragma unroll
-                for (int h = 0; h < 2; ++h) {
-                    __align__(16) half2 val[cpy_ne];
-#pragma unroll
-                    for (int l = 0; l < cpy_ne/2; ++l) {
-                        // the nibbles in the mantissa of 1024.0
-                        const uint32_t v   = (q[l] >> (4*h)) & 0x0F0F0F0F;
-                        const uint32_t v01 = __byte_perm(v, 0x64646464, 0x4140);
-                        const uint32_t v23 = __byte_perm(v, 0x64646464, 0x4342);
-                        val[2*l + 0] = __hmul2(d, __hadd2(*((const half2 *) &v01), make_half2(-1032.0f, -1032.0f)));
-                        val[2*l + 1] = __hmul2(d, __hadd2(*((const half2 *) &v23), make_half2(-1032.0f, -1032.0f)));
-                    }
-                    const int offset = i*stride_tile + ib*QK4_0/2 + h*QK4_0/4 + 2*l0;
-                    if constexpr (use_swizzle) {
-                        ggml_cuda_memcpy_1<cpy_nb>(ggml_cuda_mma::swizzle<stride_tile>(tile_KV, offset, i), val);
-                    } else {
-                        ggml_cuda_memcpy_1<cpy_nb>(tile_KV + offset, val);
-                    }
+                const int offset = i*stride_tile + ib*QK4_0/2 + g*cpy_ne;
+                if constexpr (use_swizzle) {
+                    ggml_cuda_memcpy_1<cpy_nb>(ggml_cuda_mma::swizzle<stride_tile>(tile_KV, offset, i), val);
+                } else {
+                    ggml_cuda_memcpy_1<cpy_nb>(tile_KV + offset, val);
                 }
             }
         }
     }
 
-    // For a product in integers: the values as INT8 with the factor 16, then the scales of the blocks of the row.
+    // For a product in integers: the values as INT8, then the scales of the blocks of the row. Q4_0 values get the factor 16, for Q8_0 the scale gets it.
     // offsets gets what the start value of flash_attn_ext_f16_q8 adds to each row, with the other sign.
     template<int stride_tile>
     __device__ __forceinline__ void store_i8(int * const __restrict__ tile_KV, float * const __restrict__ offsets) const {
@@ -655,7 +656,7 @@ struct flash_attn_ext_f16_q4_tile {
             }
 
             const uint32_t d_bits = __byte_perm(words[ip][0], 0, sel_d);
-            const float    d      = __half22float2(*((const half2 *) &d_bits)).x;
+            const float    d      = __half22float2(*((const half2 *) &d_bits)).x * (is_q8 ? 16.0f : 1.0f);
             float d_sum = d;
 #pragma unroll
             for (int offset = blocks_per_row/2; offset > 0; offset /= 2) {
@@ -668,13 +669,18 @@ struct flash_attn_ext_f16_q4_tile {
                 offsets[i] = -flash_attn_ext_f16_i8_start*d_sum;
             }
 
-            // the first 16 values are in the low nibbles of the bytes, the other ones in the high nibbles
             __align__(16) uint32_t val[2][4];
 #pragma unroll
             for (int l = 0; l < 4; ++l) {
                 const uint32_t q = __funnelshift_rc(words[ip][l], words[ip][l + 1], shift);
-                val[0][l] = ((q << 4) ^ 0x80808080) & 0xF0F0F0F0;
-                val[1][l] = ( q       ^ 0x80808080) & 0xF0F0F0F0;
+                if constexpr (is_q8) {
+                    val[0][l] = q;
+                    val[1][l] = __funnelshift_rc(words[ip][l + 4], words[ip][l + 5], shift);
+                } else {
+                    // the first 16 values are in the low nibbles of the bytes, the other ones in the high nibbles
+                    val[0][l] = ((q << 4) ^ 0x80808080) & 0xF0F0F0F0;
+                    val[1][l] = ( q       ^ 0x80808080) & 0xF0F0F0F0;
+                }
             }
             ggml_cuda_memcpy_1<16>(row + ib*QK4_0/4 + 0, val[0]);
             ggml_cuda_memcpy_1<16>(row + ib*QK4_0/4 + 4, val[1]);
@@ -683,8 +689,8 @@ struct flash_attn_ext_f16_q4_tile {
 };
 
 #if defined(TURING_MMA_AVAILABLE)
-// The 16 Q columns of a warp for the product with a Q4_0 K in integers. The tensor cores are two times faster with INT8 than with FP16.
-// Each column is rounded to 8 bits with its own scale, this error is small next to the one of the 4-bit K.
+// The 16 Q columns of a warp for the product with a Q4_0 or Q8_0 K in integers. The tensor cores are two times faster with INT8 than with FP16.
+// Each column is rounded to 8 bits with its own scale, this error is small next to the one of a 4-bit K.
 template<int DKQ>
 struct flash_attn_ext_f16_q8 {
     static constexpr int stride_tile = DKQ/4 + 4; // in SRAM the scale of a column is behind its values
@@ -718,7 +724,7 @@ struct flash_attn_ext_f16_q8 {
         }
     }
 
-    // C = K * Q for the 16 rows of K at tile_K, written by flash_attn_ext_f16_q4_tile::store_i8
+    // C = K * Q for the 16 rows of K at tile_K, written by flash_attn_ext_f16_q_tile::store_i8
     __device__ __forceinline__ void mma(
             ggml_cuda_mma::tile<16, 16, float> & C, const int * const __restrict__ tile_K, const float * const __restrict__ offsets) const {
         static_assert(DKQ == 128, "bad head size");
@@ -932,16 +938,16 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
 
     constexpr bool KQ_i8 = !std::is_same_v<T_Q, T_B_KQ>;
 #if defined(TURING_MMA_AVAILABLE)
-    constexpr bool q4_tiles = nstages == 0 && !use_sparse && !V_is_K_view && std::is_same_v<T_K, block_q4_0> && std::is_same_v<T_V, block_q4_0> &&
+    constexpr bool q_tiles = nstages == 0 && !use_sparse && !V_is_K_view && flash_attn_ext_f16_in_place<T_K> && std::is_same_v<T_K, T_V> &&
         nbatch_K2 == DKQ/2 && nbatch_V2 == DV/2;
 #else
-    constexpr bool q4_tiles = false;
+    constexpr bool q_tiles = false;
 #endif // defined(TURING_MMA_AVAILABLE)
-    std::conditional_t<q4_tiles, flash_attn_ext_f16_q4_tile<nwarps, nbatch_fa, DKQp>, char> K_q4;
-    std::conditional_t<q4_tiles, flash_attn_ext_f16_q4_tile<nwarps, nbatch_fa, DVp>,  char> V_q4;
-    if constexpr (q4_tiles) {
-        K_q4.template load<oob_check>(K_h2, stride_K, k_VKQ_0, k_VKQ_sup);
-        V_q4.template load<oob_check>(V_h2, stride_V, k_VKQ_0, k_VKQ_sup);
+    std::conditional_t<q_tiles, flash_attn_ext_f16_q_tile<T_K, nwarps, nbatch_fa, DKQp>, char> K_q;
+    std::conditional_t<q_tiles, flash_attn_ext_f16_q_tile<T_V, nwarps, nbatch_fa, DVp>,  char> V_q;
+    if constexpr (q_tiles) {
+        K_q.template load<oob_check>(K_h2, stride_K, k_VKQ_0, k_VKQ_sup);
+        V_q.template load<oob_check>(V_h2, stride_V, k_VKQ_0, k_VKQ_sup);
     }
 
 #if defined(TURING_MMA_AVAILABLE)
@@ -977,12 +983,12 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
         const int k0_stop = k0_start + nbatch_K2 < DKQp/2 ? k0_start + nbatch_K2 : DKQp/2;
 
         if constexpr (KQ_i8) {
-            static_assert(q4_tiles, "K has to be Q4_0");
+            static_assert(q_tiles, "K has to be Q4_0 or Q8_0");
             static_assert(T_Q::stride_tile + 1 <= stride_tile_K, "tile_K is too small");
-            K_q4.template store_i8<T_Q::stride_tile>((int *) tile_K, (float *) tile_K + nbatch_fa*T_Q::stride_tile);
+            K_q.template store_i8<T_Q::stride_tile>((int *) tile_K, (float *) tile_K + nbatch_fa*T_Q::stride_tile);
             __syncthreads();
-        } else if constexpr (q4_tiles) {
-            K_q4.template store<stride_tile_K, swz>(tile_K);
+        } else if constexpr (q_tiles) {
+            K_q.template store<stride_tile_K, swz>(tile_K);
             __syncthreads();
         } else if constexpr (nstages <= 1) {
             const int k0_diff = (k0_stop < DKQ/2 ? k0_stop : DKQ/2) - k0_start; // Only load the real head size from global memory.
@@ -1277,7 +1283,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
 #pragma unroll
             for (int col = 0; col < cols_per_thread; ++col) {
                 // in a long context a new maximum is rare
-                if (q4_tiles && KQ_max_scale[col] == 1.0f) {
+                if (q_tiles && KQ_max_scale[col] == 1.0f) {
                     continue;
                 }
                 const half2 KQ_max_scale_h2 = make_half2(KQ_max_scale[col], KQ_max_scale[col]);
@@ -1364,8 +1370,8 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
         static_assert(DVp % (2*nbatch_V2) == 0, "bad loop size");
         const int i0_stop = i0_start + 2*nbatch_V2;
 
-        if constexpr (q4_tiles) {
-            V_q4.template store<stride_tile_V, swz>(tile_V);
+        if constexpr (q_tiles) {
+            V_q.template store<stride_tile_V, swz>(tile_V);
             __syncthreads();
         } else if constexpr (nstages <= 1) {
             // An explicit DVp == DV short-circuit is needed here because the compiler may decide not to unroll the loop if the body is too large:
@@ -1656,7 +1662,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
     half  * tile_mask = (half *) (nstages > 1 ? tile_V + nbatch_fa * stride_tile_V : tile_V + nbatch_fa * stride_tile_KV_max);
 
 #if defined(TURING_MMA_AVAILABLE)
-    constexpr bool KQ_i8 = std::is_same_v<T_K, block_q4_0> && DKQ == 128 && Q_in_reg && cols_per_warp == 16 && nstages == 0 && !use_sparse && !use_logit_softcap;
+    constexpr bool KQ_i8 = flash_attn_ext_f16_in_place<T_K> && DKQ == 128 && Q_in_reg && cols_per_warp == 16 && nstages == 0 && !use_sparse && !use_logit_softcap;
     std::conditional_t<KQ_i8, flash_attn_ext_f16_q8<DKQ>, T_B_KQ> Q_B[KQ_i8 ? 1 : (Q_in_reg ? DKQp/(2*T_B_KQ::J) : 1)];
 #else
     constexpr bool KQ_i8 = false;
@@ -1683,7 +1689,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
 
 #if defined(TURING_MMA_AVAILABLE)
     // Quantized K/V are for long contexts.
-    constexpr bool sum_f32 = std::is_same_v<T_K, block_q4_0> && cols_per_warp == 16;
+    constexpr bool sum_f32 = flash_attn_ext_f16_in_place<T_K> && cols_per_warp == 16;
     flash_attn_ext_f16_sums<T_C_VKQ, sum_f32 ? DVp/(2*T_C_VKQ::J) : 1, cols_per_thread> VKQ_sums;
     float VKQ_div[cols_per_thread]; // The FP32 sums divided by it fit in FP16.
 #endif // defined(TURING_MMA_AVAILABLE)
@@ -2448,7 +2454,7 @@ static __global__ void flash_attn_ext_f16(
 #endif // VOLTA_MMA_AVAILABLE
 
 #if __CUDA_ARCH__ == GGML_CUDA_CC_TURING
-    if (ncols1*ncols2 > 32 && type_K != GGML_TYPE_Q4_0) {
+    if (ncols1*ncols2 > 32 && type_K != GGML_TYPE_Q4_0 && type_K != GGML_TYPE_Q8_0) {
         NO_DEVICE_CODE;
         return;
     }

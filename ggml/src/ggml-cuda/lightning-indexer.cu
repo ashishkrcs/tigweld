@@ -3,6 +3,7 @@
 #include "common-reduce.cuh"
 #include "common-math.cuh"
 #include "lightning-indexer.cuh"
+#include "lightning-indexer-int8.cuh"
 #include "fattn-vec-quant.cuh"
 #include "convert.cuh"
 #include "mma.cuh"
@@ -1925,6 +1926,10 @@ static void ggml_cuda_lightning_indexer_lists(ggml_backend_cuda_context & ctx, g
     const bool mma = use_mma && GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc) && n_kv % 2 == 0 &&
         (uintptr_t) k->data % 16 == 0 && k->nb[2] % (TYPE_K == GGML_TYPE_F16 ? 16 : 8) == 0;
 
+    // TIGWELD_INDEXER_INT8=1: the scores of a few tokens with integer matmuls
+    static const bool use_int8 = getenv("TIGWELD_INDEXER_INT8") != nullptr && atoi(getenv("TIGWELD_INDEXER_INT8")) != 0;
+    const bool int8 = use_int8 && mma && TYPE_K == GGML_TYPE_Q8_0 && q->ne[0] == 128 && q->ne[1] == 4;
+
     const int64_t n_fit   = lightning_indexer_scores_size(dst)/row;
     const int64_t n_tile  = mma && n_fit >= LIGHTNING_INDEXER_MMA_TOKENS ? LIGHTNING_INDEXER_MMA_TOKENS : LIGHTNING_INDEXER_TILE_TOKENS;
     const int64_t n_slice = n_batch <= n_fit ? n_batch : n_fit/n_tile*n_tile;
@@ -1963,9 +1968,20 @@ static void ggml_cuda_lightning_indexer_lists(ggml_backend_cuda_context & ctx, g
             int32_t  * sizes = (int32_t *) (kept + n*n_kv);
             int32_t  * left  = n_blocks > 0 ? sizes + n*NTHREADS : nullptr;
 
-            const dim3 grid((n_kv + LIGHTNING_INDEXER_FEW_KEYS - 1)/LIGHTNING_INDEXER_FEW_KEYS, (n + LIGHTNING_INDEXER_FEW_TOKENS - 1)/LIGHTNING_INDEXER_FEW_TOKENS, 1);
-            lightning_indexer_kernel_few_mma<TYPE_K><<<grid, dim3(WARP_SIZE, 4), 0, ctx.stream()>>>(
-                q_d, (const char *) k->data, w_d, lens + i0, scores, left, n_blocks, n, n_kv, q->nb[1], q->nb[2], k->nb[2], w->nb[1]);
+            if (int8) {
+                // so many keys per block that all blocks fit on the device at once
+                const int     ny     = (n + LIGHTNING_INDEXER_INT8_TOKENS - 1)/LIGHTNING_INDEXER_INT8_TOKENS;
+                const int     n_each = large ? 4 : 3; // blocks per SM
+                const int64_t n_most = std::max(n_each*ggml_cuda_info().devices[ctx.device].nsm/ny, 1);
+                const int32_t n_keys = GGML_PAD((n_kv + n_most - 1)/n_most, LIGHTNING_INDEXER_INT8_ROWS);
+                const auto    kernel = large ? lightning_indexer_kernel_few_int8<4, 4> : lightning_indexer_kernel_few_int8<4, 3>;
+                kernel<<<dim3((n_kv + n_keys - 1)/n_keys, ny), dim3(WARP_SIZE, 4), 0, ctx.stream()>>>(
+                    q_d, (const char *) k->data, w_d, lens + i0, scores, left, n_blocks, n, n_kv, n_keys, q->nb[1], q->nb[2], k->nb[2], w->nb[1]);
+            } else {
+                const dim3 grid((n_kv + LIGHTNING_INDEXER_FEW_KEYS - 1)/LIGHTNING_INDEXER_FEW_KEYS, (n + LIGHTNING_INDEXER_FEW_TOKENS - 1)/LIGHTNING_INDEXER_FEW_TOKENS, 1);
+                lightning_indexer_kernel_few_mma<TYPE_K><<<grid, dim3(WARP_SIZE, 4), 0, ctx.stream()>>>(
+                    q_d, (const char *) k->data, w_d, lens + i0, scores, left, n_blocks, n, n_kv, q->nb[1], q->nb[2], k->nb[2], w->nb[1]);
+            }
             CUDA_CHECK(cudaGetLastError());
 
             if (n_blocks > 0) {

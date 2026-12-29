@@ -40,6 +40,9 @@ struct llama_memory_bufs {
     // returns the buffer, for logging
     ggml_backend_buffer_t emplace(ggml_context_ptr ctx, ggml_backend_buffer_type_t buft, const char * name);
 
+    // the tensors of ctx are in the buffer already
+    ggml_backend_buffer_t emplace(ggml_context_ptr ctx, ggml_backend_buffer_ptr buf);
+
     // the memory used by the tensors: the buffer sizes, or the simulated sizes if no_alloc is set
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
 

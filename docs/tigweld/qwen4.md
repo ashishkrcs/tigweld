@@ -13,29 +13,31 @@ The numbers since December 24 are from an uncensored copy of this file. 78 of it
 
 ## Speed
 
-December 27, 2026, RAM at 3600, context 1,048,576, the start script with its three [side files](../../scripts/tigweld/README.md#side-files), which are not in this repository. [bench.py](../../scripts/tigweld/bench.py) sends source files of this repository and a question about them, and the model writes 512 tokens. Nothing comes from a cache. Every single run, the first one with 4,148 tokens is the first request after the start:
+December 29, 2026, RAM at 3600, context 1,048,576, the start script with its three [side files](../../scripts/tigweld/README.md#side-files), which are not in this repository. [bench.py](../../scripts/tigweld/bench.py) sends source files of this repository and a question or a small task, and the model writes 512 tokens. Nothing comes from a cache. Every single run, the first one with 4,148 tokens is the first request after the start:
 
 | tokens in the prompt | reads, tok/s | writes, tok/s | ms per step |
 |---|---|---|---|
-| 4,148 | 1,263, 2,209, 2,252 | 134.3, 181.0, 160.1 | 17.0, 15.3, 14.0 |
-| 32,820 | 2,591, 2,592, 2,574 | 182.5, 182.2, 188.2 | 16.4, 15.6, 15.6 |
-| 131,126 | 2,447, 2,428, 2,444 | 178.3, 162.0, 196.1 | 16.8, 16.3, 17.1 |
+| 4,148 | 1,562, 2,248, 2,316 | 147.2, 185.6, 162.7 | 16.1, 14.6, 13.1 |
+| 32,821 | 2,592, 2,605, 2,605 | 191.9, 202.5, 170.1 | 15.7, 15.3, 14.1 |
+| 131,126 | 2,483, 2,478, 2,476 | 187.1, 175.0, 185.5 | 15.1, 14.5, 14.6 |
 
 A step makes some drafts, checks them in one pass of the model and writes one or more tokens. How many depends on the text, so the ms per step are the better measure of the engine.
 
-llama.cpp f81a5a7, the base of this fork, on the same PC in the same hour, with its own options for a model like this (`-c 140000 -ctk q8_0 -ctv q8_0 --moe-cache-fit --spec-type draft-mtp --spec-draft-n-max 3`). The shorter context leaves it more of the card for experts:
+llama.cpp f81a5a7, the base of this fork, on the same PC on December 29, with `-t 12 -c 40000 -ctk q8_0 -ctv q8_0`. The shorter context leaves it more of the card for experts. Its [guide](../moe-cache.md) says that the share of the missing experts that the CPU computes has to be measured. We did that with its script `scripts/moe-cache-tune.py`: 0.95 was the best of 0, 0.5 and 0.95, and a cache of 2,624 MiB was better than one of 1,216 MiB. The drafts come from `--spec-type draft-mtp --spec-draft-n-max 3`:
 
-| tokens in the prompt | reads, tok/s | writes, tok/s | ms per step |
-|---|---|---|---|
-| 4,148 | 626, 654, 648 | 27.8, 34.7, 27.4 | 80.9, 79.2, 80.3 |
-| 32,820 | 652, 646, 638 | 32.2, 33.7, 29.4 | 82.5, 83.3, 85.7 |
-| 131,126 | 595 | 29.3 | 85.1 |
+| other options | tokens in the prompt | reads, tok/s | writes, tok/s | ms per step |
+|---|---|---|---|---|
+| drafts, `--moe-cache-fit --moe-cache-cpu-share 0.95` | 4,148 | 858 | 49.0 | 45.4 |
+| | 32,821 | 949, 950, 949 | 53.8, 54.7, 56.9 | 46.6, 47.9, 47.0 |
+| drafts, `-cmoe -ngl 99 --fit off -lm none --moe-cache-mib 2624 --moe-cache-cpu-share 0.95` | 32,821 | 444, 458 | 52.7, 57.0 | 44.6, 44.2 |
+| drafts, `-ub 2048 -b 2048 -lm none` | 32,821 | 990 | 51.3 | 55.1 |
+| no drafts, `-ub 4096 -b 4096 -lm none`, 64 tokens written | 32,821 | 1,237 | 41.3 | 24.2 |
 
-With its default settings (only `-c 140000`, no drafts) it read 384 to 418 tok/s and wrote 30.2 to 31.6 tok/s, at 31.7 to 33.1 ms per step (five runs with 4,148 and 32,820 tokens).
+So the first one is the best for writing (55 tok/s as a mean) and the last one for reading. A share that is not measured costs a lot: on December 27, with `-c 140000`, drafts and only `--moe-cache-fit`, it read 626 to 654 tok/s and wrote 27.4 to 34.7 tok/s with 4,148 and 32,820 tokens (six runs), and with 131,126 tokens 595 and 29.3. With its default settings (only `-c 140000`, no drafts) it read 384 to 418 tok/s and wrote 30.2 to 31.6 tok/s, at 31.7 to 33.1 ms per step (five runs with 4,148 and 32,820 tokens).
 
 In use, an earlier build of this fork (d35d96cd2, December 24, 2026) wrote 196.4 and 195.6 tok/s, at 15.1 ms per step. This is from two replays of a part of a coding session: 13 requests in chats of 34K to 100K tokens, with the same answers each time. With the reading of the new tokens in between, about 880 per request, it is 187 to 188 tok/s. The first prompt of 29K tokens is not counted.
 
-At greater length (development builds of the same day, RAM at 2133, one public text, answers of 800 to 3,000 tokens, one or two runs per number, five for writing at 1M):
+At greater length (development builds of December 24, RAM at 2133, one public text, answers of 800 to 3,000 tokens, one or two runs per number, five for writing at 1M):
 
 | tokens in the chat | reads | writes |
 |---|---|---|
@@ -91,6 +93,7 @@ All three columns ran the same file, the uncensored copy, on December 24:
 - Another text with hidden facts, K/V in NVFP4: 26 of 26 found at 128K tokens, 101 of 104 at 512K, 195 of 209 at 1M (development builds of December 24).
 - 4b62ad8f2, one run each: HumanEval 151 of 164, 40 of 40 bug fixes with tools, 36 of 40 math problems. The uncensored copy: 153 of 164, 40 of 40, 36 of 40.
 - At temperature 0 the same prompt does not always give the same words. An expert can be on the card in one run and on the CPU in the next one, and the two round differently.
+- The build of December 29 against the one of December 27, six prompts of 1,500 to 17,000 tokens at temperature 0, two runs each: the answers of the two builds part after 0 to 320 tokens (320 is the end of the answer), those of two runs of the older build after 0 to 154.
 
 ## Images
 

@@ -114,7 +114,7 @@ static void qsa_rows_run(ggml_backend_cuda_context & ctx, const ggml_tensor * op
             if (store != nullptr) {
                 s.store = *store;
             }
-            GGML_ASSERT(nsm >= QR_MAX_TOK && s.fits() && (uintptr_t) s.copy % 16 == 0 && (uintptr_t) work % 16 == 0);
+            GGML_ASSERT(ggml_cuda_can_launch_together(ctx.device, QR_MAX_TOK) && s.fits() && (uintptr_t) s.copy % 16 == 0 && (uintptr_t) work % 16 == 0);
             qs_launch(s, nsm, ctx.stream());
         } else {
             qr_launch(a, nsm, parts, bps, ctx.stream());

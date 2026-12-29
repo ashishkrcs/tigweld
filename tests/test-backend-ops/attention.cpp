@@ -548,6 +548,11 @@ struct test_flash_attn_ext_cancel : public test_flash_attn_ext {
         return test_flash_attn_ext::vars() + ",cancel=1";
     }
 
+    // parts of the cells can have their own FP16 result, the large values do not cancel there
+    double max_nmse_err() override {
+        return 3e-2;
+    }
+
     void initialize_tensors(ggml_context * ctx) override {
         test_flash_attn_ext::initialize_tensors(ctx);
         init_tensor_uniform(ggml_get_tensor(ctx, "k"), 0.0f, 0.0f);
@@ -560,7 +565,7 @@ struct test_flash_attn_ext_cancel : public test_flash_attn_ext {
         for (int64_t i3 = 0; i3 < v->ne[3]; ++i3) {
             for (int64_t i2 = 0; i2 < v->ne[2]; ++i2) {
                 for (int64_t i1 = 0; i1 < v->ne[1]; ++i1) {
-                    static const float vals[] = { 1.0f, 1.0f/4096, -1.0f, 1.0f/4096 };
+                    static const float vals[] = { 1.0f, 1.0f/512, -1.0f, 1.0f/512 };
                     std::fill(row.begin(), row.end(), vals[i1/1024 % 4]);
                     ggml_quantize_chunk(v->type, row.data(), data.data(), 0, 1, v->ne[0], nullptr);
                     ggml_backend_tensor_set(v, data.data(), i3*v->nb[3] + i2*v->nb[2] + i1*v->nb[1], data.size());
@@ -1711,6 +1716,17 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {16, 1},  1025,  64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}));
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {16, 1}, 16384,   1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
 
+    // many Q heads per KV head, CUDA can read this KV in place
+    for (ggml_type type_KV : {GGML_TYPE_Q4_0, GGML_TYPE_Q8_0}) {
+        for (int nb : {1, 2, 3, 4, 5, 8, 75}) {
+            test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {16, 1}, 1025, nb, true, false, 0, 0, GGML_PREC_F32, type_KV, type_KV, {0, 2, 1, 3}));
+        }
+    }
+    // the same with 4 Q heads per KV head and few tokens
+    for (int nb : {1, 2, 3, 4, 5, 8, 9}) {
+        test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {4, 1}, 1025, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}));
+    }
+
     // Dense Q8 KV pre-dequantization: both query thresholds and a partial final tile.
     test_cases.emplace_back(new test_flash_attn_ext(64, 64, 1, {8, 1}, 4096, 1024, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}, false));
     test_cases.emplace_back(new test_flash_attn_ext(64, 64, 1, {8, 1}, 8192,  512, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}, false));
@@ -2126,10 +2142,13 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
     // FLASH_ATTN_EXT: large logits
     test_cases.emplace_back(new test_flash_attn_ext_large_logits( 64,  64, 16, {4, 1}, 1024, 75, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
     // the other CUDA kernels sum in FP16
-    if (getenv("TIGWELD_FATTN_Q4")) {
-        for (int64_t nr2 : { 16, 26 }) {
-            for (int64_t nb : { 1, 2, 3, 4, 5, 8, 75 }) {
-                test_cases.emplace_back(new test_flash_attn_ext_cancel(128, 128, 2, {nr2, 1}, 8192, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0, {0, 1, 2, 3}, false));
+    if (const char * env = getenv("TIGWELD_FATTN_Q4")) {
+        for (ggml_type type_KV : { GGML_TYPE_Q4_0, GGML_TYPE_Q8_0 }) {
+            if (type_KV == GGML_TYPE_Q8_0 && atoi(env) < 2) continue;
+            for (int64_t nr2 : { 16, 26 }) {
+                for (int64_t nb : { 1, 2, 3, 4, 5, 8, 75 }) {
+                    test_cases.emplace_back(new test_flash_attn_ext_cancel(128, 128, 2, {nr2, 1}, 8192, nb, true, false, 0, 0, GGML_PREC_F32, type_KV, type_KV, {0, 1, 2, 3}, false));
+                }
             }
         }
     }

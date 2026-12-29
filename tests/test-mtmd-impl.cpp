@@ -212,6 +212,32 @@ MAKE_TEST(test_image_preprocessor_lfm3vl_input_max_pixels) {
     }
 }
 
+MAKE_TEST(test_image_preprocessor_muse_glimmer) {
+    mtmd_model model = {};
+    model.hparams.patch_size       = 14;
+    model.hparams.n_merge          = 2;
+    model.hparams.image_max_pixels = 1024*28*28;
+    const mtmd_image_preprocessor_muse_glimmer preproc(&model);
+
+    const std::vector<std::pair<mtmd_image_size, mtmd_image_size>> cases = {
+        { {   1280,    720 }, {  1176,   672 } },
+        { {     50,     10 }, {    56,    28 } },
+        // no grid with these ratios has at most 1024 tokens
+        { { 280000,      1 }, { 28672,    28 } },
+        { {      1, 280000 }, {    28, 28672 } },
+    };
+    for (const auto & [size, expected] : cases) {
+        mtmd_image_u8 img;
+        img.set_size(size, true);
+        const mtmd_image_preproc_out out = preproc.preprocess(img);
+        if (!t.assert_equal(image_size_to_str(size) + " entries", (size_t) 1, out.entries.size())) {
+            continue;
+        }
+        t.assert_equal(image_size_to_str(size), image_size_to_str(expected),
+            image_size_to_str({ out.entries[0].nx(), out.entries[0].ny() }));
+    }
+}
+
 static std::string resize_algo_to_str(resize_algo algo) {
     std::string str;
     switch (algo & ~RESIZE_ALGO_FLAG_TORCH) {

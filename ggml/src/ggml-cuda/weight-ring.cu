@@ -18,7 +18,7 @@ struct ggml_backend_cuda_ring {
         int next;  // the one that uses the slot after it
         int after; // the one after it in the chain
         std::vector<const ggml_tensor *> weights;
-        std::vector<const void *>        src;
+        std::vector<ggml_backend_cuda_ring_src> src;
     };
 
     int                device;
@@ -34,10 +34,24 @@ struct ggml_backend_cuda_ring {
             CUDA_CHECK(cudaStreamWaitEvent(copies, s.used, 0));
         }
         for (size_t i = 0; i < e.weights.size(); ++i) {
-            CUDA_CHECK(cudaMemcpyAsync(e.weights[i]->data, e.src[i], ggml_nbytes(e.weights[i]), cudaMemcpyHostToDevice, copies));
+            const ggml_backend_cuda_ring_src & src = e.src[i];
+            const size_t width = ggml_nbytes(e.weights[i])/src.n_rows;
+            if (src.n_rows == 1 || src.stride == width) {
+                CUDA_CHECK(cudaMemcpyAsync(e.weights[i]->data, src.data, width*src.n_rows, cudaMemcpyHostToDevice, copies));
+            } else {
+                CUDA_CHECK(cudaMemcpy2DAsync(e.weights[i]->data, width, src.data, src.stride, width, src.n_rows, cudaMemcpyHostToDevice, copies));
+            }
         }
         CUDA_CHECK(cudaEventRecord(s.copied, copies));
         s.loaded = id;
+    }
+
+    // the kernels in the stream are the last ones that read the weights of the current entry
+    void close(cudaStream_t stream) {
+        slot & s = slots[entries[current].slot];
+        CUDA_CHECK(cudaEventRecord(s.used, stream));
+        s.in_use = true;
+        current  = -1;
     }
 };
 
@@ -71,7 +85,9 @@ void ggml_cuda_weight_ring_begin(const ggml_tensor * node, cudaStream_t stream) 
         return;
     }
     ggml_backend_cuda_ring & r = *w->ring;
-    GGML_ASSERT(r.current == -1);
+    if (r.current != -1) {
+        r.close(stream); // an eval callback has ended the graph inside of an entry
+    }
     const int slot = r.entries[w->entry].slot;
     if (r.slots[slot].loaded != w->entry) {
         r.load(w->entry);
@@ -96,9 +112,7 @@ void ggml_cuda_weight_ring_end(const ggml_tensor * node, cudaStream_t stream) {
     if (e.weights.back() != node->src[0]) {
         return;
     }
-    r.current = -1;
-    CUDA_CHECK(cudaEventRecord(r.slots[e.slot].used, stream));
-    r.slots[e.slot].in_use = true;
+    r.close(stream);
     if (e.next != w->entry) {
         r.load(e.next);
     }
@@ -123,7 +137,7 @@ static ggml_backend_cuda_ring * ring_new(ggml_backend_dev_t dev, int n_slots) {
     return r;
 }
 
-static void ring_add(ggml_backend_cuda_ring * r, int chain, int slot, ggml_tensor * const * weights, const void * const * src, int n_weights) {
+static void ring_add(ggml_backend_cuda_ring * r, int chain, int slot, ggml_tensor * const * weights, const ggml_backend_cuda_ring_src * src, int n_weights) {
     const int id = (int) r->entries.size();
     int first = id;
     int prev  = -1;

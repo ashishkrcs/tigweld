@@ -312,6 +312,40 @@ static bool llama_prepare_model_devices(const llama_model_params & params, llama
     return true;
 }
 
+// TIGWELD_TILES=1: other order of the bits in the matrices that are only read by matmuls and stay on the device, faster for few tokens
+static void llama_model_weights_to_tiles(const llama_model & model) {
+    const char * env = getenv("TIGWELD_TILES");
+    if (env == nullptr || atoi(env) == 0) {
+        return;
+    }
+    std::vector<std::string> names;
+    if (model.arch == LLM_ARCH_MUSE_GLIMMER) {
+        names = { "attn_q", "attn_gate", "attn_output" }; // rows of the FFN can move between the devices
+    } else if (model.arch == LLM_ARCH_DFLASH) {
+        names = { "attn_q", "attn_k", "attn_v", "attn_output", "attn_conv_proj", "ffn_conv_proj", "ffn_gate", "ffn_up", "ffn_down" };
+    }
+    std::vector<ggml_tensor *> tensors;
+    for (const auto & [name, t] : llama_internal_get_tensor_map(&model)) {
+        for (const auto & n : names) {
+            if (name.rfind("blk.", 0) == 0 && name.find("." + n + ".weight") != std::string::npos) {
+                tensors.push_back(t);
+            }
+        }
+        if (model.arch == LLM_ARCH_DFLASH && name == "fc.weight") {
+            tensors.push_back(t);
+        }
+    }
+    const int64_t t_start_us = ggml_time_us();
+    int n_tiles = 0;
+    for (size_t i = 0; i < ggml_backend_reg_count(); ++i) {
+        const auto * tiles = (const ggml_backend_cuda_tiles_i *) ggml_backend_reg_get_proc_address(ggml_backend_reg_get(i), "ggml_backend_cuda_tiles_i");
+        if (tiles != nullptr) {
+            n_tiles += tiles->convert(tensors.data(), (int) tensors.size());
+        }
+    }
+    LLAMA_LOG_INFO("%s: %d of %zu matrices in tiles, %.1f s\n", __func__, n_tiles, tensors.size(), 1e-6*(ggml_time_us() - t_start_us));
+}
+
 // Returns 0 on success, -1 on error, and -2 on cancellation via llama_progress_callback
 static std::pair<int, llama_model *> llama_model_load(struct gguf_context * metadata, llama_model_set_tensor_data_t set_tensor_data, void * set_tensor_data_ud,
         const std::string & fname, std::vector<std::string> & splits, FILE * file, llama_model_params & params) {
@@ -367,6 +401,9 @@ static std::pair<int, llama_model *> llama_model_load(struct gguf_context * meta
 
         if (!model->load_tensors(ml)) {
             return {-2, nullptr};
+        }
+        if (!params.no_alloc) {
+            llama_model_weights_to_tiles(*model);
         }
 
         return {0, model_ptr.release()};

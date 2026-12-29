@@ -2437,6 +2437,22 @@ static void test_muse_union_args(peg_tester & tst) {
         .expect_tool_calls({ { "set_union", R"({"amount": 42, "value": "{\"a"})", {} } })
         .run();
 
+    // JSON that is nested too deep for the parser is text too
+    std::string deep = "1";
+    for (int i = 0; i < 70; ++i) {
+        deep = "{\"a\": " + deep + "}";
+    }
+    tst.test(" to=set_union<|message|><atem:function_calls>\n"
+             "<atem:invoke name=\"set_union\">\n"
+             "<atem:parameter name=\"value\">" + deep + "</atem:parameter>\n"
+             "<atem:parameter name=\"amount\">42</atem:parameter>\n"
+             "</atem:invoke>\n"
+             "</atem:function_calls>")
+        .tools({ string_union_tool })
+        .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+        .expect_tool_calls({ { "set_union", json({ { "value", deep }, { "amount", 42 } }).dump(), {} } })
+        .run();
+
     // text that only looks like a number, or that a client cannot hold as one, stays text
     const struct {
         std::string type;
@@ -2454,6 +2470,10 @@ static void test_muse_union_args(peg_tester & tst) {
         { "number",  "1.2.3",               "\"1.2.3\""               },
         { "number",  "-1234567890.12345",   "-1234567890.12345"       },
         { "number",  "123456789012.123456", "\"123456789012.123456\"" },
+        { "number",  "3.10",                "\"3.10\""                },
+        { "number",  "1.0",                 "\"1.0\""                 },
+        { "number",  "1.05",                "1.05"                    },
+        { "number",  "10.001002",           "10.001002"               },
     };
     for (const auto & amount : amounts) {
         auto tool = string_union_tool;

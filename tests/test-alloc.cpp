@@ -5,6 +5,7 @@
 #include "ggml.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <memory>
 #include <vector>
 
@@ -275,7 +276,7 @@ static bool can_reuse_memory(ggml_cgraph * graph, int current_i, ggml_tensor * c
     for (int i = current_i; i < ggml_graph_n_nodes(graph); ++i) {
         ggml_tensor * t = ggml_graph_node(graph, i);
         for (int s = 0; s < GGML_MAX_SRC; s++) {
-            if (t == current && ggml_op_can_inplace(t->op)) {
+            if (t == current && (ggml_op_can_inplace(t->op) || t->op == GGML_OP_GLU)) { // see test_glu_inplace
                 continue;
             }
             if (t->src[s] == other) {
@@ -451,6 +452,36 @@ static void test_view_inplace() {
     check_no_overlap(graph);
     check_max_size(ctx);
     GGML_ASSERT(backend.context->allocated_total() <= 24);
+}
+
+static void set_env(const char * name, const char * value) {
+#ifdef _WIN32
+    _putenv_s(name, value);
+#else
+    setenv(name, value, true);
+#endif
+}
+
+// Check that a gated unit with two inputs writes over the first one. The allocator reads the switch only once, no other test has such a node
+static void test_glu_inplace() {
+    set_env("TIGWELD_FFN_CPU_MIB", "1");
+    dummy_backend backend      = dummy_backend_init(128);
+    auto [ctx, graph, ctx_ptr] = make_context();
+
+    ggml_tensor * x[5];
+    x[0] = make_input_1d(ctx, 4);                 // [0, 16)
+    x[1] = ggml_pad(ctx, x[0], 4, 0, 0, 0);       // [16, 48)
+    x[2] = ggml_pad(ctx, x[0], 4, 0, 0, 0);       // [48, 80)
+    x[3] = ggml_swiglu_split(ctx, x[1], x[2]);    // reuse x1
+    x[4] = ggml_pad(ctx, x[3], 0, 0, 0, 0);       // reuse the memory of x2
+    assign_names(ctx);
+
+    ggml_gallocr_ptr galloc = allocate_graph(graph, x[4], &backend.buffer_type);
+    check_all_allocated(graph);
+    check_no_overlap(graph);
+    check_max_size(ctx);
+    GGML_ASSERT(x[3]->data == x[1]->data);
+    GGML_ASSERT(backend.context->allocated_total() <= 80);
 }
 
 static void test_reuse_and_free() {
@@ -1441,6 +1472,7 @@ int main() {
     run("test_not_enough_chunks", test_not_enough_chunks);
     run("test_fill_leftover_space", test_fill_leftover_space);
     run("test_view_inplace", test_view_inplace);
+    run("test_glu_inplace", test_glu_inplace);
     run("test_reuse_and_free", test_reuse_and_free);
     run("test_merge_free_block(32)", []() { test_merge_free_block(32); });
     run("test_merge_free_block(SIZE_MAX)", []() { test_merge_free_block(SIZE_MAX); });

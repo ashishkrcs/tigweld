@@ -9,6 +9,7 @@
 #include "mmq-few.cuh"
 #include "mmvf.cuh"
 #include "mmvq.cuh"
+#include "mmvq-tiles.cuh"
 #include "mmvq-wide.cuh"
 #include "pp.cuh"
 
@@ -442,6 +443,32 @@ static bool ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
 static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     GGML_TENSOR_BINARY_OP_LOCALS
 
+    if (ggml_cuda_is_tiled(src0) && !ggml_cuda_tiles_direct(src0, src1, dst)) {
+        if (ggml_cuda_tiles_wide(src0, src1, dst)) {
+            ggml_cuda_mul_mat_tiles_wide(ctx, src0, src1, dst);
+            return false;
+        }
+        const int64_t max_rows = ggml_cuda_tiles_max_rows(src0, src1);
+        ggml_cuda_pool_alloc<char> usual(ctx.pool(), max_rows*nb01);
+
+        ggml_tensor src0_rows = *src0;
+        ggml_tensor dst_rows  = *dst;
+        src0_rows.data   = usual.get();
+        src0_rows.flags &= ~GGML_TENSOR_FLAG_TILES;
+        bool scaled = false;
+        for (int64_t i = 0; i < ne01; i += max_rows) {
+            src0_rows.ne[1] = std::min(max_rows, ne01 - i);
+            dst_rows.ne[0]  = src0_rows.ne[1];
+            dst_rows.data   = (char *) dst->data + i*nb0;
+            ggml_cuda_tiles_unpack(src0, i, src0_rows.ne[1], usual.get(), ctx.stream());
+            scaled = ggml_cuda_mul_mat(ctx, &src0_rows, src1, &dst_rows);
+        }
+        return scaled;
+    }
+    if (src1->type == GGML_TYPE_Q8_1 || ggml_cuda_is_tiled(src0)) {
+        ggml_cuda_mul_mat_vec_q(ctx, src0, src1, nullptr, dst, nullptr);
+        return false;
+    }
     if (ggml_cuda_op_mul_mat_use_fwht(dst) && ggml_cuda_op_fwht(ctx, src1, dst)) {
         return false;
     }
@@ -479,6 +506,19 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         // The custom vector kernel can be used over batched cuBLAS GEMM.
         // But this is only faster for GPUs without tensor cores or with a thin src0 matrix (particularly KQV in attention)
         ggml_cuda_mul_mat_vec_f(ctx, src0, src1, nullptr, dst);
+        return false;
+    }
+    // small matrices in two parts: the handle of cuBLAS takes 12 MiB of device memory, and each call has a high cost
+    if (src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 && ne11 > MMVF_MAX_BATCH_SIZE && ne01*ne11 <= 256 && ne11 <= 2*MMVF_MAX_BATCH_SIZE &&
+            ggml_cuda_should_use_mmvf(src0, src1->type, dst->type, cc, warp_size, MMVF_MAX_BATCH_SIZE, /*mul_mat_id =*/ false, ne12*ne13)) {
+        for (int64_t i = 0; i < ne11; i += MMVF_MAX_BATCH_SIZE) {
+            ggml_tensor src1_cols = *src1;
+            ggml_tensor dst_cols  = *dst;
+            src1_cols.ne[1] = dst_cols.ne[1] = std::min<int64_t>(MMVF_MAX_BATCH_SIZE, ne11 - i);
+            src1_cols.data  = (char *) src1->data + i*nb11;
+            dst_cols.data   = (char *) dst->data  + i*nb1;
+            ggml_cuda_mul_mat_vec_f(ctx, src0, &src1_cols, nullptr, &dst_cols);
+        }
         return false;
     }
     // A transposed vector can still use MMVF (i.e. ne01 == 1)

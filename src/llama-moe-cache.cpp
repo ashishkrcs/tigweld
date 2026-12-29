@@ -94,6 +94,7 @@ struct moe_cache_lru {
 
     // for the pools of a store
     bool by_rows = false; // each token that selects an expert counts as a use, and the experts of the CPU need no zero slots
+    int32_t prompt_uses = 0; // TIGWELD_MOE_PROMPT_USES=<n>: all uses in an ubatch of more than 8 tokens count like those in n tokens, so the slots do not follow each prompt. 0: off
     void (*evict)(void * data, int32_t il, int32_t e) = nullptr; // an expert loses its slot
     void * evict_data = nullptr;
 
@@ -216,13 +217,13 @@ struct moe_cache_lru {
     int32_t key_layer (int32_t key) const { return key / n_expert; }
     int32_t key_expert(int32_t key) const { return key % n_expert; }
 
-    // for a CRF >= 1, as after use(): log2 is >= 0 and the cast is the floor
+    // for a CRF >= 1: log2 is >= 0 and the cast is the floor
     static int class_of_crf(float x) {
         return std::min(n_class - 1, (int) std::log2(x));
     }
 
     int class_of(int32_t key) const {
-        return class_of_crf(crf[key]);
+        return crf[key] >= 1.0f ? class_of_crf(crf[key]) : 0;
     }
 
     // the decay of a CRF after d tokens
@@ -354,7 +355,7 @@ struct moe_cache_lru {
         const int32_t key = make_key(il, e);
         key_of[s]       = key;
         slot_map[il][e] = s;
-        move(s, crf[key] >= 1.0f ? class_of(key) : 0);
+        move(s, class_of(key));
     }
 
     // slot s is the next victim
@@ -409,13 +410,15 @@ struct moe_cache_lru {
                 n_rows[ids[i]]++;
             }
         }
-        const float scale = by_rows ? use_scale(n_tokens) : 1.0f;
+        const bool    less    = by_rows && prompt_uses > 0 && n_tokens > std::max(8, prompt_uses);
+        const int64_t n_count = less ? prompt_uses : n_tokens;
+        const float   scale   = less ? use_scale(n_count)*n_count/n_tokens : by_rows ? use_scale(n_tokens) : 1.0f;
 
         // update the CRF of all selected experts and promote hits before choosing victims for misses
         misses.clear();
         for (int32_t e : uniq) {
             const int32_t key = make_key(il, e);
-            use(il, key, by_rows ? std::max(1.0f, n_rows[e]*scale) : 1.0f);
+            use(il, key, less ? n_rows[e]*scale : by_rows ? std::max(1.0f, n_rows[e]*scale) : 1.0f);
             if (slots[e] < n_slots) {
                 move(slots[e], class_of(key));
                 n_hit++;
@@ -519,7 +522,7 @@ struct moe_cache_lru {
             move(s, class_of(key));
             fills.push_back({ e, s });
         }
-        clock[il] += n_tokens;
+        clock[il] += n_count;
         return true;
     }
 };
@@ -1219,6 +1222,7 @@ struct llama_moe_cache::impl {
         std::vector<llama_moe_cache_scales> scale_banks;
         size_t n_scalar = 0; // per-tensor scales of all layers
         size_t host_bytes = 0;
+        double weight = 0.0; // of its part of the memory for slots: the host experts, each with the price of a miss in its layer
         int32_t n_slots = 0;
         int32_t n_fixed = 0; // slots that always have memory
         moe_cache_lru lru;
@@ -1312,6 +1316,7 @@ struct llama_moe_cache::impl {
         int32_t   n     = 0;
         size_t    fixed = 0;          // bytes before the first row
         int32_t   pool  = -1;         // the pool that gets it, -1: the one with the least memory
+        size_t    rows  = SIZE_MAX;   // that the owner uses, the region can end before them
     };
 
     // TIGWELD_MOE_CACHE_ELASTIC, see init_pools
@@ -1395,19 +1400,87 @@ struct llama_moe_cache::impl {
         size_t n_used = 0;
     } ahead;
 
-    // TIGWELD_LATE_FILL=1: the CPU computes all misses of a small ubatch, those that enter the cache are uploaded on the second stream next to it
-    struct late_fills {
+    // batches of copies in a queue next to the graphs, the threads of a store look at them too
+    struct batches {
         static constexpr int n_events = 16;
+        std::atomic<uint64_t> n{ 0 };             // in the queue
+        std::atomic<uint64_t> done{ 0 };          // the device has finished the batches up to this one
+        ggml_backend_event_ptr events[n_events];  // of the last batches, the older ones are done
+        bool (*event_done)(ggml_backend_event_t event) = nullptr; // nullptr: only wait() sees that a batch is done
+
+        bool init(ggml_backend_dev_t dev) {
+            for (auto & e : events) {
+                e.reset(ggml_backend_event_new(dev));
+                if (e == nullptr) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        ggml_backend_event_t event(uint64_t i) const {
+            return events[i % n_events].get();
+        }
+
+        // false: send() has to wait for an older batch
+        bool has_room() const {
+            return n < done + n_events;
+        }
+
+        void wait(uint64_t i) {
+            GGML_ASSERT(i <= n); // the event of a batch that is not sent yet is still that of an older one
+            if (i > done) {
+                ggml_backend_event_synchronize(event(i));
+                done = i;
+            }
+        }
+
+        // the copies since the last call are a batch
+        void send(ggml_backend_t backend) {
+            const uint64_t i = n + 1;
+            if (i > n_events) {
+                wait(i - n_events);
+            }
+            ggml_backend_event_record(event(i), backend);
+            n = i; // after the record, see is_done
+        }
+
+        // which batches are done now
+        void look() {
+            while (event_done != nullptr && done < n && event_done(event(done + 1))) {
+                done++;
+            }
+        }
+
+        // for the threads of the store
+        bool is_done(uint64_t i) const {
+            const uint64_t last = n;
+            if (i > last) {
+                return false; // not all of it is in the queue
+            }
+            // an event has a new batch only after the old one is done
+            return i <= done || i + n_events <= last || event_done(event(i));
+        }
+    };
+
+    // TIGWELD_LATE_FILL=1: the CPU computes all misses of a small ubatch, those that enter the cache are uploaded on the second stream next to it
+    // while a kernel of the graph waits for the CPU, the device may not start the kernels of the second stream. So the CPU must not wait for the uploads then
+    struct late_fills : batches {
         bool    enabled = false;
         bool    pending = false;          // the device may not have finished the uploads
         int32_t il      = -1;             // the layer of todo
         std::vector<moe_cache_lru::fill> todo;
-        std::atomic<uint64_t> n{ 0 };     // batches of uploads, the threads of a store look at n and done too
-        std::atomic<uint64_t> done{ 0 };  // the device has finished the batches up to this one
         uint64_t waited = 0;              // the stream of the graphs waits for the batches up to this one
         std::vector<std::vector<uint64_t>> batch; // [n_group][n_slots] the batch that wrote the slot
-        ggml_backend_event_ptr events[n_events];  // of the last batches, the older ones are done
     } late;
+
+    // the experts on their way back to a store have their own queue, with copies only: the CPU waits for them if it needs them
+    struct back_copies : batches {
+        static constexpr uint64_t flag = 1ull << 63; // in the numbers for the store
+        ggml_backend_ptr backend;
+        size_t n_new = 0;                 // copies since the last batch
+        std::vector<std::vector<uint64_t>> batch; // [n_group][n_slots] the batch that reads the slot
+    } back;
 
     // the host experts are in a store (see llama_moe_store): the CPU computes all the misses, and those that enter the cache go to the device through stages
     // a thread of the store writes the expert to a stage, a later host sum uploads it like a late fill, until then the CPU computes it
@@ -1433,7 +1506,7 @@ struct llama_moe_cache::impl {
         size_t n_full = 0;              // experts that did not get a stage
         size_t n_late = 0;              // experts whose slot had another expert before the upload
         size_t n_wait = 0;              // experts that the CPU computed because their upload was not there
-        size_t n_back = 0;              // of the batch of uploads that is not sent yet
+        bool may_wait = true;           // for the uploads that were sent before
         size_t bytes  = 0;
         int32_t hold  = 0;              // TIGWELD_STAGES_HOLD=<n>: for tests, the uploads come n calls of stage_upload() later
     } stages;
@@ -1444,7 +1517,6 @@ struct llama_moe_cache::impl {
     struct direct_uploads {
         static constexpr int n_max = 8;
         bool (*to_rows)(ggml_backend_t backend, ggml_type type, int64_t n_rows, int64_t n, int count, const void * const * src, void * const * dst) = nullptr;
-        bool (*event_done)(ggml_backend_event_t event) = nullptr;
         ggml_context_ptr        ctx;
         ggml_backend_buffer_ptr buf;
         ggml_tensor *       mem  = nullptr; // nullptr if off
@@ -1499,6 +1571,9 @@ struct llama_moe_cache::impl {
         // TIGWELD_MOE_SCRATCH_AHEAD=<n>,<share 0.33>: after the uploads for a layer, the thread uploads the experts that will probably have n or more rows in the next one
         float ahead       = 0.0f;               // 0 if off
         float ahead_share = 0.33f;              // of the memory that a layer leaves for the next one
+        // TIGWELD_MOE_SCRATCH_BEGIN=<share>: the first layer has no layer before it, so these uploads start with the graph and get this share of the memory.
+        // The experts of this layer can then take all of the memory, the next layer has no uploads ahead
+        float begin_share = 0.0f;               // 0 if off
         struct {
             int32_t  il       = -1;
             bool     from_end = false;
@@ -1558,13 +1633,16 @@ struct llama_moe_cache::impl {
     // TIGWELD_MOE_SWAP=<n>,<ratio>,<margin>,<n after a larger ubatch>: with a store, the slots follow the text while the CPU computes the misses of small ubatches:
     // next to each of its sums up to n experts of the layer take the slots of experts with a lower CRF, if theirs is more than ratio*CRF + margin
     struct slot_swaps {
-        static constexpr int32_t n_after = 32; // small ubatches after a larger one that look at all experts of a layer, not only at the misses
+        int32_t n_after = 32;                  // TIGWELD_MOE_SWAP_AFTER=<n>: small ubatches after a larger one that look at all experts of a layer, not only at the misses
         int32_t n       = 0;                   // 0 if off
         float   ratio   = 1.3f;
         float   margin  = 1.0f;
         int32_t n_burst = 8;
         int32_t n_queue = 3;                   // TIGWELD_MOE_SWAP_QUEUE=<n>: no more swaps while so many batches of uploads are not done
+        int32_t n_fill  = INT32_MAX;           // TIGWELD_MOE_FILL=<n>: misses of a layer in a small ubatch that get a slot at once while there are empty ones. 0: only the swaps fill them
         std::vector<int32_t> after;            // [n_layer]
+        // TIGWELD_MOE_SLOT_PRICE=<layer>:<price>,...: of a miss, 1 for the other layers. If the device needs more time beside the CPU part of a layer than the CPU, a miss costs less there
+        std::vector<float>   price;            // [n_layer]
         std::vector<float>   decay;            // [moe_cache_lru::n_decay]
         std::vector<std::pair<float, int32_t>> in, out;
         size_t  n_swap  = 0;
@@ -2077,16 +2155,37 @@ struct llama_moe_cache::impl {
             }
         }
 
+        swaps.price.assign(model.layers.size(), 1.0f);
+        if (const char * env = getenv("TIGWELD_MOE_SLOT_PRICE")) {
+            int   il = 0;
+            float v  = 0.0f;
+            int   n  = 0;
+            for (; sscanf(env, "%d:%f%n", &il, &v, &n) == 2; env += n + (env[n] == ',')) {
+                if (il >= 0 && il < (int) swaps.price.size() && v > 0.0f) {
+                    swaps.price[il] = v;
+                }
+            }
+        }
+        for (group & g : groups) {
+            double sum = 0.0;
+            for (int32_t il : g.layers) {
+                sum += swaps.price[il];
+            }
+            g.weight = g.host_bytes*(sum/g.layers.size());
+        }
+
         // TIGWELD_MOE_CACHE_MIN_SLOTS=1: a host group whose share is less than n_expert_used slots gets that many first,
         // the rest of the device budget is split among the other groups, so no host layer is left out of the cache
         const char * env_min_slots = getenv("TIGWELD_MOE_CACHE_MIN_SLOTS");
         const bool min_slots = env_min_slots != nullptr && atoi(env_min_slots) != 0;
         std::vector<double> dev_budget(devices.size(), 0.0);
-        std::vector<size_t> dev_host(devices.size(), 0);
+        std::vector<double> dev_weight(devices.size(), 0.0);
         std::vector<char>   forced(groups.size(), 0);
         for (size_t id = 0; id < devices.size(); ++id) {
             dev_budget[id] = split_sum > 0.0 ? (double) size*devices[id].split/split_sum : 0.0;
-            dev_host[id]   = devices[id].host_bytes;
+        }
+        for (const group & g : groups) {
+            dev_weight[g.id] += g.weight;
         }
         if (min_slots) {
             const std::vector<double> share = dev_budget;
@@ -2097,7 +2196,7 @@ struct llama_moe_cache::impl {
                     forced[ig] = 1;
                     LLAMA_LOG_INFO("%s: MoE cache min slots for %zu layers, %.2f MiB\n", __func__, g.layers.size(), need/1024.0/1024.0);
                     dev_budget[g.id] = std::max(0.0, dev_budget[g.id] - (double) need);
-                    dev_host[g.id]  -= g.host_bytes;
+                    dev_weight[g.id] -= g.weight;
                 }
             }
         }
@@ -2108,7 +2207,7 @@ struct llama_moe_cache::impl {
             group & g = groups[ig];
             const int32_t n_expert  = g.ref[0]->ne[2];
             const size_t  budget    = forced[ig] ? alloc_size(g, n_expert_used) :
-                dev_host[g.id] > 0 ? (size_t) (dev_budget[g.id]*g.host_bytes/dev_host[g.id]) : 0;
+                dev_weight[g.id] > 0.0 ? (size_t) (dev_budget[g.id]*g.weight/dev_weight[g.id]) : 0;
             const int32_t max_slots = g.layers.size()*n_expert;
             // TIGWELD_POOL_MIN_SLOTS=<n>: a pool gets at least n slots, also if that is more than its part of the budget
             if (const char * env = getenv("TIGWELD_POOL_MIN_SLOTS"); env != nullptr && g.stride > 0) {
@@ -2600,11 +2699,7 @@ struct llama_moe_cache::impl {
     }
 
     bool init_late() {
-        late.enabled = true;
-        for (auto & e : late.events) {
-            e.reset(ggml_backend_event_new(ggml_backend_get_device(devices[0].backend)));
-            late.enabled = late.enabled && e != nullptr;
-        }
+        late.enabled = late.init(ggml_backend_get_device(devices[0].backend));
         late.batch.resize(groups.size());
         return late.enabled;
     }
@@ -2629,7 +2724,7 @@ struct llama_moe_cache::impl {
         }
         // TIGWELD_STAGES=<n>: experts on their way to the device
         const char * env = getenv("TIGWELD_STAGES");
-        const int32_t n  = env != nullptr ? std::clamp(atoi(env), 1, 256) : 24;
+        const int32_t n  = env != nullptr ? std::clamp(atoi(env), 2, 256) : 24;
         const size_t page = 4096;
         size = GGML_PAD(size, page);
         ggml_backend_buffer_type_t buft = ggml_backend_dev_host_buffer_type(ggml_backend_get_device(devices[0].backend));
@@ -2655,10 +2750,19 @@ struct llama_moe_cache::impl {
         if (const char * env_back = getenv("TIGWELD_MOE_TAKE_BACK")) {
             take_back = atoi(env_back) != 0;
         }
+        if (const char * env_lent = getenv("TIGWELD_MOE_LENT_ONLY")) {
+            lent.on = atoi(env_lent) != 0 && take_back;
+        }
         if (const char * env_swap = getenv("TIGWELD_MOE_SWAP")) {
             sscanf(env_swap, "%d,%f,%f,%d", &swaps.n, &swaps.ratio, &swaps.margin, &swaps.n_burst);
             if (const char * env_queue = getenv("TIGWELD_MOE_SWAP_QUEUE")) {
                 swaps.n_queue = std::clamp(atoi(env_queue), 1, late.n_events - 2);
+            }
+            if (const char * env_after = getenv("TIGWELD_MOE_SWAP_AFTER")) {
+                swaps.n_after = std::max(0, atoi(env_after));
+            }
+            if (const char * env_fill = getenv("TIGWELD_MOE_FILL"); env_fill != nullptr && swaps.n > 0) {
+                swaps.n_fill = std::max(0, atoi(env_fill));
             }
             swaps.after.assign(layers.size(), 0);
             for (int d = 0; d < moe_cache_lru::n_decay; ++d) {
@@ -2676,6 +2780,7 @@ struct llama_moe_cache::impl {
         // TIGWELD_MOE_CARD_SKIP=<n>: the n most used experts of each layer do not start on the device, the CPU computes them next to it
         const char * env_skip = getenv("TIGWELD_MOE_CARD_SKIP");
         const int32_t n_skip  = env_skip != nullptr ? std::max(0, atoi(env_skip)) : 0;
+        const char * env_uses = getenv("TIGWELD_MOE_PROMPT_USES");
 
         const int64_t t_start = ggml_time_us();
         stages.waiting.resize(groups.size());
@@ -2684,6 +2789,7 @@ struct llama_moe_cache::impl {
             group & g = groups[ig];
             stages.waiting[ig].assign(g.n_slots, 0);
             g.lru.by_rows = true;
+            g.lru.prompt_uses = env_uses != nullptr ? std::max(0, atoi(env_uses)) : 0;
             g.content.assign(g.n_slots, -1);
             g.brief.assign(g.n_slots, 0);
 
@@ -2736,10 +2842,18 @@ struct llama_moe_cache::impl {
         fn.pin            = (decltype(fn.pin))            ggml_backend_reg_get_proc_address(reg, "ggml_backend_pin_memory");
         fn.unpin          = (decltype(fn.unpin))          ggml_backend_reg_get_proc_address(reg, "ggml_backend_unpin_memory");
         direct.to_rows    = (decltype(direct.to_rows))    ggml_backend_reg_get_proc_address(reg, "ggml_backend_moe_down_to_rows");
-        direct.event_done = (decltype(direct.event_done)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_event_done");
-        if (fn.pin == nullptr || fn.unpin == nullptr || direct.to_rows == nullptr || direct.event_done == nullptr) {
+        const auto event_done = (decltype(late.event_done)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_event_done");
+        if (fn.pin == nullptr || fn.unpin == nullptr || direct.to_rows == nullptr || event_done == nullptr) {
             return;
         }
+        back.backend.reset(ggml_backend_dev_init(ggml_backend_get_device(devices[0].backend), "priority"));
+        if (!back.backend || !back.init(ggml_backend_get_device(devices[0].backend))) {
+            return;
+        }
+        ggml_backend_synchronize(back.backend.get()); // makes the queue
+        back.batch.resize(groups.size());
+        late.event_done = event_done;
+        back.event_done = event_done;
         for (const group & g : groups) {
             for (int32_t il : g.layers) {
                 const ggml_tensor * w = layers[il].experts[1];
@@ -2757,7 +2871,10 @@ struct llama_moe_cache::impl {
             return;
         }
         direct.mem    = mem;
-        fn.batch_done = [](void * data, uint64_t batch) { return ((const impl *) data)->late_is_done(batch); };
+        fn.batch_done = [](void * data, uint64_t batch) {
+            const impl & self = *(const impl *) data;
+            return batch & back_copies::flag ? self.back.is_done(batch & ~back_copies::flag) : self.late.is_done(batch);
+        };
         fn.data       = this;
         s->set_device(fn);
     }
@@ -2840,6 +2957,9 @@ struct llama_moe_cache::impl {
         if (const char * env_ahead = getenv("TIGWELD_MOE_SCRATCH_AHEAD"); env_ahead != nullptr && direct.mem != nullptr) {
             sscanf(env_ahead, "%f,%f", &sc.ahead, &sc.ahead_share);
         }
+        if (const char * env_begin = getenv("TIGWELD_MOE_SCRATCH_BEGIN"); env_begin != nullptr && sc.ahead > 0.0f) {
+            sc.begin_share = std::min(1.0f, std::max(0.0f, (float) atof(env_begin)));
+        }
 
         if (const char * env_first = getenv("TIGWELD_MOE_SCRATCH_FIRST"); env_first != nullptr && atoi(env_first) != 0 && direct.mem != nullptr) {
             ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(devices[0].backend));
@@ -2864,11 +2984,11 @@ struct llama_moe_cache::impl {
         // the pools share the memory for the small ubatches
         double weight = 0.0;
         for (const group & g : groups) {
-            weight += g.host_bytes;
+            weight += g.weight;
         }
         size_t offs = 0;
         for (size_t ig = 0; ig < groups.size() && el.level >= 2; ++ig) {
-            const size_t end = ig + 1 == groups.size() ? size : offs + (size_t) (size*(groups[ig].host_bytes/weight));
+            const size_t end = ig + 1 == groups.size() ? size : offs + (size_t) (size*(groups[ig].weight/weight));
             region r = { &scratch, nullptr, base + offs, end - offs, 1, end - offs };
             r.pool = (int32_t) ig;
             el.regions.push_back(r);
@@ -2895,7 +3015,7 @@ struct llama_moe_cache::impl {
                     return;
                 }
             }
-            const int32_t ig = layers[sc.il].ig;
+            const int32_t ig = sc.il < 0 ? -1 : layers[sc.il].ig;
             const size_t max_slow = std::max<size_t>(1, stages.all.size()*2/3); // an expert that is not in memory needs its stage for a longer time
             size_t next[2] = {};
             while (sc.n_left > 0) {
@@ -2959,7 +3079,7 @@ struct llama_moe_cache::impl {
         while (true) {
             const size_t n_sent = nx.sent.size();
             stage_upload();
-            late_look();
+            late.look();
             stages_came_back();
             const bool stop = sc.stop.load(std::memory_order_relaxed);
             if (!stop && late.n - late.done < n_queue) {
@@ -3050,6 +3170,7 @@ struct llama_moe_cache::impl {
         scratch_stop();
         GGML_ASSERT(sc.first.n_waits == sc.first.n_asked && "the device did not wait for its experts, TIGWELD_MOE_SCRATCH_FIRST needs TIGWELD_MOE_RELU=3");
         scratch_check();
+        const bool begun = sc.il_last < 0 && nx.il == il; // see scratch_begin
         if (sc.il_last >= 0) {
             sc.layers[sc.il_last].next = il;
         }
@@ -3092,7 +3213,8 @@ struct llama_moe_cache::impl {
             sc.n_used += n_there;
         }
         const int32_t il_next = sc.ahead > 0.0f ? sc.layers[il].next : -1;
-        const int32_t n_pos   = il_next < 0 ? sc.layers[il].n_pos : std::min(sc.layers[il].n_pos, (int32_t) (sc.size*(1.0f - sc.ahead_share)/groups[l.ig].stride));
+        const float   share   = il_next < 0 || begun ? 1.0f : 1.0f - sc.ahead_share;
+        const int32_t n_pos   = std::min(sc.layers[il].n_pos, (int32_t) (sc.size*share/groups[l.ig].stride));
         const size_t  n_max   = std::max(0, n_pos - n_place);
         std::stable_sort(cpu.begin(), cpu.end(), [&](const auto & a, const auto & b) { return t_miss(a.expert) < t_miss(b.expert); });
 
@@ -3135,26 +3257,57 @@ struct llama_moe_cache::impl {
         stats_large.misses += n_best + n_there;
         stats_large.bytes  += (n_best + (nx.il == il ? nx.sent.size() : 0))*size;
 
-        nx.il = il_next;
-        nx.from_end = !sc.from_end;
+        const bool from_end = !sc.from_end;
+        scratch_next(il_next, n_tokens, from_end, il_next < 0 ? 0 : scratch_room(il_next, scratch_bytes(il, n_place + (int32_t) n_best, sc.from_end), from_end));
+    }
+
+    // the experts of layer il that will probably have the most rows are uploaded before its turn, at most n of them
+    void scratch_next(int32_t il, int64_t n_tokens, bool from_end, size_t n) {
+        auto & nx = scratch.next;
+        nx.il = il;
+        nx.from_end = from_end;
         nx.experts.clear();
         nx.sent.clear();
-        if (il_next >= 0) {
-            const auto & l_next = layers[il_next];
-            const int32_t n_slots = groups[l_next.ig].n_slots;
-            const std::vector<uint8_t> here_next = store->in_memory(il_next);
-            const std::vector<float>   rates     = store->rates(il_next);
-            for (int32_t e = 0; e < (int32_t) rates.size(); ++e) {
-                if (here_next[e] && l_next.slots[e] >= n_slots && rates[e]*n_tokens >= sc.ahead) {
-                    nx.experts.push_back(e);
-                }
-            }
-            std::sort(nx.experts.begin(), nx.experts.end(), [&](int32_t a, int32_t b) { return rates[a] > rates[b]; });
-            const size_t room = scratch_room(il_next, scratch_bytes(il, n_place + (int32_t) n_best, sc.from_end), nx.from_end);
-            if (nx.experts.size() > room) {
-                nx.experts.resize(room);
+        if (il < 0) {
+            return;
+        }
+        const layer & l = layers[il];
+        const int32_t n_slots = groups[l.ig].n_slots;
+        const std::vector<uint8_t> here  = store->in_memory(il);
+        const std::vector<float>   rates = store->rates(il);
+        for (int32_t e = 0; e < (int32_t) rates.size(); ++e) {
+            if (here[e] && l.slots[e] >= n_slots && rates[e]*n_tokens >= scratch.ahead) {
+                nx.experts.push_back(e);
             }
         }
+        std::sort(nx.experts.begin(), nx.experts.end(), [&](int32_t a, int32_t b) { return rates[a] > rates[b]; });
+        if (nx.experts.size() > n) {
+            nx.experts.resize(n);
+        }
+    }
+
+    // before a larger ubatch of the model starts: the uploads for its first layer
+    void scratch_begin(int64_t n_tokens) {
+        auto & sc = scratch;
+        if (sc.begin_share <= 0.0f || !scratch_used(n_tokens)) {
+            return;
+        }
+        int32_t il = 0;
+        while (il < (int32_t) layers.size() && sc.layers[il].map == nullptr) {
+            ++il;
+        }
+        if (il == (int32_t) layers.size()) {
+            return;
+        }
+        scratch_stop();
+        ggml_backend_synchronize(devices[0].backend); // the ubatch before can still read the memory
+        scratch_check();
+        sc.experts.clear();
+        sc.pos.clear();
+        sc.todo[0].clear();
+        sc.todo[1].clear();
+        scratch_next(il, n_tokens, false, (size_t) (sc.layers[il].n_pos*sc.begin_share));
+        scratch_start();
     }
 
     void scratch_start() {
@@ -3260,13 +3413,28 @@ struct llama_moe_cache::impl {
         }
     }
 
+    // the slot has all of its expert, nothing on its way to the device
+    bool slot_written(int32_t ig, int32_t slot) const {
+        const auto & batch = late.batch[ig];
+        return slot >= (int32_t) batch.size() || batch[slot] <= late.done;
+    }
+
+    // the store has the old expert of the slot, or does not want it
+    bool slot_read(int32_t ig, int32_t slot) const {
+        return back.batch.empty() || slot >= (int32_t) back.batch[ig].size() || back.batch[ig][slot] <= back.done;
+    }
+
     // the slot gets another expert: the store takes the old one back from the device if it does not have it
+    // the upload of the new one has to wait for slot_read()
     void slot_back(int32_t ig, int32_t slot) {
         group & g = groups[ig];
         if (g.content[slot] < 0) {
             return;
         }
-        const int32_t i = take_back ? stage_get() : -1;
+        if (stages.may_wait && !slot_written(ig, slot) && late.batch[ig][slot] <= late.n) {
+            late.wait(late.batch[ig][slot]);
+        }
+        const int32_t i = take_back && back.backend && (stages.may_wait || back.has_room()) && slot_written(ig, slot) ? stage_get() : -1;
         if (i < 0) {
             slot_lost(g, slot);
             return;
@@ -3281,13 +3449,108 @@ struct llama_moe_cache::impl {
         }
         const layer & l = layers[il];
         const size_t offs = g.pos[slot]*g.stride;
-        ggml_backend_tensor_get_async(ahead.backend.get(), l.cached[0], const_cast<void *>(c.up),   offs, l.experts[0]->nb[2]);
-        ggml_backend_tensor_get_async(ahead.backend.get(), l.cached[1], const_cast<void *>(c.down), offs, l.experts[1]->nb[2]);
-        store->arrives(il, e, c, late.n + 1);
+        ggml_backend_tensor_get_async(back.backend.get(), l.cached[0], const_cast<void *>(c.up),   offs, l.experts[0]->nb[2]);
+        ggml_backend_tensor_get_async(back.backend.get(), l.cached[1], const_cast<void *>(c.down), offs, l.experts[1]->nb[2]);
+        store->arrives(il, e, c, back_copies::flag | (back.n + 1));
+        auto & batch = back.batch[ig];
+        batch.resize(g.n_slots, 0);
+        batch[slot] = back.n + 1;
+        back.n_new++;
         stages.back.push_back(i);
-        stages.n_back++;
+    }
+
+    void back_send() {
+        if (back.n_new > 0) {
+            back.n_new = 0;
+            back.send(back.backend.get());
+        }
+    }
+
+    void back_finish() {
+        back_send();
+        back.wait(back.n);
     }
     bool take_back = true; // TIGWELD_MOE_TAKE_BACK=0: the store reads the experts that lose their slot from the model file
+
+    // TIGWELD_MOE_LENT_ONLY=1: an expert in memory that goes back to its owner with each larger ubatch is only on the device, like in the other slots
+    // the store takes these experts back before the owner gets the memory, or before that when there is nothing to do, see idle()
+    struct saved_slot {
+        int32_t ig;
+        int32_t slot;
+        int32_t key;
+    };
+    struct {
+        bool    on     = false;
+        bool    there  = true;         // false: the memory has other data already
+        std::vector<saved_slot> saved; // the store took them back in idle(), the slots have them too
+        size_t  n_save = 0;
+        size_t  n_lost = 0;
+        int64_t t_save = 0;
+        int64_t t_idle = 0;
+    } lent;
+
+    // the expert of the slot goes back to the store. slot_save_end() has to follow before the memory gets other data
+    void slot_save(int32_t ig, int32_t slot) {
+        for (;;) {
+            if (stages.free.empty()) {
+                back_send();
+            }
+            const int32_t i = stage_get();
+            if (i >= 0) {
+                stages.free.push_back(i);
+                break;
+            }
+            stage_upload();
+            std::this_thread::yield();
+        }
+        slot_back(ig, slot);
+        lent.n_save++;
+    }
+
+    void slot_save_end() {
+        back_finish();
+        ggml_backend_synchronize(ahead.backend.get());
+    }
+
+    // no request is there. The next larger ubatch does not have to wait for these copies then
+    void idle() {
+        if (store == nullptr) {
+            return;
+        }
+        const int64_t t_start = ggml_time_us();
+        ahead_finish();
+        stage_finish(); // the store cannot give back the memory of an expert that waits for its slot
+        if (!lent.on || !el.placed) {
+            return;
+        }
+        bool any = false;
+        for (size_t ig = 0; ig < groups.size(); ++ig) {
+            group & g = groups[ig];
+            for (int32_t s = 0; s < (g.n_slots > 0 ? g.n_slots : 0); ++s) {
+                if (g.brief[s] != 0 && g.lru.list_of[s] >= 0 && g.content[s] >= 0) {
+                    lent.saved.push_back({ (int32_t) ig, s, g.content[s] });
+                    slot_save((int32_t) ig, s);
+                    any = true;
+                }
+            }
+        }
+        if (any) {
+            slot_save_end();
+            lent.t_idle += ggml_time_us() - t_start;
+        }
+    }
+
+    // the answer goes on without a larger ubatch: the copies in RAM can leave again
+    void idle_end() {
+        for (const auto & x : lent.saved) {
+            group & g = groups[x.ig];
+            if (g.lru.list_of[x.slot] >= 0 && g.lru.key_of[x.slot] == x.key && g.content[x.slot] < 0) {
+                g.content[x.slot] = x.key;
+                store->on_device(g.lru.key_layer(x.key), g.lru.key_expert(x.key), true);
+            }
+        }
+        lent.saved.clear();
+    }
 
     // the stages that neither the uploads nor the store need any more
     void stages_came_back() {
@@ -3310,10 +3573,8 @@ struct llama_moe_cache::impl {
     // a stage that nobody uses, -1 if there is none
     int32_t stage_get() {
         stages_came_back();
-        if (stages.free.empty() && !stages.sent.empty()) {
-            const uint64_t batch = stages.all[stages.sent.front()].batch;
-            ggml_backend_event_synchronize(late.events[batch % late.n_events].get());
-            late.done = std::max(late.done.load(), batch);
+        if (stages.free.empty() && !stages.sent.empty() && stages.may_wait && stages.all[stages.sent.front()].batch <= late.n) {
+            late.wait(stages.all[stages.sent.front()].batch);
             stages_came_back();
         }
         if (stages.free.empty()) {
@@ -3338,14 +3599,20 @@ struct llama_moe_cache::impl {
         x.pos  = -1;
         x.ahead = -1;
         x.hold = stages.hold;
-        x.c.stays = !groups[ig].brief[slot];
+        x.c.stays = !groups[ig].brief[slot] || lent.on;
         store->copy(lru.key_layer(x.key), lru.key_expert(x.key), x.c);
         stages.filling.push_back(i);
         return true;
     }
 
-    // uploads the experts that the store has written to their stages or has ready in its memory
+    // uploads the experts that the store has written to their stages or has ready in its memory. The others wait for the next call
     void stage_upload() {
+        back_send();
+        back.look();
+        late.look();
+        if (!stages.may_wait && !late.has_room()) {
+            return;
+        }
         size_t n = 0;
         for (size_t k = 0; k < stages.filling.size(); ) {
             const int32_t i = stages.filling[k];
@@ -3354,24 +3621,29 @@ struct llama_moe_cache::impl {
                 k++;
                 continue;
             }
-            stages.filling.erase(stages.filling.begin() + k);
             group & g = groups[x.ig];
+            const bool to_scratch = x.pos >= 0;
+            const bool to_slot    = !to_scratch && x.slot >= 0 && g.lru.key_of[x.slot] == x.key;
+            if (to_slot) {
+                slot_back(x.ig, x.slot);
+                if (!slot_read(x.ig, x.slot)) {
+                    k++;
+                    continue;
+                }
+            }
+            stages.filling.erase(stages.filling.begin() + k);
             if (x.slot >= 0) {
                 stages.waiting[x.ig][x.slot]--;
             }
-            const bool to_scratch = x.pos >= 0;
             const int32_t il = g.lru.key_layer(x.key);
             const int32_t e  = g.lru.key_expert(x.key);
-            if (!to_scratch && (x.slot < 0 || g.lru.key_of[x.slot] != x.key)) {
+            if (!to_scratch && !to_slot) {
                 if (x.c.held) {
                     store->release(il, e, 0);
                 }
                 stages.n_late++;
                 stages.free.push_back(i);
                 continue;
-            }
-            if (!to_scratch) {
-                slot_back(x.ig, x.slot);
             }
             const layer & l = layers[il];
             ggml_tensor * const * dst = to_scratch ? scratch.layers[il].experts : l.cached.data();
@@ -3399,15 +3671,15 @@ struct llama_moe_cache::impl {
             auto & batch = late.batch[x.ig];
             batch.resize(g.n_slots, 0);
             batch[x.slot] = late.n + 1;
-            if (!g.brief[x.slot]) {
+            if (!g.brief[x.slot] || lent.on) {
                 g.content[x.slot] = x.key;
                 store->on_device(il, e, true);
             }
         }
-        if (n + stages.n_back > 0) {
+        back_send();
+        if (n > 0) {
             direct_flush();
             stages.n_sent += n;
-            stages.n_back  = 0;
             late_sent();
         }
     }
@@ -3813,6 +4085,7 @@ struct llama_moe_cache::impl {
             late.done      = late.n.load();
             stream.pending = false;
         }
+        back_finish();
         ahead.il = -1;
         early.pending = false;
     }
@@ -3857,6 +4130,7 @@ struct llama_moe_cache::impl {
             return; // its thread also uploads the experts that are on their way to slots
         }
         if (store != nullptr) {
+            stages.may_wait = late.event_done == nullptr;
             for (const auto & f : late.todo) {
                 const int32_t ig = layers[late.il].ig;
                 slot_back(ig, f.slot);
@@ -3869,6 +4143,7 @@ struct llama_moe_cache::impl {
             }
             late.todo.clear();
             stage_upload();
+            stages.may_wait = true;
             return;
         }
         if (late.todo.empty()) {
@@ -3891,32 +4166,8 @@ struct llama_moe_cache::impl {
 
     // the uploads since the last call are a batch
     void late_sent() {
-        const uint64_t n = late.n + 1;
-        ggml_backend_event_t event = late.events[n % late.n_events].get();
-        if (n > (uint64_t) late.n_events) {
-            ggml_backend_event_synchronize(event);
-            late.done = std::max(late.done.load(), n - late.n_events);
-        }
-        ggml_backend_event_record(event, ahead.backend.get());
-        late.n = n; // after the record, see late_is_done
+        late.send(ahead.backend.get());
         late.pending = true;
-    }
-
-    // which batches are done now
-    void late_look() {
-        while (late.done < late.n && direct.event_done(late.events[(late.done + 1) % late.n_events].get())) {
-            late.done++;
-        }
-    }
-
-    // for the threads of the store
-    bool late_is_done(uint64_t batch) const {
-        const uint64_t n = late.n;
-        if (batch > n) {
-            return false; // not all of it is in the queue
-        }
-        // an event has a new batch only after the old one is done
-        return batch <= late.done || batch + late.n_events <= n || direct.event_done(late.events[batch % late.n_events].get());
     }
 
     // the graph waits for the uploads to the slots that it reads or that fills write
@@ -4041,7 +4292,7 @@ struct llama_moe_cache::impl {
 
         double weight = 0.0;
         for (const group & g : groups) {
-            weight += g.host_bytes;
+            weight += g.weight;
         }
         std::vector<double> bytes(groups.size(), 0.0);
 
@@ -4062,7 +4313,7 @@ struct llama_moe_cache::impl {
             size_t offs = 0;
             const auto split = [&](size_t from, size_t to) {
                 for (size_t ig = 0; ig < groups.size(); ++ig) {
-                    const size_t end = ig + 1 == groups.size() ? to : offs + (ig == 0 ? from - offs : 0) + (size_t) ((to - from)*(groups[ig].host_bytes/weight));
+                    const size_t end = ig + 1 == groups.size() ? to : offs + (ig == 0 ? from - offs : 0) + (size_t) ((to - from)*(groups[ig].weight/weight));
                     el.compute.push_back({ nullptr, nullptr, (uint8_t *) el.buf.base + offs, end - offs, 1, end - offs });
                     offs = end;
                 }
@@ -4083,7 +4334,7 @@ struct llama_moe_cache::impl {
         auto least = [&]() {
             size_t ib = groups.size();
             for (size_t ig = 0; ig < groups.size(); ++ig) {
-                if (groups[ig].n_fixed > 0 && (ib == groups.size() || bytes[ig]/groups[ig].host_bytes < bytes[ib]/groups[ib].host_bytes)) {
+                if (groups[ig].n_fixed > 0 && (ib == groups.size() || bytes[ig]/groups[ig].weight < bytes[ib]/groups[ib].weight)) {
                     ib = ig;
                 }
             }
@@ -4382,6 +4633,20 @@ struct llama_moe_cache::impl {
         }
         if (r.n > 0) {
             group & g = groups[r.ig];
+            if (mark > old && lent.on && lent.there) {
+                const int64_t t_start = ggml_time_us();
+                bool any = false;
+                for (int32_t s = r.first; s < r.first + r.n && g.base + g.pos[s]*g.stride < r.base + mark; ++s) {
+                    if (g.lru.list_of[s] >= 0 && g.content[s] >= 0) {
+                        slot_save(r.ig, s);
+                        any = true;
+                    }
+                }
+                if (any) {
+                    slot_save_end();
+                    lent.t_save += ggml_time_us() - t_start;
+                }
+            }
             // the slots in use are the last ones
             for (int32_t s = r.first + r.n - 1; s >= r.first; --s) {
                 const bool above = g.base + g.pos[s]*g.stride >= r.base + mark;
@@ -4391,6 +4656,7 @@ struct llama_moe_cache::impl {
                 } else if (!above && in_use) {
                     el.n_drop += g.lru.drop(s);
                     if (store != nullptr) {
+                        lent.n_lost += g.content[s] >= 0;
                         slot_lost(g, s);
                     }
                 } else if (!above && !in_use) {
@@ -4408,12 +4674,12 @@ struct llama_moe_cache::impl {
         }
     }
 
-    void elastic_add(const void * owner, ggml_tensor * t, size_t fixed, size_t row) {
+    void elastic_add(const void * owner, ggml_tensor * t, size_t fixed, size_t row, size_t size) {
         if (el.level < 3 || t == nullptr || t->data == nullptr || ggml_backend_buffer_get_type(t->buffer) != devices[0].buft) {
             return;
         }
-        GGML_ASSERT(ggml_is_contiguous(t));
-        el.regions.push_back({ owner, t, (uint8_t *) t->data, ggml_nbytes(t), row, ggml_nbytes(t) });
+        GGML_ASSERT(ggml_is_contiguous(t) && fixed <= size && size <= ggml_nbytes(t));
+        el.regions.push_back({ owner, t, (uint8_t *) t->data, size, row, size });
         el.regions.back().fixed = fixed;
         el.placed = false;
     }
@@ -4424,7 +4690,9 @@ struct llama_moe_cache::impl {
         for (region & r : el.regions) {
             if (r.owner == owner) {
                 r.tensor = nullptr; // nobody reads the rows again
+                lent.there = false;
                 elastic_mark(r, r.size);
+                lent.there = true;
             }
         }
         const size_t n = el.regions.size();
@@ -4439,6 +4707,7 @@ struct llama_moe_cache::impl {
             if (r.owner != owner) {
                 continue;
             }
+            r.rows = n_rows;
             const size_t mark = std::min(r.size, r.fixed + n_rows*r.row);
             // rows come and go in small steps, so a lower mark waits until it is worth it
             if (mark == r.mark || (mark < r.mark && (!shrink || r.mark - mark < 1024*r.row))) {
@@ -4458,7 +4727,7 @@ struct llama_moe_cache::impl {
         size_t n_cells = 1;
         for (const region & r : el.regions) {
             if (r.tensor != nullptr) {
-                n_cells = std::max(n_cells, std::min((size_t) r.tensor->ne[1], (r.mark - std::min(r.mark, r.fixed))/r.row));
+                n_cells = std::max(n_cells, std::min((size_t) r.tensor->ne[1], r.rows));
             }
         }
         const uint64_t work = (uint64_t) n_tokens*n_cells;
@@ -4478,15 +4747,20 @@ struct llama_moe_cache::impl {
         if (el.level < 2) {
             return;
         }
+        if (small && !lent.saved.empty()) {
+            idle_end();
+        }
         if (scratch.size > 0) {
             elastic_use(&scratch, scratch_used(n_tokens) ? UINT32_MAX : 0, true);
         }
         // the buffer may go away, or it is a new one without the experts
         if (range == nullptr || range->gen != el.buf.gen) {
             ggml_backend_synchronize(devices[0].backend);
+            lent.there = false;
             for (region & r : el.compute) {
                 elastic_mark(r, r.size);
             }
+            lent.there = true;
         }
         if (range == nullptr) {
             spare_release(); // the next buffer can be larger
@@ -4509,6 +4783,9 @@ struct llama_moe_cache::impl {
         }
         if (!el.placed) {
             elastic_place();
+        }
+        if (!small) {
+            lent.saved.clear();
         }
         // the temporary memory of the ops can grow, and other programs need some too
         const bool grows = !small && spare.size > 0 && spare_grows(n_tokens, draft);
@@ -5836,7 +6113,17 @@ struct llama_moe_cache::impl {
 
         // part of the misses is computed on the CPU once the cache is full, the carry keeps the share right on average
         const uint32_t share_q = has_cpu && g.lru.n_filled == g.lru.n_active ? cpu_share_q : 0;
-        const size_t   n_max   = store != nullptr && has_cpu ? stages.free.size() + stages.sent.size() : SIZE_MAX;
+        size_t n_max = SIZE_MAX;
+        if (store != nullptr && has_cpu) {
+            size_t n = stages.free.size() + stages.sent.size();
+            if (late.event_done != nullptr && k.n_tokens <= max_ahead) {
+                // late_upload() does not wait for the device, and an expert can need a stage on each way
+                late.look();
+                stages_came_back();
+                n = late.has_room() ? stages.free.size()/2 : 0;
+            }
+            n_max = std::min(n, (size_t) swaps.n_fill);
+        }
         auto n_cpu = [&](size_t n_miss) {
             const uint64_t acc = (uint64_t) n_miss*share_q + l.cpu_acc;
             l.cpu_acc = acc & 0xffff;
@@ -5891,9 +6178,7 @@ struct llama_moe_cache::impl {
         }
         const bool burst = sw.after[il] > 0;
         sw.after[il] -= burst;
-        if (direct.event_done != nullptr) {
-            late_look();
-        }
+        late.look();
         if (late.n - late.done >= (uint64_t) sw.n_queue) {
             return;
         }
@@ -5907,7 +6192,7 @@ struct llama_moe_cache::impl {
         const int32_t pil    = l.phys_il >= 0 ? l.phys_il : il;
         const auto value = [&](int32_t key) {
             const int64_t d = lru.clock[lru.key_layer(key)] - lru.last_use[key];
-            return d < lru.n_decay ? lru.crf[key]*sw.decay[d] : 0.0f;
+            return d < lru.n_decay ? lru.crf[key]*sw.decay[d]*sw.price[lru.key_layer(key)] : 0.0f;
         };
 
         sw.in.clear();
@@ -5938,7 +6223,7 @@ struct llama_moe_cache::impl {
         sw.out.clear();
         for (int32_t s = 0; s < g.n_slots; ++s) {
             const int32_t key = lru.key_of[s];
-            if (lru.list_of[s] < 0 || stage_waits(l.ig, s) || lru.is_selected(pil, key)) {
+            if (lru.list_of[s] < 0 || stage_waits(l.ig, s) || !slot_written(l.ig, s) || lru.is_selected(pil, key)) {
                 continue;
             }
             const float v = key < 0 ? -1.0f - (g.rank.empty() ? 0.0f : g.rank[s]) : value(key);
@@ -6052,6 +6337,7 @@ struct llama_moe_cache::impl {
                 return true;
             case GGML_BACKEND_SCHED_RECORD_START:
                 early.pending = false;
+                scratch_stop(); // see copy()
                 if (!late.todo.empty()) {
                     ahead_finish(); // of a graph that failed
                 }
@@ -6060,8 +6346,8 @@ struct llama_moe_cache::impl {
                 GGML_ASSERT(ggml_backend_get_device(backend) == ggml_backend_get_device(devices[g.id].backend));
                 GGML_ASSERT(!is_borrowed(l.ig) || devices[g.id].borrow.buf != nullptr);
                 g.dev.host_newer = true;
-                if (store != nullptr && direct.event_done != nullptr) {
-                    late_look();
+                if (store != nullptr && late.event_done != nullptr) {
+                    late.look();
                     write_slot_map(l, g, true);
                 } else {
                     late_wait_host(l);
@@ -6172,12 +6458,15 @@ struct llama_moe_cache::impl {
             verify(g);
         }
 
-        const bool in_store = store != nullptr && has_cpu && l.host_sum;
+        const bool in_store   = store != nullptr && has_cpu && l.host_sum;
+        const bool to_scratch = in_store && scratch_used(n_tokens);
+        if (!to_scratch) {
+            scratch_stop(); // the uploads for the next larger ubatch can go on after the graph of the last one
+        }
         if (store != nullptr && !in_store) {
             stage_finish();
         }
         const size_t n_hit = plan_selected(k, has_cpu);
-        const bool to_scratch = in_store && scratch_used(n_tokens);
         if (to_scratch) {
             scratch_plan(il, n_tokens);
         }
@@ -6700,6 +6989,10 @@ struct llama_moe_cache::impl {
 
     void log_stats() const {
         if (el.n_place > 0) {
+            if (lent.n_save > 0) {
+                LLAMA_LOG_INFO("llama_moe_cache: elastic: the store took %zu experts back from lent memory, %.0f ms before larger ubatches and %.0f ms without a request, %zu experts were lost\n",
+                    lent.n_save, lent.t_save/1000.0, lent.t_idle/1000.0, lent.n_lost);
+            }
             if (spare.n_take > 0) {
                 LLAMA_LOG_INFO("llama_moe_cache: elastic: took free memory %d times, %.0f MiB each, gave it back %d times, asked %lld times for its size, %.0f us each\n",
                     spare.n_take, spare.chunk/1024.0/1024.0, spare.n_back, (long long) spare.n_look, (double) spare.t_look/spare.n_look);
@@ -7075,6 +7368,10 @@ bool llama_moe_cache::scratch_done(bool ok) {
     return pimpl->scratch_done(ok);
 }
 
+void llama_moe_cache::scratch_begin(uint32_t n_tokens) {
+    pimpl->scratch_begin(n_tokens);
+}
+
 ggml_tensor * llama_moe_cache::get_scratch(const ggml_tensor * w, int32_t il) const {
     const auto & l = pimpl->layers[il];
     for (size_t ip = 0; ip < l.experts.size(); ++ip) {
@@ -7239,8 +7536,8 @@ uint32_t llama_moe_cache::elastic_mid_plan() const {
     return pimpl->el.level >= 2 ? pimpl->el.mid_plan : 0;
 }
 
-void llama_moe_cache::elastic_add(const void * owner, ggml_tensor * t, size_t fixed, size_t row) {
-    pimpl->elastic_add(owner, t, fixed, row);
+void llama_moe_cache::elastic_add(const void * owner, ggml_tensor * t, size_t fixed, size_t row, size_t size) {
+    pimpl->elastic_add(owner, t, fixed, row, size);
 }
 
 void llama_moe_cache::elastic_remove(const void * owner) {
@@ -7249,6 +7546,15 @@ void llama_moe_cache::elastic_remove(const void * owner) {
 
 bool llama_moe_cache::spare_active() const {
     return pimpl->spare_active();
+}
+
+void llama_moe_cache::finish_uploads() {
+    pimpl->ahead_finish();
+    pimpl->stage_finish();
+}
+
+void llama_moe_cache::idle() {
+    pimpl->idle();
 }
 
 void llama_moe_cache::spare_release() {

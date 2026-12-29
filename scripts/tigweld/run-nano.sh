@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Mistral 5 Nano (NemoChonk-Nano 95B A7B) with 400K tokens of context on an RTX 2070 (8 GB), a Ryzen 9 3900X, 32 GB of RAM and an NVMe SSD
+# Mistral 5 Nano (NemoChonk-Nano 95B A7B) with 1M tokens of context on an RTX 2070 (8 GB), a Ryzen 9 3900X, 32 GB of RAM and an NVMe SSD
 # The sizes in MiB fit this card and these files only. What each switch does: docs/tigweld/switches.md
 #
 #   MODELS=<folder with the gguf files> [BIN=<folder of llama-server>] [FILES=<folder with the side files>] ./run-nano.sh [more arguments for llama-server]
-#   CTX=131072 or CTX=262144 for a shorter context, POOL=<MiB of RAM for experts>, KEEP=<MiB of RAM that stay free for other programs>
+#   CTX=131072, CTX=262144 or CTX=409600 for a shorter context, POOL=<MiB of RAM for experts>, KEEP=<MiB of RAM that stay free for other programs>
 #   CHATS=<folder> keeps chats on the SSD, IMAGES=0 without the image encoder, TEMPLATE=<file> for another chat template
 #
 # side files, see scripts/tigweld/README.md. Without one of them the switches that need it stay off:
@@ -23,26 +23,35 @@ MMPROJ="${MMPROJ:-$MODELS/mmproj-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf}"
 export LD_LIBRARY_PATH="$BIN${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
 # tokens per batch and MiB on the card for the experts of a batch
-CTX="${CTX:-409600}"
+CTX="${CTX:-1048576}"
 case "$CTX" in
   131072) UB="${UB:-4096}" SCRATCH="${SCRATCH:-860}" ;;
   262144) UB="${UB:-2048}" SCRATCH="${SCRATCH:-780}" ;;
-  409600) UB="${UB:-4096}" SCRATCH="${SCRATCH:-650}" ;;
-  *) echo "CTX has to be 131072, 262144 or 409600" >&2; exit 1 ;;
+  409600 | 1048576) UB="${UB:-4096}" SCRATCH="${SCRATCH:-650}" ;;
+  *) echo "CTX has to be 131072, 262144, 409600 or 1048576" >&2; exit 1 ;;
 esac
 model=(-m "$MODEL") args=()
 
+# chat memory: the card has room for a chat of 400K tokens. In a longer chat the newer keys and values are in RAM and the card reads them there, 3.7 GiB in a chat of 1M tokens
+export TIGWELD_KV_DEVICE_CELLS="${CELLS:-400640}"
+
 # experts: the most used ones are on the card, the next ones in pinned RAM, the rest is read from the SSD. The RAM part gives memory back when other programs need it
-export TIGWELD_MOE_STORE_MIB="${POOL:-22016}" TIGWELD_MOE_STORE_KEEP_MIB="${KEEP:-2048}" TIGWELD_MOE_STORE_AHEAD=2 TIGWELD_MOE_STORE_HALF_LIVES=64,8192
+export TIGWELD_MOE_STORE_MIB="${POOL:-22016}" TIGWELD_MOE_STORE_KEEP_MIB="${KEEP:-2048}" TIGWELD_MOE_STORE_AHEAD=2 TIGWELD_MOE_STORE_HALF_LIVES=64,8192,1024
 export TIGWELD_MOE_STORE_HEAT="${HEAT:-$FILES/nano.heat}"
+# RAM: the last large batch of a prompt spares the experts that the answer will probably need, then the 600 most used ones that are missing come back. Experts that are on the card too leave the RAM first
+export TIGWELD_MOE_STORE_TWICE=0 TIGWELD_MOE_STORE_LAST=1 TIGWELD_MOE_STORE_REFILL=600 TIGWELD_MOE_STORE_MOVE=1 TIGWELD_MOE_STORE_CHUNK_MIB=128 TIGWELD_MOE_LENT_ONLY=1
 
 # prompts: experts go to scratch memory on the card, and the card does not wait for the CPU. The recurrent layers work in parts of 512 tokens, so 4096 tokens fit in a batch
 export TIGWELD_MID_BATCH="$UB" TIGWELD_MOE_SCRATCH_MIB="$SCRATCH" TIGWELD_MOE_SCRATCH_AHEAD=8 TIGWELD_MOE_SCRATCH_FIRST=1 TIGWELD_POOL_MIN_SLOTS=10
-export TIGWELD_NEMO_PART=512 TIGWELD_NO_MEMORY=60
+export TIGWELD_NEMO_PART=512 TIGWELD_NO_MEMORY=60 TIGWELD_INPUT_PATHS=1 TIGWELD_MOE_SCRATCH_BEGIN=0.67
+# the weights of the large matrices are unpacked once for each batch, and the attention has kernels of its own
+export TIGWELD_PP=3592
 
 # answers: idle card memory holds experts. 300 MiB stay free for the desktop, and all of it goes back after 30 s without a request
 export TIGWELD_MOE_CACHE_ELASTIC=3 TIGWELD_MOE_CACHE_REST=1 TIGWELD_LEND_ALL=1 TIGWELD_ONE_RANGE=1 TIGWELD_SMALL_POOL=1 TIGWELD_MOE_SWAP=1,1.3,1.0,8
 export TIGWELD_SPARE_MIB=3000 TIGWELD_SPARE_KEEP_MIB=300 TIGWELD_SPARE_IDLE_S=30
+# behind a prompt the card keeps the experts of the last answer
+export TIGWELD_MOE_PROMPT_USES=16 TIGWELD_MOE_FILL=0 TIGWELD_MOE_SWAP_AFTER=0
 
 if [ -e "$DRAFT" ]; then
   # drafts of up to 2 tokens. The numbers are ms per step with 1 to 3 tokens on this PC
@@ -66,7 +75,7 @@ fi
 
 # kernels
 export TIGWELD_MMVQ_WIDE=2 TIGWELD_MMVQ_FEW=1 TIGWELD_MMVF_FEW=1 TIGWELD_FEW_COLS=8 TIGWELD_Q8_SHARE=1
-export TIGWELD_MOE_RELU=3 TIGWELD_NEMO_FUSE=47 TIGWELD_INDEXER_LISTS=2
+export TIGWELD_MOE_RELU=3 TIGWELD_NEMO_FUSE=111 TIGWELD_ROUTER_HOST=1 TIGWELD_ROUTER_FLAG=1 TIGWELD_MMVQ_FLOW=1 TIGWELD_INDEXER_LISTS=2 TIGWELD_INDEXER_INT8=1
 
 # launches, copies and sampling
 export TIGWELD_ONE_LAUNCH=1 TIGWELD_LATE_SYNC=1 TIGWELD_LATE_FILL=1 TIGWELD_KERNEL_COPY=65536 TIGWELD_COPY_MERGE=1 TIGWELD_GRAPH_ARENAS=8

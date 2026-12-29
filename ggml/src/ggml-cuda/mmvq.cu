@@ -10,6 +10,7 @@
 #include "fusion.cuh"
 #include "unary.cuh"
 #include "vecdotq.cuh"
+#include "mmvq-tiles.cuh"
 #include "mmvq-wide.cuh"
 #include "mmvq-few.cuh"
 #include "mmvq-moe.cuh"
@@ -1947,10 +1948,31 @@ static bool mul_mat_vec_q_few_try(
     }
 }
 
+const void * ggml_cuda_convert_q8_1(ggml_backend_cuda_context & ctx, const ggml_tensor * src1, ggml_cuda_pool_alloc<char> & tmp) {
+    // the producer of src1 may have written the q8_1 rows already
+    if (const void * rows = ggml_cuda_convert_lookup(ctx, src1, GGML_TYPE_Q8_1)) {
+        return rows;
+    }
+    const int64_t ne0_padded = GGML_PAD(src1->ne[0], MATRIX_ROW_PADDING);
+    const int64_t nrows      = ggml_nrows(src1);
+    const size_t  ts         = ggml_type_size(src1->type);
+    ggml_tensor * scratch = ggml_cuda_convert_link_src1(ctx, src1);
+    if (scratch == nullptr) {
+        tmp.alloc(nrows*ne0_padded * sizeof(block_q8_1)/QK8_1);
+    }
+    void * rows = scratch != nullptr ? scratch->data : tmp.get();
+    quantize_row_q8_1_cuda(src1->data, src1->type, rows, src1->ne[0], src1->nb[1]/ts, src1->nb[2]/ts, src1->nb[3]/ts, ne0_padded, src1->ne[1], src1->ne[2], src1->ne[3], ctx.stream());
+    if (scratch != nullptr) {
+        // the other matmuls that read src1 take the same rows
+        ctx.convert_scratch_set(scratch, nrows, GGML_TYPE_Q8_1, src1->ne[0]);
+    }
+    return rows;
+}
+
 void ggml_cuda_mul_mat_vec_q(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
         const ggml_cuda_mm_fusion_args_host * fusion) {
-    GGML_ASSERT(        src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16);
+    GGML_ASSERT(        src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16 || src1->type == GGML_TYPE_Q8_1);
     GGML_ASSERT(        dst->type  == GGML_TYPE_F32 || dst->type  == GGML_TYPE_BF16);
     GGML_ASSERT(!ids || ids->type  == GGML_TYPE_I32); // Optional, used for batched GGML_MUL_MAT_ID.
 
@@ -2046,25 +2068,9 @@ void ggml_cuda_mul_mat_vec_q(
     }
 
     const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
-    // [TAG_CONVERT_SCRATCH] the producer of src1 may have written the q8_1 rows already
-    const void * src1_q8_1_d = ggml_cuda_convert_lookup(ctx, src1, GGML_TYPE_Q8_1);
     ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool());
-    if (src1_q8_1_d == nullptr) {
-        ggml_tensor * scratch = ggml_cuda_convert_link_src1(ctx, src1);
-        if (scratch == nullptr) {
-            src1_q8_1.alloc(ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1)/QK8_1);
-        }
-        const int64_t s11 = src1->nb[1] / ts_src1;
-        const int64_t s12 = src1->nb[2] / ts_src1;
-        const int64_t s13 = src1->nb[3] / ts_src1;
-        void * q8_d = scratch != nullptr ? scratch->data : src1_q8_1.get();
-        quantize_row_q8_1_cuda(src1->data, src1->type, q8_d, ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
-        src1_q8_1_d = q8_d;
-        if (scratch != nullptr) {
-            // the other matmuls that read src1 take the same rows
-            ctx.convert_scratch_set(scratch, ne11*ne12*ne13, GGML_TYPE_Q8_1, ne10);
-        }
-    }
+    // [TAG_CONVERT_SCRATCH] the producer of src1 may have written the q8_1 rows already
+    const void * src1_q8_1_d = src1->type == GGML_TYPE_Q8_1 ? src1->data : ggml_cuda_convert_q8_1(ctx, src1, src1_q8_1);
 
     const int64_t s01 = src0->nb[1] / ts_src0;
     const int64_t s11 = ne10_padded / QK8_1;
@@ -2088,6 +2094,11 @@ void ggml_cuda_mul_mat_vec_q(
 
     const int64_t ids_stride = ids ? ids->nb[1] / ggml_type_size(ids->type) : 0;
 
+    if (ggml_cuda_is_tiled(src0)) {
+        GGML_ASSERT(!ids && !fusion && ggml_cuda_tiles_direct(src0, src1, dst));
+        ggml_cuda_mul_mat_vec_tiles(src0, src1_q8_1_d, (float *) dst_d, ne11, stride_col_y, stride_col_dst, stream);
+        return;
+    }
     if (!ids && !fusion && dst->type == GGML_TYPE_F32 && ne02*ne03*ne12*ne13 == 1 &&
             ggml_cuda_mul_mat_vec_q_wide_try(src0->type, src0->data, src1_q8_1_d, (float *) dst_d, ne00, ne01, ne11, src0->nb[1], stride_col_y, stride_col_dst, stream)) {
         return;

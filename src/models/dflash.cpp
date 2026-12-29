@@ -1,6 +1,7 @@
 #include "models.h"
 
 #include "llama-draft-vocab.h"
+#include "llama-ffn-split.h"
 #include "llama-impl.h"
 #include "llama-kv-cache.h"
 #include "llama-kv-cache-iswa.h"
@@ -131,7 +132,12 @@ void llama_model_dflash::load_arch_tensors(llama_model_loader &) {
     // drafts with per-layer context K/V (ctx_mix) have no shared fc
     const int fc_flags = ml->get_tensor_meta("blk.0.ctx_mix.weight") ? TENSOR_NOT_REQUIRED : 0;
 
-    fc              = create_tensor(tn(LLM_TENSOR_FC,              "weight"), { n_embd_inp, n_embd }, fc_flags);
+    // optional: fc as the product of two smaller matrices
+    const ggml_tensor * fc_out_meta = ml->get_tensor_meta("fc_out.weight");
+    const int64_t       n_fc        = fc_out_meta ? fc_out_meta->ne[0] : n_embd;
+
+    fc              = create_tensor(tn(LLM_TENSOR_FC,              "weight"), { n_embd_inp, n_fc }, fc_flags);
+    fc_out          = create_tensor(tn(LLM_TENSOR_FC_OUT,          "weight"), { n_fc, n_embd }, TENSOR_NOT_REQUIRED);
     fc_norm         = create_tensor(tn(LLM_TENSOR_FC_NORM,         "weight"), { n_embd, (int64_t) target_layer_ids.size() }, TENSOR_NOT_REQUIRED); // optional per-target-layer norm (before fc)
     output_norm_enc = create_tensor(tn(LLM_TENSOR_ENC_OUTPUT_NORM, "weight"), { n_embd }, fc_flags); // encoder hidden_norm (after fc)
     output_norm     = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM,    "weight"), { n_embd }, 0); // decoder final norm
@@ -258,6 +264,11 @@ ggml_tensor * llama_model_dflash::graph<true>::build_inp_embd_enc() const {
     return cur;
 }
 
+static ggml_tensor * build_fc(const llm_graph_context & g, const llama_model & model, ggml_tensor * cur) {
+    cur = g.build_lora_mm(model.fc, cur);
+    return model.fc_out ? g.build_lora_mm(model.fc_out, cur) : cur;
+}
+
 // DFlash Encoder: processes target model features through feature fusion layer
 template <>
 llama_model_dflash::graph<true>::graph(const llm_graph_params & params) : llm_graph_context(params) {
@@ -268,7 +279,7 @@ llama_model_dflash::graph<true>::graph(const llm_graph_params & params) : llm_gr
         cur = build_norm(cur, model.fc_norm, nullptr, LLM_NORM_RMS, -1);
         cur = ggml_reshape_2d(ctx0, cur, model.fc->ne[0], n_tokens);
     }
-    cur = build_lora_mm(model.fc, cur);
+    cur = build_fc(*this, model, cur);
     cb(cur, "fc_out", -1);
 
     cur = build_norm(cur, model.output_norm_enc, NULL, LLM_NORM_RMS, -1);
@@ -313,7 +324,7 @@ ggml_tensor * llama_model_dflash::build_inject_inp(llm_graph_context & g, const 
         inp_target = g.build_norm(inp_target, model.fc_norm, nullptr, LLM_NORM_RMS, -1);
         inp_target = ggml_reshape_2d(g.ctx0, inp_target, n_embd_inp, g.n_tokens);
     }
-    ggml_tensor * inp_g = g.build_lora_mm(model.fc, inp_target);
+    ggml_tensor * inp_g = build_fc(g, model, inp_target);
     return g.build_norm(inp_g, model.output_norm_enc, nullptr, LLM_NORM_RMS, -1);
 }
 
@@ -619,12 +630,16 @@ ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tok
             cb(cur, "ffn_conv_in", il);
         }
 
-        cur = build_ffn(cur,
-                layer.ffn_up,   NULL,
-                layer.ffn_gate, NULL,
-                layer.ffn_down, NULL,
-                NULL,
-                hparams.llm_ffn_op, LLM_FFN_PAR, il);
+        if (model.ffn_split) {
+            cur = model.ffn_split->build(*this, cur, il);
+        } else {
+            cur = build_ffn(cur,
+                    layer.ffn_up,   NULL,
+                    layer.ffn_gate, NULL,
+                    layer.ffn_down, NULL,
+                    NULL,
+                    hparams.llm_ffn_op, LLM_FFN_PAR, il);
+        }
         cb(cur, "ffn_out", il);
 
         if (ffn_dynamic) {

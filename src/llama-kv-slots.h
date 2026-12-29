@@ -109,8 +109,9 @@ public:
     // bytes of host memory that n cells need on top of what the store has now
     size_t size_grow(uint32_t n) const;
 
-    // RAM that growing stores can take now, TIGWELD_KV_RAM_MIN_MIB (default 512) stay for the system: this memory cannot be swapped out
+    // RAM that growing stores can take now, ram_min() bytes stay for the system: this memory cannot be swapped out
     static size_t ram_room();
+    static size_t ram_min(); // TIGWELD_KV_RAM_MIN_MIB, default 512
 
     // the rows can leave the store without a copy: they are in host memory that can move
     bool can_park() const { return range_move != nullptr && !on_device && n_host > 0; }

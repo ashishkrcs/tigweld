@@ -921,9 +921,16 @@ struct parser_executor {
         }
 
         // Parse the child
-        ctx.rule_depth[p.child]++;
-        auto result = arena.parse(p.child, ctx, start_pos);
-        ctx.rule_depth[p.child]--;
+        // the depth is also right after an error, an atomic parser can catch it
+        struct depth_guard {
+            int & depth;
+            explicit depth_guard(int & depth) : depth(depth) { ++depth; }
+            ~depth_guard() { --depth; }
+        };
+        auto result = [&] {
+            const depth_guard guard(ctx.rule_depth[p.child]);
+            return arena.parse(p.child, ctx, start_pos);
+        }();
 
         if (!result.fail()) {
             std::string_view text;
@@ -984,7 +991,17 @@ struct parser_executor {
     }
 
     common_peg_parse_result operator()(const common_peg_atomic_parser & p) {
-        auto result = arena.parse(p.child, ctx, start_pos);
+        auto result = [&] {
+            if (p.limit.empty()) {
+                return arena.parse(p.child, ctx, start_pos);
+            }
+            // with a limit there is an alternative for the same text
+            try {
+                return arena.parse(p.child, ctx, start_pos);
+            } catch (const common_peg_recursion_error &) {
+                return common_peg_parse_result(COMMON_PEG_PARSE_RESULT_FAIL, start_pos);
+            }
+        }();
         if (!p.limit.empty() && !result.fail()) {
             auto pos = ctx.input.find(p.limit, start_pos);
             if (pos != std::string::npos && (result.need_more_input() || result.end > pos + p.limit.size())) {
@@ -1528,7 +1545,8 @@ common_peg_parser common_peg_parser_builder::json_plain_number(bool fraction) {
         if (fraction) {
             // 15 digits and the point at most
             auto too_long = optional(literal("-")) + chars("[0-9.]", 17, 17);
-            number = negate(too_long) + number + optional(literal(".") + chars("[0-9]", 1, 14));
+            // a client drops zeros at the end, so 3.10 is no number
+            number = negate(too_long) + number + optional(literal(".") + one_or_more(chars("[0]", 0, 13) + chars("[1-9]", 1, 1)));
         }
         return number + negate(chars("[0-9.eE+-]", 1, 1));
     });

@@ -86,10 +86,21 @@ std::shared_ptr<llama_draft_vocab> llama_draft_vocab::create(const llama_model &
         return nullptr;
     }
     ggml_backend_buffer_set_usage(res->buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    if (const char * env = getenv("TIGWELD_TILES"); env != nullptr && atoi(env) > 0 && split) {
+        ggml_backend_dev_t dev = model.dev_output();
+        res->tiles = (const ggml_backend_cuda_tiles_i *) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "ggml_backend_cuda_tiles_i");
+        if (res->tiles != nullptr && !res->tiles->init(dev, res->rows->type, res->rows->ne[0], res->rows->ne[1])) {
+            res->tiles = nullptr;
+        }
+        if (res->tiles != nullptr) {
+            res->rows->flags |= GGML_TENSOR_FLAG_TILES;
+        }
+    }
     res->upload(0, res->list.size());
     if (split && !res->create_split(model, path_dirs, buft)) {
         return nullptr;
     }
+    std::vector<char>().swap(res->staging); // the later uploads are short
     LLAMA_LOG_INFO("%s: the drafts use %zu of %d tokens, %zu of them follow the context\n", __func__, res->list.size(), (int) n_vocab, n_seen);
 
     return res;
@@ -184,13 +195,23 @@ bool llama_draft_vocab::create_split(const llama_model & model, const char * pat
 void llama_draft_vocab::upload(size_t first, size_t last) {
     ggml_backend_tensor_set(ids, list.data() + first, first*sizeof(llama_token), (last - first)*sizeof(llama_token));
     if (rows) {
+        if (tiles != nullptr) {
+            first -= first%tiles->n_rows;
+            last   = GGML_PAD(last, tiles->n_rows);
+        }
         const size_t row_size = output->nb[1];
         staging.resize((last - first)*row_size);
         for (size_t i = first; i < last; ++i) {
             const char * src = split.rows ? (const char *) split.rows + list[i]*split.row_stride : (const char *) output->data + list[i]*row_size;
             memcpy(staging.data() + (i - first)*row_size, src, row_size);
         }
-        ggml_backend_tensor_set(rows, staging.data(), first*row_size, staging.size());
+        if (tiles != nullptr) {
+            staging_tiles.resize(staging.size());
+            tiles->pack(rows->type, rows->ne[0], last - first, staging.data(), row_size, staging_tiles.data());
+        }
+        ggml_tensor bytes = *rows; // they are in the right order
+        bytes.flags &= ~GGML_TENSOR_FLAG_TILES;
+        ggml_backend_tensor_set(&bytes, tiles != nullptr ? staging_tiles.data() : staging.data(), first*row_size, staging.size());
         ggml_backend_tensor_set(listed, has.data(), 0, ggml_nbytes(listed));
     }
 }

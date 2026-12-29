@@ -1,6 +1,7 @@
 #include "common-context.cuh"
 #include "common-launch.cuh"
 #include "common-reduce.cuh"
+#include "ffn-ends.cuh"
 #include "fusion.cuh"
 #include "gdn-block.cuh"
 #include "graph.cuh"
@@ -407,7 +408,7 @@ static bool hc_mix_enabled() {
 static constexpr int HC_MIX_MAX_CTX = 16;
 
 // device memory of the kernels with barriers for each backend context: counters in a cache line of their own and a scratch
-static __device__ uint32_t hc_mix_arrived[HC_MIX_MAX_CTX][32]; // 0 hc-mix, 1 and 2 router, 3 shared expert, 8 to 23 gdn_block, 24 attn_front
+static __device__ uint32_t hc_mix_arrived[HC_MIX_MAX_CTX][32]; // 0 hc-mix, 1 and 2 router, 3 shared expert, 8 to 23 gdn_block, 24 attn_front, 25 to 29 nemo_hand
 static __device__ float    moe_router_logits[HC_MIX_MAX_CTX][MOE_ROUTER_TOKENS*MOE_ROUTER_EXPERTS];
 static __device__ float    shexp_tmp[HC_MIX_MAX_CTX][SHEXP_TMP];
 
@@ -539,8 +540,7 @@ static bool hc_mix_match(const ggml_cgraph * cgraph, const int i, hc_mix_nodes &
 // the arguments of the kernels
 static bool hc_mix_prepare(ggml_backend_cuda_context & ctx, const hc_mix_nodes & m, hc_mix_args & a, ggml_tensor *& scratch_norm, ggml_tensor *& scratch_mixed) {
     const int64_t nt  = m.post->ne[2];
-    const int     nsm = ggml_cuda_info().devices[ctx.device].nsm;
-    if (nt > HC_MIX_TOKENS || nsm < HC_MIX_BLOCKS || m.inject->ne[1] != nt || ggml_nelements(m.inject) != HC_MIX_STREAMS*nt || m.x->ne[1] != nt) {
+    if (nt > HC_MIX_TOKENS || !ggml_cuda_can_launch_together(ctx.device, HC_MIX_BLOCKS) || m.inject->ne[1] != nt || ggml_nelements(m.inject) != HC_MIX_STREAMS*nt || m.x->ne[1] != nt) {
         return false;
     }
     for (const ggml_tensor * t : { m.down, m.up }) {
@@ -649,14 +649,14 @@ static int hc_mix_try(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgrap
     const int nsm = ggml_cuda_info().devices[ctx.device].nsm;
     const ggml_cuda_kernel_launch_params params = ggml_cuda_kernel_launch_params(dim3(nsm), dim3(HC_MIX_THREADS), 0, ctx.stream());
     switch (m.post->ne[2]) {
-        case 1: ggml_cuda_kernel_launch(hc_mix_q8<1, 0, true, true>, params, a); break;
-        case 2: ggml_cuda_kernel_launch(hc_mix_q8<2, 0, true, true>, params, a); break;
-        case 3: ggml_cuda_kernel_launch(hc_mix_q8<3, 0, true, true>, params, a); break;
-        case 4: ggml_cuda_kernel_launch(hc_mix_q8<4, 0, true, true>, params, a); break;
-        case 5: ggml_cuda_kernel_launch(hc_mix_q8<5, 0, true, true>, params, a); break;
-        case 6: ggml_cuda_kernel_launch(hc_mix_q8<6, 0, true, true>, params, a); break;
-        case 7: ggml_cuda_kernel_launch(hc_mix_q8<7, 0, true, true>, params, a); break;
-        case 8: ggml_cuda_kernel_launch(hc_mix_q8<8, 0, true, true>, params, a); break;
+        case 1: ggml_cuda_kernel_launch_together(hc_mix_q8<1, 0, true, true>, params, a); break;
+        case 2: ggml_cuda_kernel_launch_together(hc_mix_q8<2, 0, true, true>, params, a); break;
+        case 3: ggml_cuda_kernel_launch_together(hc_mix_q8<3, 0, true, true>, params, a); break;
+        case 4: ggml_cuda_kernel_launch_together(hc_mix_q8<4, 0, true, true>, params, a); break;
+        case 5: ggml_cuda_kernel_launch_together(hc_mix_q8<5, 0, true, true>, params, a); break;
+        case 6: ggml_cuda_kernel_launch_together(hc_mix_q8<6, 0, true, true>, params, a); break;
+        case 7: ggml_cuda_kernel_launch_together(hc_mix_q8<7, 0, true, true>, params, a); break;
+        case 8: ggml_cuda_kernel_launch_together(hc_mix_q8<8, 0, true, true>, params, a); break;
     }
     if (a.mixed_q8 != nullptr) {
         q8_written(ctx, m.mixed, scratch_mixed);
@@ -781,14 +781,14 @@ static int hc_mix_host_try(ggml_backend_cuda_context & ctx, const ggml_cgraph * 
     const int nsm = ggml_cuda_info().devices[ctx.device].nsm;
     const ggml_cuda_kernel_launch_params params = ggml_cuda_kernel_launch_params(dim3(nsm), dim3(HC_MIX_THREADS), 0, ctx.stream());
     switch (m.post->ne[2]) {
-        case 1: ggml_cuda_kernel_launch(hc_mix_host_q8<1, true, 1, true>, params, a, h); break;
-        case 2: ggml_cuda_kernel_launch(hc_mix_host_q8<2, true, 1, true>, params, a, h); break;
-        case 3: ggml_cuda_kernel_launch(hc_mix_host_q8<3, true, 1, true>, params, a, h); break;
-        case 4: ggml_cuda_kernel_launch(hc_mix_host_q8<4, true, 1, true>, params, a, h); break;
-        case 5: ggml_cuda_kernel_launch(hc_mix_host_q8<5, true, 1, true>, params, a, h); break;
-        case 6: ggml_cuda_kernel_launch(hc_mix_host_q8<6, true, 1, true>, params, a, h); break;
-        case 7: ggml_cuda_kernel_launch(hc_mix_host_q8<7, true, 1, true>, params, a, h); break;
-        case 8: ggml_cuda_kernel_launch(hc_mix_host_q8<8, true, 1, true>, params, a, h); break;
+        case 1: ggml_cuda_kernel_launch_together(hc_mix_host_q8<1, true, 1, true>, params, a, h); break;
+        case 2: ggml_cuda_kernel_launch_together(hc_mix_host_q8<2, true, 1, true>, params, a, h); break;
+        case 3: ggml_cuda_kernel_launch_together(hc_mix_host_q8<3, true, 1, true>, params, a, h); break;
+        case 4: ggml_cuda_kernel_launch_together(hc_mix_host_q8<4, true, 1, true>, params, a, h); break;
+        case 5: ggml_cuda_kernel_launch_together(hc_mix_host_q8<5, true, 1, true>, params, a, h); break;
+        case 6: ggml_cuda_kernel_launch_together(hc_mix_host_q8<6, true, 1, true>, params, a, h); break;
+        case 7: ggml_cuda_kernel_launch_together(hc_mix_host_q8<7, true, 1, true>, params, a, h); break;
+        case 8: ggml_cuda_kernel_launch_together(hc_mix_host_q8<8, true, 1, true>, params, a, h); break;
     }
     if (a.mixed_q8 != nullptr) {
         q8_written(ctx, m.mixed, scratch_mixed);
@@ -922,11 +922,12 @@ static bool moe_router_match(const ggml_cgraph * cgraph, const int i, moe_router
     return ggml_can_fuse_subgraph_ext(cgraph, idxs, n, idx_ops, outs, n_outs);
 }
 
-// the last router of a stream that is recorded, it can also set the flag that tells the host about its results
-static struct moe_router_last {
-    cudaGraphNode_t node = nullptr;
-    moe_router_args args;
-} moe_router_recorded[HC_MIX_MAX_CTX];
+// the last kernel of a stream that is recorded, if it can also set the flag that tells the host about its results
+static struct flag_kernel {
+    cudaGraphNode_t   node = nullptr;
+    size_t            at   = 0;
+    std::vector<char> args;
+} flag_kernels[HC_MIX_MAX_CTX];
 
 // the only node that the next one of the stream has to wait for
 static cudaGraphNode_t recorded_node(cudaStream_t stream) {
@@ -941,24 +942,54 @@ static cudaGraphNode_t recorded_node(cudaStream_t stream) {
     return status == cudaStreamCaptureStatusActive && n == 1 ? nodes[0] : nullptr;
 }
 
+void ggml_cuda_flag_kernel_set(ggml_backend_cuda_context & ctx, const void * args, const size_t size, const size_t at) {
+    const int slot = hc_mix_slot(ctx);
+    if (slot >= 0) {
+        flag_kernels[slot] = { recorded_node(ctx.stream()), at, { (const char *) args, (const char *) args + size } };
+    }
+}
+
 bool ggml_cuda_router_set_flag(ggml_backend_cuda_context & ctx, uint32_t * flag) {
     const int slot = hc_mix_slot(ctx);
-    if (slot < 0 || moe_router_recorded[slot].node == nullptr) {
+    if (slot < 0 || flag_kernels[slot].node == nullptr) {
         return false;
     }
-    moe_router_last last = moe_router_recorded[slot];
-    moe_router_recorded[slot].node = nullptr;
-    // something behind it, like a copy of a result that the router has not written to the host
+    flag_kernel last = flag_kernels[slot];
+    flag_kernels[slot].node = nullptr;
+    // something behind it, like a copy of a result that the kernel has not written to the host
     if (flag == nullptr || recorded_node(ctx.stream()) != last.node) {
         return false;
     }
     cudaKernelNodeParams params;
     CUDA_CHECK(cudaGraphKernelNodeGetParams(last.node, &params));
-    last.args.host_done = flag;
-    void * args[] = { &last.args };
+    memcpy(last.args.data() + last.at, &flag, sizeof(flag));
+    void * args[] = { last.args.data() };
     params.kernelParams = args;
     CUDA_CHECK(cudaGraphKernelNodeSetParams(last.node, &params));
     return true;
+}
+
+void * ggml_cuda_host_memory(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int end, const ggml_tensor * t) {
+    if (t == nullptr) {
+        return nullptr;
+    }
+    for (int j = end + 1; j < cgraph->n_nodes; ++j) {
+        const ggml_tensor * node = cgraph->nodes[j];
+        if (!ggml_cuda_is_view_or_noop(node) && ggml_cuda_tensors_overlap(node, t)) {
+            return nullptr;
+        }
+    }
+    ggml_cuda_stream_context & host = ctx.stream_context();
+    for (const ggml_cuda_host_result & w : host.wanted) {
+        if (w.src == t->data && w.size == ggml_nbytes(t) && std::find(host.got.begin(), host.got.end(), w) == host.got.end()) {
+            cudaPointerAttributes attr;
+            if ((uintptr_t) w.dst % sizeof(float2) == 0 && cudaPointerGetAttributes(&attr, w.dst) == cudaSuccess && attr.type == cudaMemoryTypeHost && attr.devicePointer == w.dst) {
+                host.got.push_back(w);
+                return w.dst;
+            }
+        }
+    }
+    return nullptr;
 }
 
 static int moe_router_try(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i) {
@@ -969,7 +1000,7 @@ static int moe_router_try(ggml_backend_cuda_context & ctx, const ggml_cgraph * c
     const int64_t nt   = m.x->ne[1];
     const int     nsm  = ggml_cuda_info().devices[ctx.device].nsm;
     const int     slot = hc_mix_slot(ctx);
-    if (nt > MOE_ROUTER_TOKENS || ggml_nelements(m.x) != MOE_ROUTER_EMBD*nt || nsm < MOE_ROUTER_BLOCKS || slot < 0) {
+    if (nt > MOE_ROUTER_TOKENS || ggml_nelements(m.x) != MOE_ROUTER_EMBD*nt || !ggml_cuda_can_launch_together(ctx.device, MOE_ROUTER_BLOCKS) || slot < 0) {
         return 0;
     }
 
@@ -1005,25 +1036,8 @@ static int moe_router_try(ggml_backend_cuda_context & ctx, const ggml_cgraph * c
     a.clamp_val = m.clamp_val;
 
     // the results that the host wants, a result can have two readers
-    ggml_cuda_stream_context & host = ctx.stream_context();
-    const auto get_host = [&](const ggml_tensor * t) -> void * {
-        // a later node can have the same place
-        for (int j = m.end + 1; j < cgraph->n_nodes && t != nullptr; ++j) {
-            const ggml_tensor * node = cgraph->nodes[j];
-            if (!ggml_cuda_is_view_or_noop(node) && ggml_cuda_tensors_overlap(node, t)) {
-                return nullptr;
-            }
-        }
-        for (const ggml_cuda_host_result & w : host.wanted) {
-            if (t != nullptr && w.src == t->data && w.size == ggml_nbytes(t) && std::find(host.got.begin(), host.got.end(), w) == host.got.end()) {
-                cudaPointerAttributes attr;
-                if ((uintptr_t) w.dst % sizeof(float2) == 0 && cudaPointerGetAttributes(&attr, w.dst) == cudaSuccess && attr.type == cudaMemoryTypeHost && attr.devicePointer == w.dst) {
-                    host.got.push_back(w);
-                    return w.dst;
-                }
-            }
-        }
-        return nullptr;
+    const auto get_host = [&](const ggml_tensor * t) {
+        return ggml_cuda_host_memory(ctx, cgraph, m.end, t);
     };
     // the ids of one token have no gaps
     const ggml_tensor * ids = m.cont != nullptr ? m.cont : nt == 1 ? m.ids : nullptr;
@@ -1037,14 +1051,14 @@ static int moe_router_try(ggml_backend_cuda_context & ctx, const ggml_cgraph * c
     const auto launch = [&](auto type) {
         using T = decltype(type);
         switch (nt) {
-            case 1: ggml_cuda_kernel_launch(moe_router<T, 1>, params, a); break;
-            case 2: ggml_cuda_kernel_launch(moe_router<T, 2>, params, a); break;
-            case 3: ggml_cuda_kernel_launch(moe_router<T, 3>, params, a); break;
-            case 4: ggml_cuda_kernel_launch(moe_router<T, 4>, params, a); break;
-            case 5: ggml_cuda_kernel_launch(moe_router<T, 5>, params, a); break;
-            case 6: ggml_cuda_kernel_launch(moe_router<T, 6>, params, a); break;
-            case 7: ggml_cuda_kernel_launch(moe_router<T, 7>, params, a); break;
-            case 8: ggml_cuda_kernel_launch(moe_router<T, 8>, params, a); break;
+            case 1: ggml_cuda_kernel_launch_together(moe_router<T, 1>, params, a); break;
+            case 2: ggml_cuda_kernel_launch_together(moe_router<T, 2>, params, a); break;
+            case 3: ggml_cuda_kernel_launch_together(moe_router<T, 3>, params, a); break;
+            case 4: ggml_cuda_kernel_launch_together(moe_router<T, 4>, params, a); break;
+            case 5: ggml_cuda_kernel_launch_together(moe_router<T, 5>, params, a); break;
+            case 6: ggml_cuda_kernel_launch_together(moe_router<T, 6>, params, a); break;
+            case 7: ggml_cuda_kernel_launch_together(moe_router<T, 7>, params, a); break;
+            case 8: ggml_cuda_kernel_launch_together(moe_router<T, 8>, params, a); break;
         }
     };
     if (m.router->type == GGML_TYPE_F32) {
@@ -1052,8 +1066,8 @@ static int moe_router_try(ggml_backend_cuda_context & ctx, const ggml_cgraph * c
     } else {
         launch(nv_bfloat16{});
     }
-    if (host.recording && a.host_ids[0] != nullptr) {
-        moe_router_recorded[slot] = { recorded_node(ctx.stream()), a };
+    if (ctx.stream_context().recording && a.host_ids[0] != nullptr) {
+        ggml_cuda_flag_kernel_set(ctx, &a, sizeof(a), offsetof(moe_router_args, host_done));
     }
     return m.end - i;
 }
@@ -1154,10 +1168,9 @@ static int shexp_try(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph
         return 0;
     }
     const int64_t nt   = m.x->ne[1];
-    const int     nsm  = ggml_cuda_info().devices[ctx.device].nsm;
     const int     slot = hc_mix_slot(ctx);
     // the matmuls of a single row use a kernel with another rounding
-    if (nt < 2 || nt > SHEXP_TOKENS || nsm < SHEXP_MAIN + SHEXP_HELP || slot < 0 || (uintptr_t) m.x->data % sizeof(float4) != 0 || ggml_cuda_tensors_overlap(m.out, m.x)) {
+    if (nt < 2 || nt > SHEXP_TOKENS || !ggml_cuda_can_launch_together(ctx.device, SHEXP_MAIN + SHEXP_HELP) || slot < 0 || (uintptr_t) m.x->data % sizeof(float4) != 0 || ggml_cuda_tensors_overlap(m.out, m.x)) {
         return 0;
     }
     ggml_tensor * scratch;
@@ -1219,13 +1232,13 @@ static int shexp_try(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph
 
     const ggml_cuda_kernel_launch_params params = ggml_cuda_kernel_launch_params(dim3(SHEXP_MAIN + SHEXP_HELP), dim3(SHEXP_THREADS), 0, ctx.stream());
     switch (nt) {
-        case 2: ggml_cuda_kernel_launch(shexp_block<2>, params, a); break;
-        case 3: ggml_cuda_kernel_launch(shexp_block<3>, params, a); break;
-        case 4: ggml_cuda_kernel_launch(shexp_block<4>, params, a); break;
-        case 5: ggml_cuda_kernel_launch(shexp_block<5>, params, a); break;
-        case 6: ggml_cuda_kernel_launch(shexp_block<6>, params, a); break;
-        case 7: ggml_cuda_kernel_launch(shexp_block<7>, params, a); break;
-        case 8: ggml_cuda_kernel_launch(shexp_block<8>, params, a); break;
+        case 2: ggml_cuda_kernel_launch_together(shexp_block<2>, params, a); break;
+        case 3: ggml_cuda_kernel_launch_together(shexp_block<3>, params, a); break;
+        case 4: ggml_cuda_kernel_launch_together(shexp_block<4>, params, a); break;
+        case 5: ggml_cuda_kernel_launch_together(shexp_block<5>, params, a); break;
+        case 6: ggml_cuda_kernel_launch_together(shexp_block<6>, params, a); break;
+        case 7: ggml_cuda_kernel_launch_together(shexp_block<7>, params, a); break;
+        case 8: ggml_cuda_kernel_launch_together(shexp_block<8>, params, a); break;
     }
     if (q8 != nullptr) {
         q8_written(ctx, m.x, scratch);
@@ -1497,7 +1510,7 @@ int ggml_cuda_try_fuse_gdn_block(ggml_backend_cuda_context * cuda_ctx, ggml_cgra
     const int64_t nt   = m.cur->ne[1];
     const bool    rep  = m.cols != nullptr;
     const int     slot = hc_mix_slot(ctx);
-    if (nt > GDN_BLOCK_TOKENS || m.n_pend > GDN_BLOCK_PEND || ggml_cuda_info().devices[ctx.device].nsm < GDN_BLOCK_V || slot < 0) {
+    if (nt > GDN_BLOCK_TOKENS || m.n_pend > GDN_BLOCK_PEND || !ggml_cuda_can_launch_together(ctx.device, GDN_BLOCK_V) || slot < 0) {
         return no(__LINE__);
     }
     for (const int64_t v : { (int64_t) (uintptr_t) m.conv->data, (int64_t) (uintptr_t) m.z->data, (int64_t) m.z->nb[2], (int64_t) (uintptr_t) m.gamma->data, (int64_t) (uintptr_t) m.out->data }) {
@@ -1566,11 +1579,11 @@ int ggml_cuda_try_fuse_gdn_block(ggml_backend_cuda_context * cuda_ctx, ggml_cgra
         constexpr int nw = decltype(n_warps)::value;
         const ggml_cuda_kernel_launch_params params = ggml_cuda_kernel_launch_params(dim3(GDN_BLOCK_V), dim3(nw*WARP_SIZE), 0, ctx.stream());
         if (!rep) {
-            ggml_cuda_kernel_launch(gdn_block<nv_bfloat16, n, 0, nw>, params, a);
+            ggml_cuda_kernel_launch_together(gdn_block<nv_bfloat16, n, 0, nw>, params, a);
         } else if (m.n_pend <= 4) {
-            ggml_cuda_kernel_launch(gdn_block<nv_bfloat16, n, 4, nw>, params, a);
+            ggml_cuda_kernel_launch_together(gdn_block<nv_bfloat16, n, 4, nw>, params, a);
         } else {
-            ggml_cuda_kernel_launch(gdn_block<nv_bfloat16, n, 8, nw>, params, a);
+            ggml_cuda_kernel_launch_together(gdn_block<nv_bfloat16, n, 8, nw>, params, a);
         }
     };
     const auto launch_nt = [&](auto n_warps) {
@@ -1747,7 +1760,9 @@ void ggml_cuda_q8_share_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opt
         }
 
         q8_chain c;
-        if (q8_chain_match(cgraph, i, c)) {
+        if (const ggml_tensor * out = ggml_cuda_ffn_ends_writes_q8(cgraph, i)) {
+            writers.emplace(out, i);
+        } else if (q8_chain_match(cgraph, i, c)) {
             writers.emplace(c.out(), i);
             chains.emplace(c.out(), c);
         } else if (q8_can_write(node)) {

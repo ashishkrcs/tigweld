@@ -31,7 +31,8 @@ llama_memory_hybrid::llama_memory_hybrid(
                             /* layer filters */
     const layer_filter_cb & filter_attn,
     const layer_filter_cb & filter_recr,
-                 uint32_t   n_rows_kv) :
+                 uint32_t   n_rows_kv,
+    std::shared_ptr<llama_kv_pages> pages) :
     hparams(model.hparams),
     mem_attn(new llama_kv_cache(
         model,
@@ -55,7 +56,8 @@ llama_memory_hybrid::llama_memory_hybrid(
         "",
         false,
         n_rows_kv,
-        n_rows_kv
+        n_rows_kv,
+        std::move(pages)
     )),
     mem_recr(new llama_memory_recurrent(
         model,
@@ -267,8 +269,9 @@ bool llama_memory_hybrid_context::apply() {
 
     bool res = true;
 
-    res = res & ctx_attn->apply();
-    res = res & ctx_recr->apply();
+    // after a failure the recurrent state must not move, the tokens of the ubatch are removed again
+    res = res && ctx_attn->apply();
+    res = res && ctx_recr->apply();
 
     return res;
 }

@@ -7,6 +7,7 @@
 // The operations and their order are the same as in hc_mix_q8 behind the two additions, so the results have the same bits.
 
 #include "hc-mix.cuh"
+#include "wait-host.cuh"
 
 #ifndef HC_MIX_STAMP
 #define HC_MIX_STAMP(i)
@@ -19,23 +20,6 @@ struct hc_mix_host_args {
     const uint32_t * flag; // in pinned memory, not 0 when the rows are complete. May be null, then they are
     uint32_t       * late; // in pinned memory, set to 1 if the flag does not come
 };
-
-static __device__ __forceinline__ void hc_mix_wait_host(const uint32_t * flag, uint32_t * late) {
-    const long long t0 = clock64();
-    while (true) {
-        uint32_t v;
-        asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(flag) : "memory");
-        if (v != 0) {
-            return;
-        }
-        // the display driver stops kernels that run for some seconds. After a late part the step is lost, so the next ones do not wait long
-        const long long t = clock64() - t0;
-        if (t > 2000000000ll || (t > 2000000ll && *(const volatile uint32_t *) late != 0)) {
-            *(volatile uint32_t *) late = 1;
-            return;
-        }
-    }
-}
 
 static __device__ __forceinline__ float4 hc_mix_ldf4(const float * p) {
     float4 v;
@@ -154,7 +138,7 @@ static __global__ void hc_mix_host_q8(const hc_mix_args a, const hc_mix_host_arg
         float4 x;
         if constexpr (from_host) {
             if (tid == 0 && h.flag != nullptr) {
-                hc_mix_wait_host(h.flag, h.late);
+                ggml_cuda_wait_host(h.flag, h.late);
             }
             __syncthreads();
             HC_MIX_STAMP(1);

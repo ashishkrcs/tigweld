@@ -3,6 +3,7 @@
 #include "llama-batch.h"
 #include "llama-graph.h"
 #include "llama-kv-cells.h"
+#include "llama-kv-pages.h"
 #include "llama-kv-slots.h"
 #include "llama-memory.h"
 
@@ -121,7 +122,9 @@ public:
                        bool   is_indexer = false,
         // rows of the K and V tensors if they have a layout of their own, see set_k_layout and slots_init. 0: one row per cell
                    uint32_t   n_rows_k = 0,
-                   uint32_t   n_rows_v = 0);
+                   uint32_t   n_rows_v = 0,
+        // not nullptr: the tensors are in pages that can also be in host memory. For one stream, not with v_trans or n_rows_k
+        std::shared_ptr<llama_kv_pages> pages = nullptr);
 
     ~llama_kv_cache() = default;
 
@@ -178,11 +181,12 @@ public:
     // the cache keeps the cells, but it does not read, write or clear the data of K (see llama_memory_hybrid_idx::kpool_pack)
     void set_k_layout(size_t fixed, size_t row);
 
-    // a tensor of the cache: the first fixed bytes are always in use, then row bytes per cell
+    // a tensor of the cache: the first fixed bytes are always in use, then row bytes per cell. Only the first size bytes can be lent
     struct lent_tensor {
         ggml_tensor * tensor;
         size_t        fixed;
         size_t        row;
+        size_t        size;
     };
 
     // lend the memory of the free cells at the end to another user (see llama_moe_cache::elastic)
@@ -192,7 +196,7 @@ public:
     std::vector<lent_tensor> lend_cells(use_cells_cb use);
 
     // a tensor of the owner of the cache with data for each cell, lend_cells returns it too
-    void lend_also(ggml_tensor * tensor, size_t fixed, size_t row) { lent_also.push_back({ tensor, fixed, row }); }
+    void lend_also(ggml_tensor * tensor, size_t fixed, size_t row) { lent_also.push_back({ tensor, fixed, row, ggml_nbytes(tensor) }); }
 
     const llama_kv_cells & get_cells(llama_seq_id seq_id) const;
 
@@ -238,6 +242,12 @@ public:
     void slots_init(uint32_t kpool, uint32_t n_cache, uint32_t n_ring, bool no_alloc);
     llama_kv_slots * get_slots() const { return slots.get(); }
 
+    // the pages of long sequences, can be shared with the cache of the index keys
+    const std::shared_ptr<llama_kv_pages> & get_pages() const { return pages; }
+
+    // bytes of host memory that a sequence with n tokens needs on top of what the cache has now
+    size_t size_grow(uint32_t n) const;
+
     // before the graph of the ubatch in the cells of sinfo, takes the place of use_cells(n_kv, true)
     bool slots_prepare(const slot_info & sinfo, uint32_t n_kv);
 
@@ -270,8 +280,8 @@ public:
     // return empty vector on failure
     slot_info_vec_t prepare(const std::vector<llama_ubatch> & ubatches);
 
-    // before the first n cells are read or written, see lend_cells
-    void use_cells(uint32_t n, bool shrink);
+    // before the first n cells are read or written, see lend_cells. false: no memory for them, only with pages
+    bool use_cells(uint32_t n, bool shrink);
 
     bool update(llama_context * lctx, bool do_shift, const stream_copy_info & sc_info);
 
@@ -402,6 +412,8 @@ private:
     bool full_views = false;
 
     std::unique_ptr<llama_kv_slots> slots;
+
+    const std::shared_ptr<llama_kv_pages> pages;
 
     // the tensors of layer ikv that the graph writes the new rows to and reads from
     ggml_tensor * graph_k(int32_t ikv) const { return slots ? slots->graph_rows(ikv, 0) : layers[ikv].k; }

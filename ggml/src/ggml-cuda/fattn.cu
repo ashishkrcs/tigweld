@@ -9,6 +9,7 @@
 #include "fattn-vec.cuh"
 #include "fattn-gqa.cuh"
 #include "fattn-lists.cuh"
+#include "fattn-long.cuh"
 #include "fattn.cuh"
 #include "pp.cuh"
 
@@ -768,12 +769,31 @@ extern DECL_FATTN_MMA_F16_CASE(128, 128, 2, 16, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0);
 extern DECL_FATTN_MMA_F16_CASE(128, 128, 3, 16, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0);
 extern DECL_FATTN_MMA_F16_CASE(128, 128, 4, 16, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0);
 extern DECL_FATTN_MMA_F16_CASE(128, 128, 5, 16, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0);
+extern DECL_FATTN_MMA_F16_CASE(128, 128, 1, 16, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0);
+extern DECL_FATTN_MMA_F16_CASE(128, 128, 2, 16, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0);
+extern DECL_FATTN_MMA_F16_CASE(128, 128, 3, 16, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0);
+extern DECL_FATTN_MMA_F16_CASE(128, 128, 4, 16, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0);
+extern DECL_FATTN_MMA_F16_CASE(128, 128, 5, 16, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0);
+extern DECL_FATTN_MMA_F16_CASE(128, 128, 4,  4, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0);
+extern DECL_FATTN_MMA_F16_CASE(128, 128, 8,  4, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0);
 
 // TIGWELD_FATTN_Q4=1: the MMA kernel reads Q4_0 K/V in place, else it converts all of the K/V cells to FP16 first
+// =2: also with tiles of 3 to 5 tokens and 16 heads, and Q8_0 K/V with these tiles or with 4 heads and up to 8 tokens
+static int ggml_cuda_flash_attn_ext_mma_q4_mode() {
+    static const int mode = getenv("TIGWELD_FATTN_Q4") ? atoi(getenv("TIGWELD_FATTN_Q4")) : 0;
+    return mode;
+}
+
+// Q8_0 K/V with 4 Q heads per K/V head and few tokens, like the steps of a draft model
+static bool ggml_cuda_flash_attn_ext_mma_q8_gqa4(const ggml_tensor * dst) {
+    return ggml_cuda_flash_attn_ext_mma_q4_mode() > 1 && dst->src[1]->type == GGML_TYPE_Q8_0 &&
+        dst->src[0]->ne[2] == 4*dst->src[1]->ne[2] && dst->src[0]->ne[1] <= 8;
+}
+
 static bool ggml_cuda_flash_attn_ext_mma_q4_supported(const int device, const ggml_tensor * dst) {
-    static const bool enabled = getenv("TIGWELD_FATTN_Q4") && atoi(getenv("TIGWELD_FATTN_Q4")) > 0;
+    const int mode = ggml_cuda_flash_attn_ext_mma_q4_mode();
     const int cc = ggml_cuda_info().devices[device].cc;
-    if (!enabled || !GGML_CUDA_CC_IS_NVIDIA(cc) || !turing_mma_available(cc) || ggml_cuda_highest_compiled_arch(cc) != GGML_CUDA_CC_TURING) {
+    if (mode <= 0 || !GGML_CUDA_CC_IS_NVIDIA(cc) || !turing_mma_available(cc) || ggml_cuda_highest_compiled_arch(cc) != GGML_CUDA_CC_TURING) {
         return false;
     }
     const ggml_tensor * K    = dst->src[1];
@@ -781,11 +801,13 @@ static bool ggml_cuda_flash_attn_ext_mma_q4_supported(const int device, const gg
     const ggml_tensor * mask = dst->src[3];
     // the kernel reads the rows as 32-bit words
     const auto aligned = [](const ggml_tensor * t) { return (t->view_offs | t->nb[1] | t->nb[2] | t->nb[3]) % 4 == 0; };
-    return K->type == GGML_TYPE_Q4_0 && V->type == GGML_TYPE_Q4_0 && K->ne[0] == 128 && V->ne[0] == 128 && (K->data != V->data || K->data == nullptr) &&
+    const bool gqa4 = ggml_cuda_flash_attn_ext_mma_q8_gqa4(dst);
+    const bool q8 = K->type == GGML_TYPE_Q8_0 && mode > 1 && (gqa4 || dst->src[0]->ne[2] > 8*K->ne[2]) && mask && mask->type == GGML_TYPE_F16;
+    return (K->type == GGML_TYPE_Q4_0 || q8) && V->type == K->type && K->ne[0] == 128 && V->ne[0] == 128 && (K->data != V->data || K->data == nullptr) &&
         aligned(K) && aligned(V) &&
         mask && mask->ne[2] == 1 && dst->src[5] == nullptr && !ggml_flash_attn_ext_has_bias(dst) &&
         ggml_get_op_params_f32(dst, 1) == 0.0f && ggml_get_op_params_f32(dst, 2) == 0.0f &&
-        K->ne[1] % FATTN_KQ_STRIDE == 0 && ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(cc, dst) == 8;
+        K->ne[1] % FATTN_KQ_STRIDE == 0 && ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(cc, dst) == (gqa4 ? 4 : 8);
 }
 
 // tokens per tile of 16 heads, by the times of an RTX 2070
@@ -801,23 +823,43 @@ static int ggml_cuda_flash_attn_ext_mma_q4_tile(const int64_t n_tokens, const in
     return n_tokens < 448 ? 4 : 5;
 }
 
+// tiles of n_tile tokens and 16 heads
+template<ggml_type type>
+static void ggml_cuda_flash_attn_ext_mma_q_gqa16(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const int n_tile) {
+    switch (n_tile) {
+        case 1: ggml_cuda_flash_attn_ext_mma_f16_case<128, 128, 1, 16, type, type>(ctx, dst); return;
+        case 2: ggml_cuda_flash_attn_ext_mma_f16_case<128, 128, 2, 16, type, type>(ctx, dst); return;
+        case 3: ggml_cuda_flash_attn_ext_mma_f16_case<128, 128, 3, 16, type, type>(ctx, dst); return;
+        case 4: ggml_cuda_flash_attn_ext_mma_f16_case<128, 128, 4, 16, type, type>(ctx, dst); return;
+        case 5: ggml_cuda_flash_attn_ext_mma_f16_case<128, 128, 5, 16, type, type>(ctx, dst); return;
+        default: GGML_ABORT("bad tile");
+    }
+}
+
 static void ggml_cuda_flash_attn_ext_mma_q4(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     constexpr ggml_type type = GGML_TYPE_Q4_0;
     const int64_t n_tokens  = dst->src[0]->ne[1];
     const int64_t gqa_ratio = dst->src[0]->ne[2]/dst->src[1]->ne[2];
 
-    // TIGWELD_FATTN_Q4=2: also tiles of 3 to 5 tokens and 16 heads
-    static const int  mode = atoi(getenv("TIGWELD_FATTN_Q4"));
+    if (ggml_cuda_flash_attn_ext_mma_q8_gqa4(dst)) {
+        if (n_tokens <= 4) {
+            ggml_cuda_flash_attn_ext_mma_f16_case<128, 128, 4, 4, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0>(ctx, dst);
+        } else {
+            ggml_cuda_flash_attn_ext_mma_f16_case<128, 128, 8, 4, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0>(ctx, dst);
+        }
+        return;
+    }
 
+    const int mode = ggml_cuda_flash_attn_ext_mma_q4_mode();
     if (mode > 1 && gqa_ratio > 8) {
         // 11 to 15: always tiles of 1 to 5 tokens
-        switch (mode > 10 ? mode - 10 : ggml_cuda_flash_attn_ext_mma_q4_tile(n_tokens, dst->src[1]->ne[1])) {
-            case 1: ggml_cuda_flash_attn_ext_mma_f16_case<128, 128, 1, 16, type, type>(ctx, dst); return;
-            case 2: ggml_cuda_flash_attn_ext_mma_f16_case<128, 128, 2, 16, type, type>(ctx, dst); return;
-            case 3: ggml_cuda_flash_attn_ext_mma_f16_case<128, 128, 3, 16, type, type>(ctx, dst); return;
-            case 4: ggml_cuda_flash_attn_ext_mma_f16_case<128, 128, 4, 16, type, type>(ctx, dst); return;
-            case 5: ggml_cuda_flash_attn_ext_mma_f16_case<128, 128, 5, 16, type, type>(ctx, dst); return;
+        const int n_tile = mode > 10 ? std::min(mode - 10, 5) : ggml_cuda_flash_attn_ext_mma_q4_tile(n_tokens, dst->src[1]->ne[1]);
+        if (dst->src[1]->type == GGML_TYPE_Q8_0) {
+            ggml_cuda_flash_attn_ext_mma_q_gqa16<GGML_TYPE_Q8_0>(ctx, dst, n_tile);
+        } else {
+            ggml_cuda_flash_attn_ext_mma_q_gqa16<type>(ctx, dst, n_tile);
         }
+        return;
     }
 
     // each tile reads all K/V cells of a head, so take the shape with the fewest tiles
@@ -1320,7 +1362,7 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
     return f16_extra.end - (uintptr_t) dst->data;
 }
 
-// only the Q4_0 kernel takes the number of visible cells per query instead of a mask
+// only the kernels for K/V in Q4_0 take the number of visible cells per query instead of a mask
 static bool ggml_cuda_flash_attn_ext_mask_lens(const ggml_tensor * dst) {
     return dst->src[3] && dst->src[3]->type == GGML_TYPE_I32 && !ggml_flash_attn_ext_has_lists(dst);
 }
@@ -1333,6 +1375,10 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
         return;
     }
     if (ggml_cuda_flash_attn_ext_mask_lens(dst)) {
+        if (ggml_cuda_flash_attn_ext_long_supported(ctx.device, dst)) {
+            ggml_cuda_flash_attn_ext_long(ctx, dst);
+            return;
+        }
         GGML_ASSERT(ggml_cuda_flash_attn_ext_mma_q4_supported(ctx.device, dst));
         ggml_cuda_flash_attn_ext_mma_q4(ctx, dst);
         return;

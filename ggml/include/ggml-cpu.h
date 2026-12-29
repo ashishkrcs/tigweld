@@ -161,7 +161,7 @@ extern "C" {
     // dst: F32 [n_embd, n_tokens]
     // src: input F32 [n_embd, n_tokens], selected experts I32 [n_used, n_tokens], weights F32 [1, n_used, n_tokens], optional map I32 [1, n_expert] with -1 for the experts to skip
     // the down projections are by columns, in the same number of bytes: most hidden units are zero and their columns are not read
-    // the result does not depend on the number of threads or on the other tokens. The layers that share a work cannot run at the same time
+    // the result does not depend on the number of threads, its last bits can depend on the other tokens. The layers that share a work cannot run at the same time
     struct ggml_cpu_moe_relu;
     struct ggml_cpu_moe_relu_work;
     struct ggml_cpu_moe_relu_params {
@@ -193,7 +193,7 @@ extern "C" {
     GGML_BACKEND_API void ggml_cpu_moe_relu_compute(struct ggml_tensor * dst, int ith, int nth, void * userdata);
 
     // some neurons of a SwiGLU FFN (without bias), packed for the CPU and computed as a ggml_custom_4d op with GGML_N_TASKS_MAX and the ggml_cpu_ffn as its data
-    // dst: F32 [n_embd, n_tokens], src: input F32 [n_embd, n_tokens]
+    // dst: F32 [n_embd, n_tokens], or BF16 with up to 8 tokens, src: input F32 or Q8_K [n_embd, n_tokens]
     // the data of the matrices must be in host memory, it is copied. first and n are multiples of 256. The FFNs that share a work cannot run at the same time
     struct ggml_cpu_ffn;
     struct ggml_cpu_ffn_work;
@@ -201,12 +201,14 @@ extern "C" {
     GGML_BACKEND_API double ggml_cpu_ffn_bytes    (enum ggml_type type, int64_t n); // the packed size of n values
     GGML_BACKEND_API struct ggml_cpu_ffn_work * ggml_cpu_ffn_work_new (void);
     GGML_BACKEND_API void                       ggml_cpu_ffn_work_free(struct ggml_cpu_ffn_work * work);
+    GGML_BACKEND_API size_t                     ggml_cpu_ffn_ahead    (const struct ggml_cpu_ffn_work * work); // TIGWELD_FFN_AHEAD: bytes that can be in the caches when an op starts
     GGML_BACKEND_API struct ggml_cpu_ffn * ggml_cpu_ffn_new(const struct ggml_tensor * gate, const struct ggml_tensor * up, const struct ggml_tensor * down,
         int64_t first, int64_t n, struct ggml_cpu_ffn_work * work);
     GGML_BACKEND_API void   ggml_cpu_ffn_free   (struct ggml_cpu_ffn * ffn);
     GGML_BACKEND_API size_t ggml_cpu_ffn_size   (const struct ggml_cpu_ffn * ffn);
     GGML_BACKEND_API void   ggml_cpu_ffn_skip   (struct ggml_cpu_ffn * ffn, int64_t n); // compute without the first n of its neurons
     GGML_BACKEND_API void   ggml_cpu_ffn_set_next(struct ggml_cpu_ffn * ffn, const struct ggml_cpu_ffn * next); // TIGWELD_FFN_AHEAD: read weights of next into the L3 caches after ffn
+    GGML_BACKEND_API void   ggml_cpu_ffn_set_work(struct ggml_cpu_ffn * ffn, struct ggml_cpu_ffn_work * work);
     GGML_BACKEND_API void   ggml_cpu_ffn_compute(struct ggml_tensor * dst, int ith, int nth, void * userdata);
 
     //

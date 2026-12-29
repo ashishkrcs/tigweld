@@ -3,6 +3,7 @@
 #include "llama.h"
 
 #include "ggml-cpp.h"
+#include "ggml-cuda.h"
 #include "ggml-split-head.h"
 
 #include <cstdint>
@@ -53,9 +54,12 @@ private:
     ggml_split_head         split  = {};
     ggml_backend_buffer_ptr buf_rows;         // pinned copy of the output matrix
 
+    const ggml_backend_cuda_tiles_i * tiles = nullptr; // rows is in tiles, see TIGWELD_TILES
+
     std::vector<llama_token> list;
     std::vector<uint32_t>    has;    // a bit per token of the vocabulary
     std::vector<char>        staging;
+    std::vector<char>        staging_tiles;
     size_t n_fixed = 0;
     size_t next    = 0;              // the entry that the next new token replaces
 

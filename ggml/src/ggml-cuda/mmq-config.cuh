@@ -330,10 +330,25 @@ static constexpr __host__ __device__ tile_x_sizes mmq_get_dp4a_tile_x_sizes(ggml
     }
 }
 
+// 32 bit elements of the grid that the MMA tile loader of a type reads from shared memory behind the x tile, see mmq-load-grid.cuh
+static constexpr __host__ __device__ int ggml_cuda_mmq_get_table_size(const ggml_type type) {
+#ifndef GGML_USE_HIP
+    switch (type) {
+        case GGML_TYPE_IQ2_XXS: return 256;
+        case GGML_TYPE_IQ2_XS:  return 512  + 512;
+        case GGML_TYPE_IQ2_S:   return 1024 + 512;
+        case GGML_TYPE_IQ3_XXS: return 256;
+        case GGML_TYPE_IQ3_S:   return 512;
+        default:                break;
+    }
+#endif // GGML_USE_HIP
+    return 0;
+}
+
 // FIXME temporary until all combinations of data types and GPUs can use the MMA data layout
 static __host__ int ggml_cuda_mmq_get_nbytes_shared_x(const ggml_cuda_mmq_config & config, const int cc) {
     if (config.use_mma_data_layout(cc)) {
-        return config.I * ggml_cuda_mmq_get_sram_stride(config.sram_layout) * 4;
+        return (config.I * ggml_cuda_mmq_get_sram_stride(config.sram_layout) + ggml_cuda_mmq_get_table_size(config.type)) * 4;
     }
     const tile_x_sizes txs = mmq_get_dp4a_tile_x_sizes(config.type, config.I);
     return (txs.qs + txs.dm + txs.sc) * 4;

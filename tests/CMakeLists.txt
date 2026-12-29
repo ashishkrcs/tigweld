@@ -396,8 +396,23 @@ llama_build(test-backend-allreduce.cpp LINK ggml)
 llama_build_and_test(test-moe-cache-ops.cpp)
 llama_build(test-moe-cache-elastic.cpp) # needs a model, see the usage
 
+# K and V of a long sequence in the memory of the device and of the host, with a stand-in for the device
+if (NOT WIN32)
+    llama_build_and_test(test-kv-pages.cpp)
+endif()
+
 # weights streamed to a CUDA device, skipped without one
 llama_build_and_test(test-cuda-weight-ring.cpp LINK ggml)
+# device memory with two addresses, skipped without a device that has it
+llama_build_and_test(test-cuda-pages.cpp LINK ggml)
+# device memory that the driver can take back, skipped without a device that has it
+llama_build_and_test(test-cuda-loan.cpp LINK ggml)
+# weights in another order for matmuls with few columns, skipped without a device that has them
+llama_build_and_test(test-cuda-tiles.cpp LINK ggml)
+# attention over many K/V cells, skipped without a device that has the kernel
+llama_build_and_test(test-cuda-attn-long.cpp LINK ggml)
+# neurons of an FFN on the CPU, skipped without AVX2
+llama_build_and_test(test-cpu-ffn.cpp LINK ggml Threads::Threads)
 
 llama_build_and_test(test-sleep.cpp LINK ggml)
 llama_build_and_test(test-backend-sched.cpp LINK ggml)

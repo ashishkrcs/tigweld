@@ -520,7 +520,8 @@ bool ggml_cuda_mul_mat_vec_q_wide_supported(
 bool ggml_cuda_mul_mat_vec_q_wide_try(
         const ggml_type type, const void * x, const void * y, float * dst, const int64_t ncols_x, const int64_t nrows, const int64_t ncols,
         const size_t row_size, const int64_t stride_col_y, const int64_t stride_col_dst, cudaStream_t stream) {
-    if (ggml_cuda_mul_mat_vec_q_lane_try(type, x, y, dst, ncols_x, nrows, ncols, row_size, stride_col_y, stride_col_dst, stream)) {
+    if (ggml_cuda_mul_mat_vec_q_flow_try(type, x, y, dst, ncols_x, nrows, ncols, stride_col_y, stride_col_dst, stream) ||
+        ggml_cuda_mul_mat_vec_q_lane_try(type, x, y, dst, ncols_x, nrows, ncols, row_size, stride_col_y, stride_col_dst, stream)) {
         return true;
     }
     if (!ggml_cuda_mul_mat_vec_q_wide_supported(type, x, ncols_x, nrows, ncols)) {

@@ -45,11 +45,24 @@ Qwen4: 59.5 -> 45.3 to 46.2 ms per step with the same context and the same promp
 
 ### A model that does not fit in the RAM
 
-The file of Nano has 34.1 GB (31.7 GiB). The PC has 32 GiB of RAM, of which Linux and all programs together can use 30.8 GiB. So the most used experts are on the card, the next ones in pinned RAM, and the rest is read from the SSD when it is needed. While the model writes, a use count with two half-lives (64 and 8,192 tokens) decides who stays in RAM: one follows the text, the other one keeps the favorites. While a long prompt is read, those stay that are probably needed again soonest. When another program needs RAM, the store gives some back and takes it again later. It looks 4 times a second and waits for the end of the batch that runs.
+The file of Nano has 34.1 GB (31.7 GiB). The PC has 32 GiB of RAM, of which Linux and all programs together can use 30.8 GiB. So the most used experts are on the card, the next ones in pinned RAM, and the rest is read from the SSD when it is needed. While the model writes, three use counts decide who stays in RAM. In the first one a use counts half after 64 tokens, so it follows the text. In the second one that takes 8,192 tokens, so it keeps the favorites. The third one (1,024 tokens) counts only the tokens that the model writes. While a long prompt is read, those stay that are probably needed again soonest. When another program needs RAM, the store gives some back and takes it again later. It looks 4 times a second and waits for the end of the batch that runs.
 
 While the model writes in a chat of 292,000 tokens, 45 to 49% of the expert uses are on the card, nearly all others in RAM, and 0.6 to 2.5% come late from the SSD.
 
 `TIGWELD_MOE_STORE_MIB` and the other `TIGWELD_MOE_STORE_` switches. Code: `src/llama-moe-store.cpp`. Related work: ChonkStream, Strata, MoE-Infinity, ProMoE.
+
+### What a prompt may push out
+
+A large batch of a prompt uses nearly all experts of a layer. The answer after it uses only a few of them, and other ones. If the prompt simply takes all places, the first steps of the answer wait for the SSD. These rules are for that:
+
+- The last large batch of a prompt does not push the experts out of RAM that the answer will probably need. After it, the 600 most used ones that are missing are read again in the background.
+- For the places on the card, a whole batch of a prompt counts like 16 written tokens. The places that a prompt had borrowed are not filled at once with the first experts that are missing, but step by step with those that are used often.
+- An expert in borrowed card memory has no second copy in RAM. That was 1.15 GB of the same bytes twice. It goes back to RAM before the owner of the memory needs it.
+- A block of RAM that holds experts of one size can change to another size.
+
+The test is a recorded session of an agent with Nano: 38 requests, 181,000 tokens to read and 17,600 to write, with the same text each time. The rules for the card alone, turned on and off from answer to answer (29 pairs): 4.0 +- 0.6% less time to write. From the version of December 27 to the one of December 29 the time that a step waits for the SSD went from 3.1 to 0.9 ms, with the same amount of RAM for experts. That is one run each, with all changes together. In an earlier test the rules for the RAM alone, without the third point of this list, brought 3.5 -> 2.3 ms.
+
+`TIGWELD_MOE_STORE_LAST`, `TIGWELD_MOE_STORE_REFILL`, `TIGWELD_MOE_STORE_MOVE`, `TIGWELD_MOE_LENT_ONLY`, `TIGWELD_MOE_PROMPT_USES`, `TIGWELD_MOE_FILL`, `TIGWELD_MOE_SWAP_AFTER`.
 
 ### The output matrix is split
 
@@ -71,9 +84,10 @@ The weights of the image encoder stay in the file and go to the card layer by la
 | Model | Image | Card | CPU | Free card memory that it needs while it runs |
 |---|---|---|---|---|
 | Qwen4 | 1920 x 1080 | 2.3 s with the model loaded | 36.6 s (8 threads, low priority) | about 325 MiB (calculated), with the [smaller image file](../../scripts/tigweld/README.md#model-files) |
-| Nano | 1280 x 720 | 1.8 to 1.9 s, with or without the model loaded | 47.2 s (12 threads, low priority) | 208 MiB |
+| Nano | 1280 x 720 | 1.8 to 1.9 s, with or without the model loaded | 47.2 s (12 threads, low priority) | 48 MiB |
+| Glimmer | 1280 x 720 | 1.8 s with the model loaded | 31 s (12 threads, with the model loaded) | 48 MiB |
 
-The first images after a start take longer, up to 3.9 s with Nano, because their weights are not in RAM yet. The times on the CPU are without the language model next to it.
+The first images after a start take longer, up to 3.9 s with Nano, because their weights are not in RAM yet. The times of Qwen4 and Nano on the CPU are without the language model next to it.
 
 `TIGWELD_MMPROJ_HOST`. Code: `tools/mtmd/mtmd-subcontext.cpp`.
 
@@ -85,6 +99,8 @@ The CPU computes the experts that are not on the card, so a step goes back and f
 
 Qwen4: -0.41 +- 0.02 ms per step (30K tokens of chat). If the CPU is late by more than about a second, the request ends with an error, and the next one goes on from the last checkpoint.
 
+A kernel that waits has three rules. The first and the third one come from tests that failed, the second one from a review of the code. If its blocks also wait for each other, it needs a cooperative launch. It must leave a unit of the card (SM) free if the CPU can need the result of another kernel meanwhile. And the other kernel must be able to start there: a unit changes its split of cache and shared memory only while it is idle, so the other kernel has to be content with the split that is there.
+
 `TIGWELD_ONE_LAUNCH`, `TIGWELD_ROUTER_HOST`, `TIGWELD_ROUTER_FLAG`, `TIGWELD_HC_HOST`. Code: `ggml/src/ggml-backend.cpp`. Related work: Ostinato, Strata, Basalt.
 
 ### Kernels for 1 to 8 tokens
@@ -93,7 +109,9 @@ While a model writes, a step has 1 to 8 rows. A chain of small kernels reads the
 
 Qwen4: 26.5 -> 23.9 ms per step (4K tokens of chat). Glimmer: new kernels for 1 to 3 bits on the card and on the CPU together 341 to 346 -> 172 to 174 ms per step with 4 drafts. Nano: the second matrix of the experts of a layer 67.2 -> 32.1 us for one token (the kernel alone), because the 16 lanes that work together no longer read from the same banks of the shared memory.
 
-`TIGWELD_ROUTER_FUSE`, `TIGWELD_GDN_FUSE`, `TIGWELD_HC_FUSE`, `TIGWELD_ATTN_FUSE`, `TIGWELD_NEMO_FUSE`, `TIGWELD_MOE_RELU`, `TIGWELD_MMVQ_FEW`, `TIGWELD_MMVQ_WIDE`, `TIGWELD_MMVF_FEW`, `TIGWELD_MOE_FEW`, `TIGWELD_CPU_FEW`. Code: `ggml/src/ggml-cuda/q8-share.cu`, `attn-front.cu`, `mmvq-wide.cu`, `nemo.cuh`, `moe-relu.cuh`, `ggml/src/ggml-cpu/few-rows.cpp`.
+Two newer kernels are for Nano. One does all the work between two layers, from the sum of the experts to the router of the next layer: 26 operations in one launch, 2.3% less time per step, and another 0.6% since it writes its results straight to RAM. The other one loads low-bit weights as one steady stream of whole cache lines, and several matrices with the same input share one launch: 1.9% less. Both were turned on and off within the same session, the error of these numbers is about 0.3%.
+
+`TIGWELD_ROUTER_FUSE`, `TIGWELD_GDN_FUSE`, `TIGWELD_HC_FUSE`, `TIGWELD_ATTN_FUSE`, `TIGWELD_NEMO_FUSE`, `TIGWELD_MOE_RELU`, `TIGWELD_MMVQ_FEW`, `TIGWELD_MMVQ_WIDE`, `TIGWELD_MMVQ_FLOW`, `TIGWELD_MMVF_FEW`, `TIGWELD_MOE_FEW`, `TIGWELD_CPU_FEW`. Code: `ggml/src/ggml-cuda/q8-share.cu`, `attn-front.cu`, `mmvq-wide.cu`, `mmvq-flow.cu`, `nemo.cuh`, `nemo-hand.cuh`, `moe-relu.cuh`, `ggml/src/ggml-cpu/few-rows.cpp`.
 
 ### Zeros are skipped
 
@@ -103,13 +121,15 @@ Part of the expert store (`TIGWELD_MOE_STORE_MIB`). Code: `ggml/src/ggml-cpu/moe
 
 ### Dense layers are split by neurons
 
-Glimmer has no experts, and 3.2 GiB of its feed-forward weights have no fixed place on the card. These matrices are split by neurons: the card computes some of them and the CPU the others, at the same time. Three more things take work from the CPU:
+Glimmer has no experts, and 5.2 GiB of its feed-forward weights have no fixed place on the card (2.9 GiB with 400K of context). These matrices are split by neurons: the card computes some of them and the CPU the others, at the same time. Five more things take work from the CPU:
 
 - Chat memory that is still empty holds weights: 147 to 149 -> 101 to 103 ms per step at the start of a chat with 400K of context.
 - In each step some weights (917 MiB in this test) go over PCIe into a small ring while the CPU works on others: 89 to 94 -> 80 to 81 ms.
+- All of the free card memory is one connected area. The chat memory for 1M tokens takes 3.7 GiB, in pages of 2 MiB. The pages that the chat has not reached yet get a second address right behind the other weights, the last ones first. With each 14,563 tokens 52 MiB go back to the chat, and the next one of 72 plans says which weights leave. With a limit of 1M tokens, a chat of 382,905 tokens took 93 ms per step without this and 84 ms with it. Up to 400K tokens the higher limit costs almost no time.
+- 168 MiB are in managed memory. The driver takes them back when another program needs card memory, and the CPU computes these parts until they return. A missing part of 28 MiB costs about 1 ms per step.
 - A planner simulates a step and decides who computes what.
 
-`TIGWELD_FFN_CPU_MIB`, `TIGWELD_FFN_LEND`, `TIGWELD_FFN_RING`. Code: `src/llama-ffn-split.cpp`, `ggml/src/ggml-cpu/ffn-host.cpp`. Related work: PowerInfer.
+`TIGWELD_FFN_CPU_MIB`, `TIGWELD_FFN_LEND`, `TIGWELD_FFN_RING`, `TIGWELD_FFN_POOL`, `TIGWELD_FFN_LOAN_MIB`. Code: `src/llama-ffn-split.cpp`, `ggml/src/ggml-cpu/ffn-host.cpp`. Related work: PowerInfer.
 
 ### The CPU reads ahead
 
@@ -129,6 +149,18 @@ The keys and values are in NVFP4, a format with 4 bits. This model was trained f
 
 `TIGWELD_KV_SLOTS`, `TIGWELD_QSA_ONE`, `TIGWELD_QSA_SCAN`, and `TIGWELD_KPOOL_PACK`, which the others need. Code: `src/llama-kv-slots.cpp`, `ggml/src/ggml-cuda/qsa-scan.cuh`. Related work: Basalt, PolyStrata, QEngine, Qwen4-8G-Turbo, AVSG.
 
+### Chat memory in two places
+
+Nano needs 6,120 bytes of chat memory per token: K, V and search keys of 8 attention layers and of the draft layer. For 1M tokens that is 6.0 GiB, and the card has to hold much more than that. But an attention layer reads only 2,048 rows for a new token, however long the chat is.
+
+So the chat memory has addresses for all 1M tokens and is made of pages of 2 MiB. Each page is on the card or in RAM, and the kernels do not know which: the card reads both at the same addresses. The start script gives it room for 400,640 tokens on the card. Up to about 399,000 tokens all pages are there, and nothing is different from before. In a longer chat all search keys stay on the card, because the search reads every one of them. The oldest rows of K and V stay there too, the newer ones are in RAM. A full chat of 1M tokens needs 3.7 GiB of RAM for that.
+
+One chat grew to 1,026,155 tokens (public source text, one run): read at 1,748 tok/s up to 349K tokens, 1,152 at 700K, 923 at 1M; an agent wrote 82, 64 and 56 tok/s there; all 56 questions about hidden facts were answered right.
+
+Things we learned: a recorded list of kernels stays right when a page changes its place. One copy call that touches pages of both kinds crashes in the driver, so a copy is split at each page that is in RAM. How much of the chat memory is on the card hardly matters for the speed of writing: with room for 220,160 tokens a chat of 292,000 tokens wrote at 80 and 83 tok/s, with room for 400,640 at 83 and 84. Reading gets a little slower when a part of it is in RAM.
+
+`TIGWELD_KV_DEVICE_CELLS`. Code: `src/llama-kv-pages.cpp`, `ggml/src/ggml-cuda/pages.cuh`. Related work: AVSG.
+
 ### A search that reads half of the bytes
 
 To find the best 512 of 262,144 blocks, a kernel first scans a copy of the keys with 4 bits and one error value per key. Only keys that can still win get their exact score: 69 in place of 136 bytes per key. The limit is a statistical one, 6 times the usual error of a key. No list was wrong in our tests, which is no proof. While the search runs, one part of the card already reads the blocks from RAM that are almost surely in the list.
@@ -141,7 +173,7 @@ This search is used while the model writes, in chats of 65,536 tokens and more. 
 
 The attention of Nano picks the best 2,048 keys for each token. llama.cpp turns this into a mask over the whole chat, and for this model its attention reads every cell. Here the search gives a list, and the attention reads only those rows. In a test of one layer with made-up data, 256 tokens and 131,072 keys, search and attention together took 3.7 ms with lists and 21.4 ms with masks. The attention skipped the masked cells there too, so most of the gain is in the search: 17.1 -> 1.7 ms. The two ways do not pick exactly the same keys: 169 of 524,288 were different, most likely because the scores are rounded in another way.
 
-The search takes a random sample to guess a limit, keeps the keys above it and sorts only these. Tokens with a bad guess go through a slower exact way. In two prompts with 268,000 tokens together no token needed it.
+The search takes a random sample to guess a limit, keeps the keys above it and sorts only these. Tokens with a bad guess go through a slower exact way. In two prompts with 268,000 tokens together no token needed it. At the end of a chat of 1M tokens it was needed in 7 of 97,896 searches (one search for each token and layer).
 
 `TIGWELD_INDEXER_LISTS`. Code: `ggml/src/ggml-cuda/lightning-indexer.cu`, `ggml/src/ggml-cuda/fattn-lists.cu`. Related work: Scream-P100 has the same kind of search and attention over the list. llama.cpp #35176 lets the attention of this model skip the masked cells, and that change is in here too.
 
@@ -149,11 +181,15 @@ The search takes a random sample to guess a limit, keeps the keys above it and s
 
 For Glimmer there is a new attention kernel for K/V in Q4_0. It loads K and V in a faster way, multiplies K and Q in INT8 on the tensor cores and stops at the last cell that is in use. One layer, the kernel alone, 512 tokens over 41K / 131K / 393K cells that are all in use: 16.2 / 52.0 / 158.0 -> 10.5 / 34.0 / 103.5 ms. Half of the gain comes from the loading.
 
-In a test of the whole attention with made-up data the error was the same as with FP16 (0.0002 to 0.0003). 13 of the 439 tests for attention with Q4_0 in `test-backend-ops` are above their limit (error 0.0009 to 0.036, limit 0.0005). In all 13, K is 0 and large values of V cancel out over many cells, so the error is in the sums and not in the INT8 product.
+In a test of the whole attention with made-up data the error was the same as with FP16 (0.0002 to 0.0003). All 404 tests for attention with Q4_0 in `test-backend-ops` pass with the switches of the start script (limit 0.0005), also the 14 of them in which large values of V cancel out over many cells.
 
 The sums are in FP32 now. With FP16 sums, attention that is spread evenly over 131,072 cells gave only 72% of the right value in batches of 512 tokens. That was a test with made-up data. With random data, and with the 1 to 8 tokens of a writing step, the value was right.
 
-`TIGWELD_FATTN_Q4`, `TIGWELD_MASK_LENS`. Code: `ggml/src/ggml-cuda/fattn-mma-f16.cuh`. Related work: llama.cpp #35562 and #35767 for the sums.
+In a very long chat this kernel still takes most of the time. A second one reads the cells of both K/V heads at once, so each row comes from the card memory in one piece, loads the next cells while it computes, and keeps its loop below 16 KB, the size of the instruction cache of a quarter of an SM. One layer, the kernel alone, 196,608 cells with 4 / 5 / 6 / 8 / 512 tokens: 0.43 / 0.63 / 0.81 / 0.81 / 51.6 -> 0.29 / 0.42 / 0.42 / 0.51 / 29.5 ms.
+
+FP16 sums cannot hold many cells, and FP32 sums take twice the time. So this kernel adds in FP16 for 1,024 cells, then it moves the sums to a second set with a factor of 1/256, and no block takes more than 65,536 cells. In a simulation with real K, V and Q from a chat of 1.06M tokens its error is 0.2% per layer. The 4 bits of K alone cost 6.6%. Such a move first took 19 us, because each of the 64 values of a thread was read alone and waited for its answer. Now 32 are read at a time, and it takes about 4 us.
+
+`TIGWELD_FATTN_Q4`, `TIGWELD_FATTN_LONG`, `TIGWELD_MASK_LENS`. Code: `ggml/src/ggml-cuda/fattn-mma-f16.cuh`, `ggml/src/ggml-cuda/fattn-long.cu`. Related work: llama.cpp #35562 and #35767 for the sums.
 
 ## Prompts
 
@@ -167,9 +203,19 @@ Qwen4, 120K tokens: 903 -> 1,264 tok/s in a first round and 1,314 -> 2,219 tok/s
 
 ### Large batches in a small buffer
 
-A batch of 4,096 tokens needs a compute buffer that did not fit next to 400K of chat memory. The recurrent and the dense blocks of Nano now compute a batch in parts of 512 tokens, and values that live only inside a fused kernel get no memory. The buffer has 584 MiB. A prompt of 286,000 tokens: 902 -> 1,399 to 1,445 tok/s, with some other changes of that day.
+A batch of 4,096 tokens needs a compute buffer that did not fit next to 400K of chat memory. The recurrent and the dense blocks of Nano now compute a batch in parts of 512 tokens, and values that live only inside a fused kernel get no memory. The buffer has 608 MiB now (584 on December 27). A prompt of 286,000 tokens: 902 -> 1,399 to 1,445 tok/s, with some other changes of that day.
 
 `TIGWELD_NEMO_PART`, `TIGWELD_NO_MEMORY`. The recurrent layer computes many tokens at once, an idea from Basalt.
+
+### Weights are unpacked once per batch
+
+A matrix with 2 to 4 bits has to be unpacked before the tensor cores can use it. The usual kernels do that again for every 128 tokens. In a batch of 4,096 tokens the large dense matrices of Nano are now unpacked once, into 8-bit numbers in the order in which the registers want them. After that a kernel has nothing to do but products and sums. All matrices of a recurrent layer with 4,096 tokens: 16.0 -> 7.6 ms in IQ3_S and 14.4 -> 7.6 ms in Q8_0.
+
+The attention over lists has a kernel for large batches too. 1,024 tokens: 4.2 -> 1.6 ms in a chat of 24,576 tokens and 13.0 -> 2.7 ms with 200,000.
+
+The numbers of a batch are rounded a little differently then. Over 20,300 positions the next-word probabilities differ by a KL divergence of 0.0023. Two runs with the same settings differ by 0.0015, because an expert is computed by the card in one run and by the CPU in the next one.
+
+`TIGWELD_PP=3592`. Code: `ggml/src/ggml-cuda/pp-packed.cu`, `ggml/src/ggml-cuda/fattn-lists-pp.cuh`.
 
 ### A table of 41 GB that stays on the SSD
 
@@ -209,7 +255,9 @@ The server has one slot, and an agent is the user.
 - **Threads fixed to cores, core scheduling, huge pages** (Glimmer). Fixed threads: no gain in the model, 6 to 9% slower in a loop of the CPU kernels. Core scheduling: 25% slower in the same loop. Huge pages: less than 1%.
 - **Compressing weights without loss** (Glimmer). A sample of the file could shrink by only 3.6 to 5.5%.
 - **Stopping early in the first matrix of an expert** (Nano). A safe limit could prove a zero for only 1 to 2% of the rows.
-- **Giving pinned RAM back from another thread.** The driver waits for the card, the card waited for experts, and the experts waited for the driver. Only the thread that computes may do it now.
+- **Giving pinned RAM back from another thread.** The driver waits for the card, the card waited for experts, and the experts waited for the driver. Now it happens only while no batch runs.
+- **Batches of 6,144 tokens** (Nano). They read 3% faster, but the larger buffer takes places from the experts, and the whole session took as long as with 4,096.
+- **Less chat memory on the card** to have more room for experts (Nano). No gain in a chat of 292,000 tokens.
 - **A sample at equal distances** for the key search. Tables have a period, and the sample saw the same column each time. It is random now.
 
 ## Related work

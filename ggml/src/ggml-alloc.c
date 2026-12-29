@@ -49,7 +49,16 @@ bool ggml_op_can_inplace(enum ggml_op op) {
 }
 
 // TIGWELD_PARTS: the residual of a large batch is updated in place, without a mixing matrix each value only depends on its old value
+// TIGWELD_FFN_CPU_MIB: a gated unit takes the place of one of its two inputs. It is for CPU and CUDA only, other backends have no such kernel
 static bool ggml_node_can_inplace(const struct ggml_tensor * node) {
+    if (node->op == GGML_OP_GLU) {
+        static int enabled = -1;
+        if (enabled < 0) {
+            const char * env = getenv("TIGWELD_FFN_CPU_MIB");
+            enabled = env != NULL && atoi(env) > 0;
+        }
+        return enabled;
+    }
     if (node->op == GGML_OP_DSV4_HC_POST) {
         static int enabled = -1;
         if (enabled < 0) {

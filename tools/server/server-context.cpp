@@ -2699,8 +2699,15 @@ private:
     int32_t make_ram_room(server_slot & slot, int32_t n_tokens) {
         auto & checkpoints = slot.prompt.checkpoints;
 
+        // the experts in RAM make room for K and V, nothing else has to leave for that part
+        const size_t spare = llama_state_grow_spare(ctx_tgt);
+        const auto size_rows = [&](int32_t n) {
+            const size_t size = get_grow_size(slot, n);
+            return size - std::min(size, spare);
+        };
+
         // with the next checkpoint
-        const size_t size = get_grow_size(slot, n_tokens) + (checkpoints.empty() ? 0 : checkpoints.back()->size());
+        const size_t size = size_rows(n_tokens) + (checkpoints.empty() ? 0 : checkpoints.back()->size());
 
         // a paused request gives its RAM first, its tokens can be computed again
         if (background && server_ram_room() < size && !(background_cache->states.empty() && background->preempt_checkpoints.empty())) {
@@ -2719,7 +2726,7 @@ private:
         }
 
         const size_t room = llama_state_grow_room();
-        while (n_tokens > 0 && get_grow_size(slot, n_tokens) > room) {
+        while (n_tokens > 0 && size_rows(n_tokens) > room) {
             n_tokens -= std::min(n_tokens, 1024);
         }
         return n_tokens;
@@ -4804,6 +4811,9 @@ private:
 
                 metrics_flush_idle();
                 spec_tr.idle();
+                if (ctx_tgt != nullptr) {
+                    llama_moe_idle(ctx_tgt);
+                }
 
                 return; // skip further processing
 
@@ -5779,6 +5789,8 @@ private:
                         return false;
                     };
 
+                    const auto n_tokens_done = slot.prompt.n_tokens();
+
                     // add prompt tokens for processing in the current batch
                     while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch_late) {
                         // get next token to process
@@ -5786,6 +5798,7 @@ private:
                         if (cur_tok == LLAMA_TOKEN_NULL) {
                             const int res = join_mtmd ? join_mtmd_chunk(slot, n_batch, n_tokens_prev) : 0;
                             if (res < 0) {
+                                slot.prompt.tokens.keep_first(n_tokens_done); // the tokens that have left the batch are not in the memory
                                 send_error(slot, "failed to process mtmd chunk", ERROR_TYPE_SERVER);
                                 slot.release();
                                 return; // the slot is done, skip it entirely
@@ -6163,6 +6176,14 @@ private:
         for (int i = off; i < off + batch.view.size(); ++i) {
             has_output |= batch.tokens[i].output;
         }
+
+        int32_t n_after = 0;
+        for (const auto & slot : slots) {
+            if (slot.state == SLOT_STATE_PROCESSING_PROMPT) {
+                n_after += slot.task->n_tokens() - slot.prompt.n_tokens();
+            }
+        }
+        llama_set_tokens_after(ctx_tgt, n_after);
 
         // yield to the queue, so we can still handle metrics tasks while decoding
         // note: the sync is done here too, so that the wait is also covered by the yield
@@ -7052,7 +7073,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
         }
         res->status = 200;
         res->content_type = "text/event-stream";
-        res->set_next([res_this = res.get(), res_type, sse_ping_interval, is_background](std::string & output) -> bool {
+        res->set_next([res_this = res.get(), res_type, sse_ping_interval, is_background, last_sent = ggml_time_ms()](std::string & output) mutable -> bool {
             static auto format_error = [](task_response_type res_type, const json & res_json) {
                 if (res_type == TASK_RESPONSE_TYPE_ANTHROPIC) {
                     return format_anthropic_sse({
@@ -7078,6 +7099,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                     // flush the first chunk
                     output = std::move(res_this->data);
                     res_this->data.clear();
+                    last_sent = ggml_time_ms();
                     return true;
                 }
 
@@ -7100,20 +7122,11 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                     return false; // no more data, terminate
                 }
 
-                // receive subsequent results
-                bool timeout = false;
-                int64_t start_time = ggml_time_ms();
-                auto result = rd.next([&timeout, &start_time, sse_ping_interval, &effective_should_stop]() {
-                    if (effective_should_stop()) {
-                        return true; // should_stop condition met
-                    } else if (sse_ping_interval > 0 && ggml_time_ms() - start_time > (int64_t)sse_ping_interval * 1000) {
-                        timeout = true;
-                        return true; // timeout
-                    }
-                    return false;
-                });
-
-                if (timeout) {
+                // some results have nothing to send yet, so the time counts from the last bytes
+                const auto need_ping = [&last_sent, sse_ping_interval]() {
+                    return sse_ping_interval > 0 && ggml_time_ms() - last_sent > (int64_t)sse_ping_interval * 1000;
+                };
+                const auto send_ping = [&]() {
                     // some clients may time out (e.g. undici) will time out if no data is received for a while, so we need to send a ping to keep the connection alive
                     SRV_DBG("%s", "sending SSE ping\n");
                     output = ":\n\n";
@@ -7125,6 +7138,23 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                             output = format_oai_resp_sse(delta);
                         }
                     }
+                    last_sent = ggml_time_ms();
+                };
+
+                // receive subsequent results
+                bool timeout = false;
+                auto result = rd.next([&timeout, &need_ping, &effective_should_stop]() {
+                    if (effective_should_stop()) {
+                        return true; // should_stop condition met
+                    } else if (need_ping()) {
+                        timeout = true;
+                        return true; // timeout
+                    }
+                    return false;
+                });
+
+                if (timeout) {
+                    send_ping();
                     return true;
                 }
 
@@ -7153,6 +7183,11 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                     } else {
                         output = format_oai_sse(res_json);
                     }
+                }
+                if (!output.empty()) {
+                    last_sent = ggml_time_ms();
+                } else if (need_ping()) {
+                    send_ping();
                 }
 
                 // has next data, continue

@@ -1,5 +1,6 @@
 #include "llama-kv-cache.h"
 
+#include "llama-ffn-split.h"
 #include "llama-impl.h"
 #include "llama-io.h"
 #include "llama-model.h"
@@ -82,11 +83,13 @@ llama_kv_cache::llama_kv_cache(
                const char * name_tag,
                      bool   is_indexer,
                  uint32_t   n_rows_k,
-                 uint32_t   n_rows_v) :
+                 uint32_t   n_rows_v,
+    std::shared_ptr<llama_kv_pages> pages) :
     model(model), hparams(hparams), v_trans(v_trans),
     n_seq_max(n_seq_max), n_stream(unified ? 1 : n_seq_max), n_swa(n_swa), is_indexer(is_indexer),
     attn_rot_bufs(no_alloc), swa_type(swa_type), ctxs_bufs(no_alloc),
     other(static_cast<llama_kv_cache *>(mem_other)),
+    pages(std::move(pages)),
     v_cells_impl(other ? other->v_cells_impl : std::make_shared<llama_kv_cells_vec>()),
     v_cells(*v_cells_impl) {
 
@@ -220,6 +223,13 @@ llama_kv_cache::llama_kv_cache(
             buft = ggml_backend_dev_buffer_type(dev);
 
             dev_name = ggml_backend_dev_name(dev);
+
+            // see lend_cells
+            if (model.ffn_split && swa_type == LLAMA_SWA_TYPE_NONE && n_stream == 1 && !v_trans) {
+                if (ggml_backend_buffer_type_t buft_cells = model.ffn_split->cells_buffer_type(dev)) {
+                    buft = buft_cells;
+                }
+            }
         }
 
         LLAMA_LOG_DEBUG("%s: layer %3d: dev = %s\n", __func__, il, dev_name);
@@ -280,6 +290,15 @@ llama_kv_cache::llama_kv_cache(
 
     // allocate the tensors and initialize the buffers to avoid NaNs in the padding
     for (auto & [buft, ctx] : ctx_map) {
+        if (this->pages) {
+            GGML_ASSERT(ctx_map.size() == 1 && n_stream == 1 && !v_trans && !other && !ctxs_bufs.no_alloc);
+            ggml_backend_buffer_ptr buf = this->pages->alloc(ctx.get(), is_mla);
+            if (!buf) {
+                throw std::runtime_error("failed to allocate buffer for kv cache");
+            }
+            ctxs_bufs.emplace(std::move(ctx), std::move(buf));
+            break;
+        }
         ggml_backend_buffer_t buf = ctxs_bufs.emplace(std::move(ctx), buft, "kv cache");
 
         LLAMA_LOG_INFO("%s: %10s KV buffer size = %8.2f MiB\n", __func__, ggml_backend_buffer_name(buf), ggml_backend_buffer_get_size(buf)/1024.0/1024.0);
@@ -398,7 +417,11 @@ void llama_kv_cache::init_rotation(const char * name_tag) {
                 continue;
             }
 
-            const auto buft = ggml_backend_buffer_get_type(cache->buffer);
+            // not the buffer type of the cells: each tensor could take a whole page there
+            auto * buft = ggml_backend_buffer_get_type(cache->buffer);
+            if (auto * dev = ggml_backend_buft_get_device(buft); dev != nullptr && !ggml_backend_buffer_is_host(cache->buffer)) {
+                buft = ggml_backend_dev_buffer_type(dev);
+            }
             auto & ctx = ctx_map[buft];
             if (!ctx) {
                 ggml_init_params params = { 2*layers.size()*ggml_tensor_overhead(), nullptr, true };
@@ -440,7 +463,16 @@ void llama_kv_cache::clear(bool data) {
 
     if (data) {
         // the clear writes the whole buffer, also the part of K that no cell uses (see set_k_layout)
-        use_cells(UINT32_MAX, false);
+        if (pages) {
+            if (use_cells_fn) {
+                use_cells_fn(UINT32_MAX, false);
+            }
+            if (!hparams.is_mla()) {
+                pages->reset(); // the cache of the index keys has the same pages and is cleared after this one
+            }
+        } else {
+            use_cells(UINT32_MAX, false);
+        }
         for (auto & [_, buf] : ctxs_bufs) {
             ggml_backend_buffer_clear(buf.get(), 0);
         }
@@ -750,7 +782,14 @@ llama_pos llama_kv_cache::seq_pos_max(llama_seq_id seq_id) const {
 }
 
 std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache::memory_breakdown() const {
-    auto ret = ctxs_bufs.memory_breakdown();
+    std::map<ggml_backend_buffer_type_t, size_t> ret;
+    if (pages) {
+        for (const auto & [_, buf] : ctxs_bufs) {
+            ret[ggml_backend_buffer_get_type(buf.get())] += pages->home_size(buf.get());
+        }
+    } else {
+        ret = ctxs_bufs.memory_breakdown();
+    }
 
     for (const auto & [buft, size] : attn_rot_bufs.memory_breakdown()) {
         ret[buft] += size;
@@ -1283,7 +1322,8 @@ bool llama_kv_cache::get_can_shift() const {
     if (hparams.n_pos_per_embd() > 1) {
         return false;
     }
-    return true;
+    // a shift would need all rows on the device
+    return !pages;
 }
 
 uint32_t llama_kv_cache::get_size() const {
@@ -1365,26 +1405,34 @@ std::vector<llama_kv_cache::lent_tensor> llama_kv_cache::lend_cells(use_cells_cb
         for (ggml_tensor * t : { layer.k, layer.v }) {
             if (t != nullptr) {
                 if (t == layer.k && k_row > 0) {
-                    res.push_back({ t, k_fixed, k_row });
+                    res.push_back({ t, k_fixed, k_row, ggml_nbytes(t) });
                 } else {
                     GGML_ASSERT(t->ne[1] <= (int64_t) get_size() && t->ne[2] == 1);
-                    res.push_back({ t, 0, t->nb[1] });
+                    res.push_back({ t, 0, t->nb[1], pages ? pages->home_size(t) : ggml_nbytes(t) });
                 }
             }
         }
     }
     res.insert(res.end(), lent_also.begin(), lent_also.end());
+    if (pages) {
+        pages->set_lent(this, use);
+    }
     use_cells_fn = std::move(use);
     return res;
 }
 
-void llama_kv_cache::use_cells(uint32_t n, bool shrink) {
+bool llama_kv_cache::use_cells(uint32_t n, bool shrink) {
     if (other) {
         // the cells of the other cache, which knows if more of them are in use
-        other->use_cells(n, false);
-    } else if (use_cells_fn) {
+        return other->use_cells(n, false);
+    }
+    if (pages) {
+        return pages->use(this, n, shrink);
+    }
+    if (use_cells_fn) {
         use_cells_fn(n, shrink);
     }
+    return true;
 }
 
 void llama_kv_cache::slots_init(uint32_t kpool, uint32_t n_cache, uint32_t n_ring, bool no_alloc) {
@@ -1431,6 +1479,10 @@ static uint32_t pad_cells(uint32_t n) {
     const uint32_t n_pad = llama_kv_cache::get_n_pad();
     // + 1: with the switch the pools of the sparse attention grow at the same cell, see kpool_pad
     return std::max(n_pad, GGML_PAD(n + (n_pad > 256 ? 1 : 0), n_pad));
+}
+
+size_t llama_kv_cache::size_grow(uint32_t n) const {
+    return pages ? pages->size_grow(std::min(get_size(), pad_cells(n))) : 0;
 }
 
 uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {
@@ -1854,9 +1906,12 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
     const T mask_keep = llama_cast<T>(0.0f);
     const T mask_drop = llama_cast<T>(-INFINITY);
 
-    // the min position in the batch for each sequence
+    // the min and max positions in the batch for each sequence
     llama_pos seq_pos_min[LLAMA_MAX_SEQ];
     std::fill(seq_pos_min, seq_pos_min + LLAMA_MAX_SEQ, INT32_MAX);
+
+    llama_pos seq_pos_max[LLAMA_MAX_SEQ];
+    std::fill(seq_pos_max, seq_pos_max + LLAMA_MAX_SEQ, -1);
 
     // first token of each sequence, used when the mask rows are shared within a sequence
     uint32_t seq_first[LLAMA_MAX_SEQ];
@@ -1866,6 +1921,7 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
         const llama_seq_id seq_id = ubatch->seq_id[i][0];
 
         seq_pos_min[seq_id] = std::min(seq_pos_min[seq_id], ubatch->pos[i]);
+        seq_pos_max[seq_id] = std::max(seq_pos_max[seq_id], ubatch->pos[i]);
         seq_first[seq_id]   = std::min(seq_first[seq_id],   i);
     }
 
@@ -1954,7 +2010,14 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
                 if (!alibi) {
                     if (!prev) {
                         // record all cells for which: p0 >= seq_pos_min[seq_id] - n_swa - 32
-                        if (p0 + (int32_t) (n_swa + 32) >= seq_pos_min[seq_id]) {
+                        bool may_change = p0 + (int32_t) (n_swa + 32) >= seq_pos_min[seq_id];
+
+                        // a cell before the batch changes only if the window of some of the tokens starts after it
+                        if (swa && swa_type == LLAMA_SWA_TYPE_STANDARD && p0 < seq_pos_min[seq_id]) {
+                            may_change = may_change && p0 + (int32_t) n_swa > seq_pos_min[seq_id] && p0 + (int32_t) n_swa <= seq_pos_max[seq_id];
+                        }
+
+                        if (may_change) {
                             idxs.push_back(c);
                         }
                     }
@@ -3076,8 +3139,9 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
         if (slots && !slots->restore(n_end, rows)) {
             return false;
         }
-        if (!slots || slots->get_on_device()) {
-            use_cells(n_end, false);
+        // with pages there is only one sequence, so the data of a longer one before it can go
+        if ((!slots || slots->get_on_device()) && !use_cells(n_end, pages && cells.used_max_p1() <= n_end)) {
+            return false;
         }
     }
 
@@ -3287,7 +3351,10 @@ void llama_kv_cache::state_clear(llama_seq_id seq_id, uint32_t strm, const slot_
 
     const bool is_contiguous = sinfo.is_contiguous();
 
-    use_cells(*std::max_element(sinfo.idxs[0].begin(), sinfo.idxs[0].end()) + 1, false);
+    const uint32_t n_end = *std::max_element(sinfo.idxs[0].begin(), sinfo.idxs[0].end()) + 1;
+    if ((pages && pages->size_grow(n_end) > 0) || !use_cells(n_end, false)) {
+        return; // the restore had no memory for them either
+    }
 
     for (const auto & layer : layers) {
         const uint32_t il = layer.il;
@@ -3423,8 +3490,8 @@ bool llama_kv_cache_context::apply() {
             return false;
         }
         slots_mode = kv->get_slots()->get_mode();
-    } else {
-        kv->use_cells(n_kv, true);
+    } else if (!kv->use_cells(n_kv, true)) {
+        return false;
     }
     if (kv->get_full_views()) {
         n_kv      = kv->get_size();

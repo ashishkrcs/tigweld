@@ -290,6 +290,57 @@ private:
     bool on_device;
 };
 
+// - save a sequence on the device, first with its cells in one piece, then with a cell of another sequence before each of them
+// - the size of the data is the same, but the rows of a quantized cache are no multiples of the alignment, so the pieces need more memory
+struct case_seq_cp_pieces : ctx_test {
+    const char * name() const override { return "cp_d_p"; }
+
+    const char * description() const override {
+        return "saving a sequence on the device again with its cells in more pieces";
+    }
+
+    case_result run(model_run & mr) const override {
+        ctx_opts opts;
+        opts.n_ctx      = 256;
+        opts.n_seq_max  = 2;
+        opts.kv_unified = 1;
+        opts.type_k     = GGML_TYPE_Q8_0;
+        opts.type_v     = GGML_TYPE_Q8_0;
+        opts.fa         = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        opts.quiet      = true;
+
+        auto ctx = mr.ctx(opts);
+        if (!ctx) {
+            return case_result::skip("no quantized KV cache");
+        }
+
+        for (const bool in_pieces : { false, true }) {
+            llama_memory_clear(llama_get_memory(ctx.get()), true);
+
+            for (int i = 0; i < 3; ++i) {
+                if ((in_pieces && !decode_one(ctx.get(), mr.tokens[i], i, 0)) || !decode_one(ctx.get(), mr.tokens[i], i, 1)) {
+                    return case_result::fail();
+                }
+            }
+
+            std::vector<uint8_t> state_before;
+            std::vector<uint8_t> state_save;
+            std::vector<uint8_t> state_after;
+            if (!get_seq_state(ctx.get(), 1, LLAMA_STATE_SEQ_FLAGS_NONE, state_before) ||
+                !get_seq_state(ctx.get(), 1, LLAMA_STATE_SEQ_FLAGS_ON_DEVICE, state_save) ||
+                !seq_rm(ctx.get(), 1) ||
+                !set_seq_state(ctx.get(), 1, LLAMA_STATE_SEQ_FLAGS_ON_DEVICE, state_save) ||
+                !get_seq_state(ctx.get(), 1, LLAMA_STATE_SEQ_FLAGS_NONE, state_after)) {
+                return case_result::fail();
+            }
+
+            CTX_REQUIRE(blobs_equal(state_before, state_after), "the restored KV state is not byte-identical to the saved state");
+        }
+
+        return case_result::pass();
+    }
+};
+
 //
 // sessions
 //
@@ -862,6 +913,7 @@ std::vector<ctx_test_ptr> make_kv_cases() {
     cases.push_back(std::make_unique<case_seq_cp>(true));
     cases.push_back(std::make_unique<case_seq_cp_scatter>(false));
     cases.push_back(std::make_unique<case_seq_cp_scatter>(true));
+    cases.push_back(std::make_unique<case_seq_cp_pieces>());
     cases.push_back(std::make_unique<case_state_roundtrip>());
     cases.push_back(std::make_unique<case_state_partial_size>());
     cases.push_back(std::make_unique<case_state_restore_failure>());

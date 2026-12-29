@@ -1,5 +1,6 @@
 #include "common-arch.cuh"
 #include "common-context.cuh"
+#include "ffn-ends.cuh"
 #include "fusion.cuh"
 #include "q8-share.cuh"
 #include "graph.cuh"
@@ -7,11 +8,14 @@
 #include "dsv4-hc.cuh"
 #include "fp8.cuh"
 #include "gated_delta_net.cuh"
+#include "group-conv.cuh"
 #include "inkling2.cuh"
 #include "mm.cuh"
 #include "mmq-few.cuh"
 #include "mmvf.cuh"
 #include "mmvq.cuh"
+#include "mmvq-tiles.cuh"
+#include "mmvq-wide.cuh"
 #include "moe-relu-match.h"
 #include "moe-relu-op.cuh"
 #include "moe-weighted-reduction.cuh"
@@ -57,6 +61,9 @@ static bool ggml_cuda_should_fuse_mul_mat(const ggml_tensor * ffn_up,
     GGML_ASSERT(ffn_up && ffn_gate && glu);
 
     if (!is_mul_mat && !is_mul_mat_id) {
+        return false;
+    }
+    if (ggml_cuda_is_tiled(ffn_up->src[0]) || ggml_cuda_is_tiled(ffn_gate->src[0])) {
         return false;
     }
 
@@ -170,7 +177,7 @@ bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
 
     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
     bool use_mul_mat_vec_q = ggml_cuda_should_use_mmvq(src0->type, cc, src1->ne[1]) && !bad_padding_clear &&
-                             (src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16) &&
+                             (src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16 || src1->type == GGML_TYPE_Q8_1) &&
                              (dst->type  == GGML_TYPE_F32 || dst->type  == GGML_TYPE_BF16);
 
     // fusion is not universally faster on Pascal
@@ -2112,6 +2119,9 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     if (int n = ggml_cuda_try_fuse_q8_share(cuda_ctx, cgraph, i)) {
         return n;
     }
+    if (int n = ggml_cuda_try_fuse_ffn_ends(cuda_ctx, cgraph, i)) {
+        return n;
+    }
 
     ggml_tensor * node = cgraph->nodes[i];
 
@@ -2123,6 +2133,13 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
 
     if (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_FILL) {
         if (int n = ggml_cuda_try_fuse_attn_front(cuda_ctx, cgraph, i)) {
+            return n;
+        }
+    }
+
+    // the readers of the results must not be in other streams
+    if (node->op == GGML_OP_MUL_MAT && cuda_ctx->stream_context().concurrent_events.empty()) {
+        if (int n = ggml_cuda_try_fuse_mul_mat_flow(*cuda_ctx, cgraph, i)) {
             return n;
         }
     }
@@ -2150,6 +2167,12 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
 
     if (node->op == GGML_OP_RMS_NORM) {
         if (int n = ggml_cuda_try_fuse_gdn_prologue(cuda_ctx, cgraph, i)) {
+            return n;
+        }
+    }
+
+    if (node->op == GGML_OP_REPEAT) {
+        if (int n = ggml_cuda_try_fuse_group_conv(cuda_ctx, cgraph, i)) {
             return n;
         }
     }
@@ -2366,8 +2389,8 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         }
     }
 
-    // multi-(add or mul)
-    if (node->op == GGML_OP_ADD || node->op == GGML_OP_MUL) {
+    // multi-(add or mul), the fused kernels cannot add BF16 to F32
+    if ((node->op == GGML_OP_ADD || node->op == GGML_OP_MUL) && !(node->type == GGML_TYPE_F32 && node->src[1]->type == GGML_TYPE_BF16)) {
         int     n_fuse = 0;
         ggml_op ops[8];
         std::fill(ops, ops + 8, node->op);
@@ -2757,6 +2780,7 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
     ggml_cuda_gdn_block_add_alloc_deps(cgraph, params);
     ggml_cuda_hc_mix_add_alloc_deps(cgraph, params);
     ggml_cuda_attn_front_optimize(cgraph, params);
+    ggml_cuda_ffn_ends_add_alloc_deps(cgraph, params);
     for (int i = 0; i + 5 < cgraph->n_nodes; ++i) {
         if (cgraph->nodes[i]->op != GGML_OP_MUL_MAT_ID) {
             continue;

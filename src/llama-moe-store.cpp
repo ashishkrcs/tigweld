@@ -20,7 +20,9 @@
 #include <limits>
 #include <map>
 #include <mutex>
+#include <numeric>
 #include <queue>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -111,6 +113,7 @@ struct llama_moe_store::impl {
         bool      counted     = false; // count() is in use
         std::vector<float> fast;       // uses per token of the last tokens and of many more, see half_lives
         std::vector<float> slow;
+        std::vector<float> own;        // only of the small ubatches, empty without the third half-life
 
         uint8_t * up_of  (int32_t e) const { return mem->places[experts[e].place] + up.skew(); }
         uint8_t * down_of(int32_t e) const { return mem->places[experts[e].place] + up.size_read(); }
@@ -127,6 +130,7 @@ struct llama_moe_store::impl {
         PART_READ_UP,    // from the file to a stage
         PART_READ_DOWN,
         PART_BACK_DOWN,  // from a stage to the memory of the expert, the up matrix is there
+        PART_MOVE,       // from another place of the pool, i
     };
 
     struct request { int32_t l; int32_t e; };
@@ -146,6 +150,7 @@ struct llama_moe_store::impl {
         int32_t   n       = 0;
         bool      pinned  = false;
         bool      leaving = false;   // gets no more experts
+        bool      moves   = false;   // it goes to another pool, not to the system
     };
     struct pool {
         size_t size_expert = 0;
@@ -160,6 +165,8 @@ struct llama_moe_store::impl {
         int32_t n_twice   = 0; // experts that are here and on the device
         int32_t max_twice = 0;
         int32_t n_places  = 0; // of the chunks that are here
+        int32_t n_held    = 0; // experts between hold() and release()
+        int32_t n_experts = 0; // of all its layers
     };
 
     std::vector<layer>   layers;
@@ -172,14 +179,30 @@ struct llama_moe_store::impl {
     size_t      budget_max = 0;
     size_t      size_chunk = 0;
     size_t      keep       = 0;
+    size_t      more       = 0;     // that another owner needs on top of kept(), see give_back()
+    size_t      reserve    = 0;     // of this owner: it takes no memory if less is free after that
+    bool        at_end     = false; // resize() found no chunk that can leave
+    bool        look_now   = false; // at the free memory of the system
+    std::chrono::steady_clock::time_point t_grow; // the store does not take memory before
     int32_t     max_twice  = 256;
     bool        down_first = false;
+
+    // TIGWELD_MOE_STORE_MOVE=1: all chunks have the same size, so they can go to the pool that needs them most, one at a time
+    bool        use_move   = false;
+    struct {
+        pool *  from  = nullptr;
+        pool *  to    = nullptr;
+        int32_t chunk = -1; // of from
+        int32_t n_now = 0;  // experts on the way to another place
+        int64_t n     = 0;  // chunks that have moved
+        int64_t n_exp = 0;  // experts that had to
+    } move;
     bool        lock_mem   = false;
     bool      (*pin)  (void * mem, size_t size) = nullptr;
     void      (*unpin)(void * mem)              = nullptr;
     double      half_life  = 1024.0;
-    // TIGWELD_MOE_STORE_HALF_LIVES=<n>,<n>: in tokens, an expert is worth the sum of its two rates. For small ubatches
-    float       half_lives[2] = { 0.0f, 0.0f };
+    // TIGWELD_MOE_STORE_HALF_LIVES=<n>,<n>[,<n>]: in tokens, an expert is worth the sum of its rates. For small ubatches
+    float       half_lives[3] = { 0.0f, 0.0f, 0.0f };
     std::string path_heat;
 
     std::mutex mtx;
@@ -194,6 +217,11 @@ struct llama_moe_store::impl {
     int32_t n_ahead      = 0; // layers
     int32_t min_round    = 512;
     float   least_chance = 0.2f;
+    bool    use_last     = false; // TIGWELD_MOE_STORE_LAST
+    int32_t n_after      = -1;    // the tokens of the prompt after this ubatch, -1: not known
+    bool    last_round   = false; // no other large ubatch follows soon
+    int32_t n_refill     = 0;     // TIGWELD_MOE_STORE_REFILL
+    bool    after_large  = false; // the last ubatch was not a small one
     std::deque<part>    copies;       // experts for the device, kind is not set
     struct held { uint64_t batch; int32_t l; int32_t e; };
     std::deque<held>    holds;        // experts that the device reads until the batch of uploads is done
@@ -289,6 +317,9 @@ struct llama_moe_store::impl {
             }
             LLAMA_LOG_INFO("llama_moe_store: %.1f GiB read, %" PRId64 " experts left, %" PRId64 " read before an op needed them, %" PRId64 " for the device, %" PRId64 " of them from the file and %" PRId64 " without a copy, %" PRId64 " back from the device, %.1f to %.1f GiB of memory\n",
                 stats.bytes/1024.0/1024.0/1024.0, stats.n_leave, stats.n_later, stats.n_copy, stats.n_direct, stats.n_held, stats.n_back, std::min(budget, stats.budget)/1024.0/1024.0/1024.0, budget_max/1024.0/1024.0/1024.0);
+            if (move.n > 0) {
+                LLAMA_LOG_INFO("llama_moe_store: %" PRId64 " chunks went to another pool, %" PRId64 " experts to another place\n", move.n, move.n_exp);
+            }
             if (stats.n_early > 0) {
                 LLAMA_LOG_INFO("llama_moe_store: %" PRId64 " experts read ahead for large ubatches, %" PRId64 " of them used\n", stats.n_early, stats.n_early_used);
             }
@@ -384,6 +415,10 @@ struct llama_moe_store::impl {
         keep       = (size_t) std::max<int64_t>(0, env_int("TIGWELD_MOE_STORE_KEEP_MIB", 0))*1024*1024;
         max_twice  = (int32_t) std::max<int64_t>(0, env_int("TIGWELD_MOE_STORE_TWICE", 256));
         down_first = env_int("TIGWELD_MOE_STORE_DOWN_FIRST", 0) != 0;
+        use_move   = env_int("TIGWELD_MOE_STORE_MOVE", 0) != 0;
+        for (pool & p : pools) {
+            p.n_experts = (int32_t) (p.layers.size()*layers[0].experts.size());
+        }
         if (const char * env = getenv("TIGWELD_MOE_STORE_LOG")) {
             path_log = env;
         }
@@ -422,22 +457,29 @@ struct llama_moe_store::impl {
         }
         const bool warm = load_heat();
         if (const char * env = getenv("TIGWELD_MOE_STORE_HALF_LIVES")) {
-            if (sscanf(env, "%f,%f", &half_lives[0], &half_lives[1]) != 2 || half_lives[0] < 1.0f || half_lives[1] < 1.0f) {
+            if (sscanf(env, "%f,%f,%f", &half_lives[0], &half_lives[1], &half_lives[2]) < 2 || half_lives[0] < 1.0f || half_lives[1] < 1.0f) {
                 half_lives[0] = 0.0f;
             }
         }
+        use_move = use_move && half_lives[0] > 0.0f;
+        use_last = env_int("TIGWELD_MOE_STORE_LAST", 0) != 0;
+        n_refill = (int32_t) std::max<int64_t>(0, env_int("TIGWELD_MOE_STORE_REFILL", 0));
         for (auto & l : layers) {
             for (const expert & x : l.experts) {
                 l.fast.push_back(rate_of(l, x));
             }
             l.slow = l.fast;
+            if (half_lives[2] >= 1.0f) {
+                l.own = l.fast;
+            }
         }
         LLAMA_LOG_INFO("%s: %.1f GiB of host memory for %.1f GiB of experts in %zu layers%s\n", __func__,
             budget_max/1024.0/1024.0/1024.0, total/1024.0/1024.0/1024.0, layers.size(), warm ? ", filled with the most used ones" : "");
 
-        const int64_t n_threads = std::clamp<int64_t>(env_int("TIGWELD_MOE_STORE_THREADS", 8), 1, 32);
+        // the first thread can wait for the end of a graph when the store gets smaller, so another one has to read for it
+        const int64_t n_threads = std::clamp<int64_t>(env_int("TIGWELD_MOE_STORE_THREADS", 8), keep > 0 ? 2 : 1, 32);
         for (int64_t i = 0; i < n_threads; ++i) {
-            threads.emplace_back([this, i] { run(i == 0 && keep > 0); });
+            threads.emplace_back([this, i] { run(i == 0 && (keep > 0 || use_move)); });
         }
         return true;
     }
@@ -481,10 +523,11 @@ struct llama_moe_store::impl {
     void check_back() const {
         size_t n     = 0;
         size_t n_bad = 0;
+        std::set<std::pair<int32_t, int32_t>> seen; // an expert can come back many times
         for (const request & r : came_back) {
             const layer  & l = layers[r.l];
             const expert & x = l.experts[r.e];
-            if (x.state != IN_RAM) {
+            if (x.state != IN_RAM || !seen.insert({ r.l, r.e }).second) {
                 continue;
             }
             const size_t size = std::max(l.up.size_read(), l.down.size_read());
@@ -518,12 +561,16 @@ struct llama_moe_store::impl {
 
         std::unique_lock<std::mutex> lock(mtx);
         while (true) {
-            if (looks && clock::now() >= t_look) {
+            if (looks && (look_now || clock::now() >= t_look)) {
+                look_now = false;
                 cv.notify_one(); // resize() can wait for a graph, so another thread takes the work that woke this one
                 lock.unlock();
                 const size_t avail = llama_get_memory_available();
                 lock.lock();
-                resize(lock, avail);
+                if (keep > 0) {
+                    resize(lock, avail);
+                }
+                choose_move();
                 t_look = clock::now() + std::chrono::milliseconds(250);
             }
             if (quit) {
@@ -585,6 +632,9 @@ struct llama_moe_store::impl {
                     const int64_t first = l.down.row_of(p.i);
                     ggml_cpu_moe_relu_to_columns(l.down.type, (const uint8_t *) p.copy->down + first*l.down.size_row(), l.down_of(p.e), l.down.n_rows, l.down.n, first, l.down.row_of(p.i + 1));
                 } break;
+                case PART_MOVE:
+                    memcpy(l.mem->places[l.experts[p.e].place], l.mem->places[p.i], l.size_expert);
+                    break;
             }
             lock.lock();
             finish(p);
@@ -632,6 +682,10 @@ struct llama_moe_store::impl {
                 break;
             case PART_DOWN:
                 stats.bytes += (l.down.row_of(p.i + 1) - l.down.row_of(p.i))*l.down.size_row();
+                break;
+            case PART_MOVE:
+                l.mem->owner[p.i].l = -1;
+                move.n_now--;
                 break;
         }
         if (--x.n_parts > 0) {
@@ -723,8 +777,10 @@ struct llama_moe_store::impl {
         return (float) (std::exp2(x.key - l.time)*std::log(2.0)/half_life);
     }
 
-    float two_rates(int32_t il, int32_t e) const {
-        return layers[il].fast[e] + layers[il].slow[e];
+    // what an expert is worth for small ubatches
+    float sum_rates(int32_t il, int32_t e) const {
+        const layer & l = layers[il];
+        return l.fast[e] + l.slow[e] + (l.own.empty() ? 0.0f : l.own[e]);
     }
 
     void add_rates(layer & l, int64_t n_tokens) {
@@ -738,6 +794,13 @@ struct llama_moe_store::impl {
         for (size_t e = 0; e < l.fast.size(); ++e) {
             l.fast[e] = l.fast[e]*keep_fast + n_uses[e]*add_fast;
             l.slow[e] = l.slow[e]*keep_slow + n_uses[e]*add_slow;
+        }
+        if (!l.own.empty() && n_tokens <= 8) {
+            const float keep_own = std::exp2(-n_tokens/half_lives[2]);
+            const float add_own  = (1.0f - keep_own)/n_tokens;
+            for (size_t e = 0; e < l.own.size(); ++e) {
+                l.own[e] = l.own[e]*keep_own + n_uses[e]*add_own;
+            }
         }
     }
 
@@ -777,6 +840,13 @@ struct llama_moe_store::impl {
         return layers[il].experts[e].chance/(d + 3);
     }
 
+    // for the last large ubatch of a prompt: the chance that the answer needs the expert soon, and for the layers whose turn comes that the ubatch does
+    float worth_last(int32_t il, int32_t e) const {
+        const layer & l = layers[il];
+        const float rate = sum_rates(il, e)/(l.own.empty() ? 2 : 3);
+        return 1.0f - std::exp(-700.0f*rate) + (il > l_round ? 0.7f*l.experts[e].chance : 0.0f);
+    }
+
     template <typename F>
     bool leave_worst(pool & p, float limit, const F & value) {
         int32_t best = -1;
@@ -814,8 +884,9 @@ struct llama_moe_store::impl {
                 continue;
             }
             const bool left =
-                n_round > 0           ? leave_worst(p, urgent ? INFINITY : worth(il, e),     [&](const request & r, const expert & x) { return x.device ? 0.0f : worth(r.l, r.e); }) :
-                half_lives[0] > 0.0f  ? leave_worst(p, urgent ? INFINITY : two_rates(il, e), [&](const request & r, const expert &) { return two_rates(r.l, r.e); }) :
+                n_round > 0 && last_round ? leave_worst(p, urgent ? INFINITY : worth_last(il, e), [&](const request & r, const expert & x) { return x.device ? 0.0f : worth_last(r.l, r.e); }) :
+                n_round > 0               ? leave_worst(p, urgent ? INFINITY : worth(il, e),      [&](const request & r, const expert & x) { return x.device ? 0.0f : worth(r.l, r.e); }) :
+                half_lives[0] > 0.0f      ? leave_worst(p, urgent ? INFINITY : sum_rates(il, e), [&](const request & r, const expert &) { return sum_rates(r.l, r.e); }) :
                                         leave_least(p, urgent ? infinity : l.value(e));
             if (!left) {
                 return false;
@@ -908,14 +979,20 @@ struct llama_moe_store::impl {
             }
         }
         const auto index_of = [&](int32_t il) { size_t i = 0; while (&pools[i] != layers[il].mem) { i++; } return i; };
+        // an op waits for its experts, so each pool has a few places, also if there is no memory for them
+        const auto n_least = [&](size_t i) { return std::min<size_t>(n_max[i], 16); };
         size_t used = 0;
+        for (size_t i = 0; i < pools.size(); ++i) {
+            used += n_least(i)*pools[i].size_expert;
+        }
         const auto add = [&](int32_t il) {
-            const size_t i = index_of(il);
-            if (n[i] == n_max[i] || used + pools[i].size_expert > size) {
+            const size_t i    = index_of(il);
+            const size_t more = n[i] < n_least(i) ? 0 : pools[i].size_expert;
+            if (n[i] == n_max[i] || (more > 0 && used + more > size)) {
                 return false;
             }
             n[i]++;
-            used += pools[i].size_expert;
+            used += more;
             return true;
         };
         for (const entry & t : most_used(all)) {
@@ -928,8 +1005,11 @@ struct llama_moe_store::impl {
             }
         }
 
+        if (use_move) {
+            whole_chunks(n, size);
+        }
+
         std::vector<std::pair<pool *, size_t>> todo;
-        size_t n_all = 0;
         for (size_t i = 0; i < pools.size(); ++i) {
             pool & p = pools[i];
             const size_t n_chunk = std::max<size_t>(1, size_chunk/p.size_expert);
@@ -937,14 +1017,13 @@ struct llama_moe_store::impl {
                 chunk c;
                 c.first = (int32_t) first;
                 c.n     = (int32_t) std::min(n_chunk, n[i] - first);
-                c.size  = c.n*p.size_expert;
+                c.size  = use_move ? size_chunk : c.n*p.size_expert;
                 p.chunks.push_back(c);
                 todo.push_back({ &p, p.chunks.size() - 1 });
             }
             p.places  .resize(n[i]);
             p.chunk_of.resize(n[i]);
             p.owner   .resize(n[i], { -1, -1 });
-            n_all += n[i];
         }
         std::atomic<size_t> next{ 0 };
         std::vector<std::thread> workers;
@@ -966,12 +1045,265 @@ struct llama_moe_store::impl {
                 n_pinned += c.pinned;
             }
         }
-        for (size_t i = 0; i < pools.size(); ++i) {
-            pools[i].max_twice = (int32_t) (max_twice*n[i]/std::max<size_t>(1, n_all));
-        }
+        share_twice();
         if (pin != nullptr && n_pinned < todo.size()) {
             LLAMA_LOG_WARN("%s: the device can read %zu of %zu chunks\n", __func__, n_pinned, todo.size());
         }
+    }
+
+    void share_twice() {
+        int64_t n_all = 0;
+        for (const pool & p : pools) {
+            n_all += p.n_places;
+        }
+        for (pool & p : pools) {
+            p.max_twice = (int32_t) (max_twice*(int64_t) p.n_places/std::max<int64_t>(1, n_all));
+        }
+    }
+
+    // sets size_chunk to a size near it that is almost a multiple of all sizes of an expert, and n to whole chunks
+    void whole_chunks(std::vector<size_t> & n, size_t size) {
+        double least = infinity;
+        size_t best  = size_chunk;
+        for (size_t s = size_chunk/4*3; s <= size_chunk/4*5; s += page) {
+            double loss = 0.0;
+            for (size_t i = 0; i < pools.size(); ++i) {
+                loss += (double) (n[i]*pools[i].size_expert)*(s % pools[i].size_expert)/s;
+            }
+            if (loss < least) {
+                least = loss;
+                best  = s;
+            }
+        }
+        size_chunk = best;
+        const size_t n_chunks = size/size_chunk;
+        std::vector<size_t> k(pools.size());
+        size_t sum = 0;
+        const auto places = [&](size_t i) { return size_chunk/pools[i].size_expert; };
+        for (size_t i = 0; i < pools.size(); ++i) {
+            k[i] = std::max<size_t>(1, n[i]/places(i));
+            sum += k[i];
+        }
+        while (sum < n_chunks) {
+            size_t most = pools.size();
+            double rest = 0.0;
+            for (size_t i = 0; i < pools.size(); ++i) {
+                const double r = (double) n[i]/places(i) - k[i];
+                if (k[i]*places(i) < (size_t) pools[i].n_experts && (most == pools.size() || r > rest)) {
+                    most = i;
+                    rest = r;
+                }
+            }
+            if (most == pools.size()) {
+                break;
+            }
+            k[most]++;
+            sum++;
+        }
+        for (size_t i = 0; i < pools.size(); ++i) {
+            n[i] = k[i]*places(i);
+            // the threads read these without the lock, so they must not go to another address when the pool gets a chunk
+            const size_t n_most = pools[i].n_experts/places(i) + 1;
+            pools[i].chunks  .reserve(n_most);
+            pools[i].places  .reserve(n_most*places(i));
+            pools[i].chunk_of.reserve(n_most*places(i));
+            pools[i].owner   .reserve(n_most*places(i));
+        }
+        LLAMA_LOG_INFO("%s: %zu chunks of %.2f MiB, %.2f%% of them is lost\n", __func__, sum, size_chunk/1024.0/1024.0, 100.0*least/std::max<double>(1.0, (double) sum*size_chunk));
+    }
+
+    // a chunk without memory for the pool, nullptr if it has places for all of its experts
+    chunk * new_chunk(pool & p) {
+        if (p.n_places >= p.n_experts) {
+            return nullptr;
+        }
+        for (chunk & c : p.chunks) {
+            if (c.mem == nullptr) {
+                return &c;
+            }
+        }
+        if (p.chunks.size() == p.chunks.capacity()) {
+            return nullptr;
+        }
+        chunk c;
+        c.first = (int32_t) p.places.size();
+        c.n     = (int32_t) (size_chunk/p.size_expert);
+        c.size  = size_chunk;
+        p.places  .resize(c.first + c.n);
+        p.chunk_of.resize(c.first + c.n);
+        p.owner   .resize(c.first + c.n, { -1, -1 });
+        p.chunks.push_back(c);
+        return &p.chunks.back();
+    }
+
+    // the places of the pool when the chunks that leave are gone
+    int32_t n_stay(const pool & p) const {
+        int32_t n = p.n_places;
+        for (const chunk & c : p.chunks) {
+            n -= c.leaving && c.mem != nullptr ? c.n : 0;
+        }
+        return n;
+    }
+
+    // looks for a chunk whose experts are used less than the best ones that another pool misses
+    void choose_move() {
+        if (!use_move || budget == 0 || move.from != nullptr || n_round > 0 || after_large) {
+            return;
+        }
+        const size_t n = pools.size();
+        std::vector<double> loss(n, infinity);
+        std::vector<double> gain(n, -infinity);
+        std::vector<float>  v;
+        for (size_t i = 0; i < n; ++i) {
+            pool & p = pools[i];
+            const size_t n_chunk = size_chunk/p.size_expert;
+            v.clear();
+            for (const request & r : p.owner) {
+                if (r.l >= 0 && layers[r.l].experts[r.e].state == IN_RAM) {
+                    v.push_back(value_here(r));
+                }
+            }
+            const size_t n_need = n_chunk - std::min(n_chunk, p.free.size());
+            if (n_stay(p) >= (int32_t) (2*n_chunk) && v.size() >= n_need) {
+                std::partial_sort(v.begin(), v.begin() + n_need, v.end());
+                loss[i] = std::accumulate(v.begin(), v.begin() + n_need, 0.0);
+            }
+            if (p.free.size() >= n_chunk/4 || p.n_places >= p.n_experts) {
+                continue;
+            }
+            v.clear();
+            for (int32_t il : p.layers) {
+                const layer & l = layers[il];
+                for (size_t e = 0; e < l.experts.size(); ++e) {
+                    if ((l.experts[e].state == ON_DISK || l.experts[e].state == WANTED) && !l.experts[e].device) {
+                        v.push_back(sum_rates(il, (int32_t) e));
+                    }
+                }
+            }
+            const size_t n_more = std::min(n_chunk, v.size());
+            std::partial_sort(v.begin(), v.begin() + n_more, v.end(), std::greater<float>());
+            gain[i] = std::accumulate(v.begin(), v.begin() + n_more, 0.0);
+        }
+        size_t from = n;
+        size_t to   = n;
+        double most = 0.0;
+        for (size_t a = 0; a < n; ++a) {
+            for (size_t b = 0; b < n; ++b) {
+                if (a != b && gain[b] > 1.2*loss[a] + 0.01 && gain[b] - loss[a] > most) {
+                    most = gain[b] - loss[a];
+                    from = a;
+                    to   = b;
+                }
+            }
+        }
+        if (from == n) {
+            return;
+        }
+
+        // the least used experts leave, the others of the chunk go to their places. The best chunk has the fewest others
+        pool & p = pools[from];
+        std::vector<std::pair<float, int32_t>> all;
+        for (int32_t i = 0; i < (int32_t) p.owner.size(); ++i) {
+            const request r = p.owner[i];
+            if (r.l >= 0 && layers[r.l].experts[r.e].state == IN_RAM) {
+                all.push_back({ value_here(r), i });
+            }
+        }
+        const size_t n_chunk = size_chunk/p.size_expert;
+        const size_t n_need  = std::min(all.size(), n_chunk - std::min(n_chunk, p.free.size()));
+        std::partial_sort(all.begin(), all.begin() + n_need, all.end());
+        std::vector<int32_t> n_stay(p.chunks.size(), 0);
+        for (size_t i = n_need; i < all.size(); ++i) {
+            n_stay[p.chunk_of[all[i].second]]++;
+        }
+        int32_t best = -1;
+        for (int32_t i = 0; i < (int32_t) p.chunks.size(); ++i) {
+            const chunk & c = p.chunks[i];
+            if (c.mem != nullptr && !c.leaving && (best < 0 || n_stay[i] < n_stay[best])) {
+                best = i;
+            }
+        }
+        if (best < 0) {
+            return;
+        }
+        p.chunks[best].leaving = true;
+        p.chunks[best].moves   = true;
+        p.free.erase(std::remove_if(p.free.begin(), p.free.end(), [&](int32_t k) { return p.chunk_of[k] == best; }), p.free.end());
+        for (size_t i = 0; i < n_need; ++i) {
+            const request r = p.owner[all[i].second];
+            if (layers[r.l].experts[r.e].n_users == 0) {
+                leave(r.l, r.e);
+            }
+        }
+        move.from  = &p;
+        move.to    = &pools[to];
+        move.chunk = best;
+        cv.notify_all();
+    }
+
+    // uses per token that need the expert in this memory
+    float value_here(const request & r) const {
+        return layers[r.l].experts[r.e].device ? 0.0f : sum_rates(r.l, r.e);
+    }
+
+    // an expert of the chunk goes to another place. When there is none left the chunk goes to its new pool
+    bool start_move() {
+        if (move.from == nullptr || move.n_now >= 2) {
+            return false;
+        }
+        pool  & p = *move.from;
+        chunk & c = p.chunks[move.chunk];
+        bool empty = true;
+        for (int32_t i = c.first; i < c.first + c.n; ++i) {
+            if (p.owner[i].l < 0) {
+                continue;
+            }
+            const request r = p.owner[i];
+            layer  & l = layers[r.l];
+            expert & x = l.experts[r.e];
+            if (x.state != IN_RAM || x.n_users > 0) {
+                empty = false; // later
+                continue;
+            }
+            while (p.free.empty()) {
+                if (!leave_worst(p, INFINITY, [&](const request & r, const expert &) { return value_here(r); })) {
+                    return false;
+                }
+            }
+            if (p.owner[i].l < 0) {
+                continue;
+            }
+            ggml_cpu_moe_relu_set(l.op, r.e, nullptr, nullptr);
+            p.n_twice -= x.device;
+            take_place(r.l, r.e, 1);
+            move.n_now++;
+            move.n_exp++;
+            if (check) {
+                came_back.push_back(r);
+            }
+            parts.push_back({ r.l, r.e, PART_MOVE, i, nullptr });
+            return true;
+        }
+        if (!empty) {
+            return false;
+        }
+        chunk * d = new_chunk(*move.to);
+        chunk & t = d != nullptr ? *d : c;
+        const chunk old = c;
+        p.n_places -= c.n;
+        budget     -= c.size;
+        c.mem     = nullptr;
+        c.pinned  = false;
+        c.leaving = false;
+        c.moves   = false;
+        t.mem     = old.mem;
+        t.pinned  = old.pinned;
+        add_chunk(d != nullptr ? *move.to : p, t);
+        want_best(d != nullptr ? move.to->layers : p.layers, t.n);
+        move.from = nullptr;
+        move.n++;
+        share_twice();
+        return false;
     }
 
     // no graph runs or starts until end_idle(), false if the store ends
@@ -1035,7 +1367,7 @@ struct llama_moe_store::impl {
                 if ((x.state == IN_RAM) == gets || (gets && x.device)) {
                     continue;
                 }
-                rates.push_back(x.device ? 0.0f : half_lives[0] > 0.0f ? two_rates(il, (int32_t) e) : std::isfinite(x.key) ? rate_of(l, x) : 0.0f);
+                rates.push_back(x.device ? 0.0f : half_lives[0] > 0.0f ? sum_rates(il, (int32_t) e) : std::isfinite(x.key) ? rate_of(l, x) : 0.0f);
             }
         }
         n = std::min(n, rates.size());
@@ -1051,19 +1383,59 @@ struct llama_moe_store::impl {
         return sum/c.size;
     }
 
+    // bytes that give_back() can get, some experts stay in memory in any case
+    size_t spare() const {
+        return keep == 0 ? 0 : budget - std::min<size_t>(budget, 4096ull*1024*1024);
+    }
+
+    // free memory of the system: more than the reserve of the other owner, or it has to ask again each time
+    size_t kept() const {
+        return std::max<size_t>(keep, reserve == 0 ? 0 : reserve + 768ull*1024*1024);
+    }
+
+    // see llama_moe_store::give_back
+    void give_back(size_t size, size_t n_reserve) {
+        std::unique_lock<std::mutex> lock(mtx);
+        const size_t avail = llama_get_memory_available();
+        const size_t least = size + n_reserve;
+        if (keep == 0 || layers.empty() || threads.empty() || avail + budget < least) {
+            return;
+        }
+        reserve = n_reserve;
+        const size_t goal  = std::max(least, std::min(std::max<size_t>(size + keep/2, least + 256ull*1024*1024), avail + spare())); // the rest of keep comes later
+        const auto   t_end = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+        idle   = n_graphs == 0;
+        more   = std::max(size, goal - std::min(goal, kept()));
+        at_end = false;
+        while (!quit && !at_end && std::chrono::steady_clock::now() < t_end) {
+            lock.unlock();
+            const bool ok = llama_get_memory_available() >= goal;
+            lock.lock();
+            if (ok) {
+                break;
+            }
+            look_now = true;
+            cv.notify_all();
+            cv_graph.wait_for(lock, std::chrono::milliseconds(5));
+        }
+        more   = 0;
+        t_grow = std::chrono::steady_clock::now() + std::chrono::seconds(2); // the owner takes its memory first
+    }
+
     // the system has avail bytes of free memory
     void resize(std::unique_lock<std::mutex> & lock, size_t avail) {
+        const size_t least = kept() + more;
         bool leaving = false;
         for (auto & p : pools) {
             for (auto & c : p.chunks) {
-                leaving = leaving || (c.leaving && c.mem != nullptr);
+                leaving = leaving || (c.leaving && !c.moves && c.mem != nullptr);
             }
         }
         if (budget == 0) {
             return;
         }
         drop_holds();
-        if (!leaving && avail < keep) {
+        if (!leaving && avail < least) {
             // each time the last chunk of the pool that loses the least, as many as are missing at once: another program can take a lot of memory in a second
             struct last_chunk {
                 size_t i      = 0; // + 1, 0: none
@@ -1078,7 +1450,7 @@ struct llama_moe_store::impl {
                 while (t.i > 0 && (p.chunks[t.i - 1].mem == nullptr || p.chunks[t.i - 1].leaving)) {
                     t.i--;
                 }
-                if (t.i > 0 && p.n_places < (int32_t) t.n_less + p.chunks[t.i - 1].n + 64) {
+                if (t.i > 0 && n_stay(p) < p.chunks[t.i - 1].n + 64) {
                     t.i = 0;
                 }
                 if (t.i > 0) {
@@ -1089,7 +1461,7 @@ struct llama_moe_store::impl {
                 find_last(k);
             }
             size_t rest = budget;
-            for (size_t missing = keep - avail; missing > 0 && rest > 1024ull*1024*1024;) {
+            for (size_t missing = least - avail; missing > 0 && rest > 1024ull*1024*1024;) {
                 size_t best = pools.size();
                 for (size_t k = 0; k < pools.size(); ++k) {
                     if (lasts[k].i > 0 && (best == pools.size() || lasts[k].worth < lasts[best].worth)) {
@@ -1109,6 +1481,7 @@ struct llama_moe_store::impl {
                 lasts[best].n_less += c.n;
                 find_last(best);
             }
+            at_end = !leaving;
             for (auto & p : pools) {
                 p.free.erase(std::remove_if(p.free.begin(), p.free.end(), [&](int32_t k) { return p.chunks[p.chunk_of[k]].leaving; }), p.free.end());
             }
@@ -1118,7 +1491,7 @@ struct llama_moe_store::impl {
             bool pinned = false;
             for (auto & p : pools) {
                 for (auto & c : p.chunks) {
-                    if (!c.leaving || c.mem == nullptr) {
+                    if (!c.leaving || c.moves || c.mem == nullptr) {
                         continue;
                     }
                     bool empty = true;
@@ -1176,14 +1549,17 @@ struct llama_moe_store::impl {
             cv.notify_all();
             return;
         }
-        if (avail < keep + 4*size_chunk) {
+        if (avail < least + 4*size_chunk || move.from != nullptr || std::chrono::steady_clock::now() < t_grow) {
             return;
         }
         pool  * best   = nullptr;
         chunk * c_best = nullptr;
         double  most   = 0.0;
         for (auto & p : pools) {
-            const auto it = std::find_if(p.chunks.begin(), p.chunks.end(), [](const chunk & c) { return c.mem == nullptr; });
+            if (use_move && budget + size_chunk <= budget_max) {
+                new_chunk(p);
+            }
+            const auto it = std::find_if(p.chunks.begin(), p.chunks.end(), [&](const chunk & c) { return c.mem == nullptr && budget + c.size <= budget_max; });
             const double v = it == p.chunks.end() ? 0.0 : worth_of(p, *it, true);
             if (it != p.chunks.end() && (best == nullptr || v > most)) {
                 best   = &p;
@@ -1291,10 +1667,53 @@ struct llama_moe_store::impl {
         return false;
     }
 
+    // after the large ubatches of a prompt: the experts that the small ones use most come back
+    void refill() {
+        if (n_refill == 0 || half_lives[0] == 0.0f) {
+            return;
+        }
+        for (const request & r : later) {
+            expert & x = layers[r.l].experts[r.e];
+            if (x.state == WANTED && !x.urgent) {
+                x.state = ON_DISK;
+            }
+        }
+        later.clear();
+        std::vector<int32_t> all(layers.size());
+        std::iota(all.begin(), all.end(), 0);
+        want_best(all, n_refill);
+    }
+
+    // the experts that small ubatches use most and that are missing come in the background
+    void want_best(const std::vector<int32_t> & ls, size_t n) {
+        std::vector<entry> list;
+        for (int32_t i : ls) {
+            const layer & l = layers[i];
+            for (size_t e = 0; e < l.experts.size(); ++e) {
+                if (l.experts[e].state == ON_DISK && !l.experts[e].device) {
+                    list.push_back({ sum_rates(i, (int32_t) e)/(double) l.size_expert, i, (int32_t) e });
+                }
+            }
+        }
+        n = std::min(n, list.size());
+        std::partial_sort(list.begin(), list.begin() + n, list.end(), [](const entry & a, const entry & b) { return a.value > b.value; });
+        for (size_t i = 0; i < n; ++i) {
+            layers[list[i].l].experts[list[i].e].state = WANTED;
+            later.push_back({ list[i].l, list[i].e });
+        }
+        cv.notify_all();
+    }
+
     // it is the turn of a layer, all of its uses are counted
     void turn(layer & l, int64_t n_tokens) {
         const auto set_chance = [&](expert & x) { x.chance = 1.0f - std::exp(-x.rate*n_tokens); };
         ahead.clear();
+        if (n_tokens > 8) {
+            after_large = true;
+        } else if (after_large) {
+            after_large = false;
+            refill();
+        }
         if (n_tokens < min_round || n_ahead == 0) {
             n_round = 0;
             return;
@@ -1309,6 +1728,7 @@ struct llama_moe_store::impl {
         }
         n_round = (int32_t) n_tokens;
         l_round = (int32_t) (&l - layers.data());
+        last_round = use_last && half_lives[0] > 0.0f && n_after >= 0 && n_after < min_round;
         const float keep_rate = (float) std::exp2(-n_tokens/2048.0);
         for (size_t e = 0; e < l.experts.size(); ++e) {
             expert & x = l.experts[e];
@@ -1316,6 +1736,9 @@ struct llama_moe_store::impl {
             set_chance(x);
         }
         for (int32_t i = 1; i <= n_ahead; ++i) {
+            if (last_round && l_round + i >= (int32_t) layers.size()) {
+                break;
+            }
             const int32_t il    = (l_round + i) % (int32_t) layers.size();
             const size_t  first = ahead.size();
             for (size_t e = 0; e < layers[il].experts.size(); ++e) {
@@ -1372,9 +1795,14 @@ struct llama_moe_store::impl {
     // the device reads the expert from the memory of the store, if it can
     bool hold(const layer & l, int32_t e, expert_copy & c) {
         const expert & x = l.experts[e];
-        if (x.state != IN_RAM || !l.mem->chunks[l.mem->chunk_of[x.place]].pinned) {
+        pool         & p = *l.mem;
+        if (x.state != IN_RAM || !p.chunks[p.chunk_of[x.place]].pinned) {
             return false;
         }
+        if (p.n_held >= p.n_places/2) {
+            return false; // release() can come after the op that needs the places, so the threads of the store copy this one
+        }
+        p.n_held++;
         stats.n_copy++;
         stats.n_held++;
         c.held = true;
@@ -1409,7 +1837,7 @@ struct llama_moe_store::impl {
             return true;
         }
         // the reads that an op waits for have the drive for themselves
-        if (start_read(urgent) || start_copy() || (stats.n_wait == 0 && (start_ahead() || start_read(later)))) {
+        if (start_read(urgent) || start_copy() || (stats.n_wait == 0 && (start_ahead() || start_move() || start_read(later)))) {
             cv.notify_all();
             return true;
         }
@@ -1595,9 +2023,13 @@ struct llama_moe_store::impl {
 
     void release(layer & l, int32_t e, uint64_t batch) {
         std::lock_guard<std::mutex> lock(mtx);
+        l.mem->n_held--;
         if (batch == 0) {
             drop_user(l.experts[e]);
             return;
+        }
+        if (holds.size() >= 4096) {
+            drop_holds(); // nobody else does it if there is a place for each expert
         }
         holds.push_back({ batch, (int32_t) (&l - layers.data()), e });
     }
@@ -1744,6 +2176,11 @@ void llama_moe_store::count(int32_t il, const int32_t * ids, size_t n_ids, int64
     pimpl->count(pimpl->get(il), ids, n_ids, n_tokens);
 }
 
+void llama_moe_store::set_tokens_after(int32_t n) {
+    std::lock_guard<std::mutex> lock(pimpl->mtx);
+    pimpl->n_after = n;
+}
+
 void llama_moe_store::trace(int32_t type, const int32_t * tokens, size_t n) const {
     if (pimpl->f_trace != nullptr && tokens != nullptr) {
         std::lock_guard<std::mutex> lock(pimpl->mtx);
@@ -1761,6 +2198,15 @@ void llama_moe_store::graph_begin() {
 
 bool llama_moe_store::graph_end(bool done) {
     return pimpl->graph_end(done);
+}
+
+void llama_moe_store::give_back(size_t size, size_t reserve) {
+    pimpl->give_back(size, reserve);
+}
+
+size_t llama_moe_store::spare() const {
+    std::lock_guard<std::mutex> lock(pimpl->mtx);
+    return pimpl->spare();
 }
 
 void llama_moe_store::get_late(int64_t & n, int64_t & t) const {

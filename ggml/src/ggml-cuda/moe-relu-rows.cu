@@ -218,6 +218,11 @@ bool ggml_cuda_moe_down_to_rows(cudaStream_t stream, ggml_type type, int64_t n_r
             // this loads the kernel. Its first launch would do it, and that can wait until all queues are done, also one that waits for this kernel
             cudaFuncAttributes attr;
             CUDA_CHECK(cudaFuncGetAttributes(&attr, kernel));
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+            // An SM must be idle to change its split of cache and shared memory. Without this wish the kernel can need a split that no SM has while another kernel waits for the host.
+            // Then it does not start, and if the host waits for it nothing goes on
+            CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxL1));
+#endif
         }
         return true;
     };

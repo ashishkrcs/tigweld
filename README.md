@@ -6,16 +6,16 @@ A fork of [llama.cpp](https://github.com/ggml-org/llama.cpp) that runs three lar
 |---|---|---|---|
 | Kind | mixture of experts | mixture of experts | dense |
 | Weights | 16.6 GB, and a word table of 41 GB | 34.1 GB | 11.0 GB |
-| Context | 1,048,576 tokens | 409,600 tokens | 400,128 tokens |
-| Writes, with 4K / **32K** / 128K tokens in the chat | 158 / **184** / 179 tok/s | 75 / **77** / 66 tok/s | 43 / **38** / 31 tok/s |
-| Reads 4K / **32K** / 128K tokens | 1,908 / **2,585** / 2,440 tok/s | 1,225 / **1,559** / 1,468 tok/s | 542 / **516** / 426 tok/s |
-| llama.cpp on the same PC, 32K | writes 32, reads 645 tok/s | writes 13, reads 184 tok/s | writes 3.5, reads 313 tok/s |
+| Context | 1,048,576 tokens | 1,048,576 tokens | 1,048,576 tokens |
+| Writes, with 4K / **32K** / 128K tokens in the chat | 165 / **188** / 183 tok/s | 90 / **93** / 90 tok/s | 59 / **58** / 43 tok/s |
+| Reads 4K / **32K** / 128K tokens | 2,042 / **2,600** / 2,479 tok/s | 1,560 / **2,129** / 2,045 tok/s | 842 / **830** / 690 tok/s |
+| llama.cpp on the same PC, 32K, best of several settings | writes 55, reads 1,237 tok/s | writes 19, reads 250 tok/s | writes 6.0, reads 397 tok/s |
 | Details | [qwen4.md](docs/tigweld/qwen4.md) | [nano.md](docs/tigweld/nano.md) | [glimmer.md](docs/tigweld/glimmer.md) |
 
-<img src="docs/tigweld/writes.png" width="400" alt="Writing with 32,800 tokens in the chat, llama.cpp and tigweld. Qwen4: 32 and 184 tok/s. Nano: 13 and 77 tok/s. Glimmer: 3.5 and 38 tok/s.">
-<img src="docs/tigweld/reads.png" width="400" alt="Reading 32,800 tokens, llama.cpp and tigweld. Qwen4: 645 and 2,585 tok/s. Nano: 184 and 1,559 tok/s. Glimmer: 313 and 516 tok/s.">
+<img src="docs/tigweld/writes.png" width="400" alt="Writing with 32,800 tokens in the chat, llama.cpp and tigweld. Qwen4: 55 and 188 tok/s. Nano: 19 and 93 tok/s. Glimmer: 6.0 and 58 tok/s.">
+<img src="docs/tigweld/reads.png" width="400" alt="Reading 32,800 tokens, llama.cpp and tigweld. Qwen4: 1,237 and 2,600 tok/s. Nano: 250 and 2,129 tok/s. Glimmer: 397 and 830 tok/s.">
 
-Measured on December 27, 2026 with the code of f138bf70f (the later changes are only for Glimmer) and [bench.py](scripts/tigweld/bench.py). It sends source files of this repository and a question about them, and the model answers with 512 tokens. Nothing comes from a cache. Each number is the mean of three runs. One run each: Glimmer at 128K, and llama.cpp with Nano and with Glimmer. The first request after a start is slower, it is part of the numbers for 4K. llama.cpp is [f81a5a7](https://github.com/ggml-org/llama.cpp/tree/f81a5a79b057ddc4f09ca02718eaa037b16dc07b), the base of this fork, on the same day, with the fastest of the settings that we tried and with a shorter context, which leaves it more of the card. Qwen4 and Nano ran, also with llama.cpp, as uncensored copies of the files that we link to: the copy of Qwen4 has the same size, the one of Nano is 0.2 GB larger. The model pages have every single run and the settings.
+Measured on December 29, 2026 with the start scripts, 1,048,576 tokens of context and [bench.py](scripts/tigweld/bench.py). It sends source files of this repository and a question or a small task, and the model answers with 512 tokens. Nothing comes from a cache. Each number is the mean of three runs, only Glimmer at 128K is one run. The first request after a start is slower, it is part of the numbers for 4K. llama.cpp is [f81a5a7](https://github.com/ggml-org/llama.cpp/tree/f81a5a79b057ddc4f09ca02718eaa037b16dc07b), the base of this fork, measured on December 27 and 29. We tried several settings for each model, all with a shorter context, which leaves it more of the card. The table and the charts show the best number for writing and the best one for reading, also if they come from different settings. Most of them are one run, some with shorter answers. Qwen4 and Nano ran, also with llama.cpp, as uncensored copies of the files that we link to: the copy of Qwen4 has the same size, the one of Nano is 0.2 GB larger. The model pages have every single run and the settings.
 
 The model pages also tell how it got there and what does not work.
 
@@ -30,7 +30,7 @@ Qwen4 and Nano are mixtures of experts. Most of their weights are hundreds of sm
 ```mermaid
 flowchart LR
     SSD["SSD<br>cold experts, word table, saved chats"]
-    RAM["RAM, 32 GB<br>experts, chat memory of Qwen4, exact rows of the output matrix"]
+    RAM["RAM, 32 GB<br>experts, chat memory of Qwen4 and of very long chats of Nano, exact rows of the output matrix"]
     CPU["CPU, 12 cores<br>experts and neurons that are not on the card"]
     GPU["Card, 8 GB<br>attention, recurrent layers, hot experts, chat memory of Nano and Glimmer, rough output matrix"]
     SSD -- "3 GB/s" --> RAM
@@ -39,17 +39,17 @@ flowchart LR
     CPU <-- "flags in RAM" --> GPU
 ```
 
-- **Idle card memory holds experts.** llama.cpp already keeps experts in the compute buffer while no large prompt needs it. Here the cache also gets the chat memory (K/V) that the chat has not reached yet and most of the other free card memory, until somebody needs it. Qwen4: 59.5 -> 45.5 ms per step with the compute buffer and the chat memory. About 3 of these 14 ms come from the part that llama.cpp has too (one run). A step makes some drafts, checks them in one pass of the model and writes one or more tokens. [More](docs/tigweld/how-it-works.md#idle-card-memory-holds-experts)
+- **Idle card memory holds experts.** llama.cpp already keeps experts in the compute buffer while no large prompt needs it. Here the cache also gets the chat memory (K/V) that the chat has not reached yet and most of the other free card memory, until somebody needs it. Qwen4, in an early build (December 22): 59.5 -> 45.5 ms per step with the compute buffer and the chat memory. About 3 of these 14 ms come from the part that llama.cpp has too (one run). A step makes some drafts, checks them in one pass of the model and writes one or more tokens. [More](docs/tigweld/how-it-works.md#idle-card-memory-holds-experts)
 - **A model that does not fit in the RAM.** Nano takes 34.1 GB, and the system and other programs need RAM too. The most used experts are on the card, the next ones in RAM, the rest is read from the SSD. In a test chat of 292,000 tokens, 0.6 to 2.5% of the uses waited for the SSD while the model wrote. [More](docs/tigweld/how-it-works.md#a-model-that-does-not-fit-in-the-ram)
-- **A million tokens of chat with 8 GB.** Each attention layer of Qwen4 reads only about 2,000 tokens of the chat for a new token, however long the chat is. So the chat is in RAM, the card has an index of it and the parts that were used last, and a kernel fetches the other parts by itself. [More](docs/tigweld/how-it-works.md#a-million-tokens-with-8-gb)
+- **A million tokens of chat with 8 GB.** Each attention layer of Qwen4 reads only about 2,000 tokens of the chat for a new token, however long the chat is. So the chat is in RAM, the card has an index of it and the parts that were used last, and a kernel fetches the other parts by itself. Nano reads 2,048 picked tokens: up to 399,000 tokens its chat is on the card, the rest is in RAM. [More](docs/tigweld/how-it-works.md#a-million-tokens-with-8-gb)
 - **The card waits for the CPU by itself.** The card gets the work of a whole step in a few pieces, and not one kernel after the other. Some of the kernels wait for a flag in RAM, which the CPU sets when its experts are done. [More](docs/tigweld/how-it-works.md#the-card-waits-for-the-cpu-by-itself)
-- **Several operations as one kernel, for 1 to 8 tokens.** That is the size of a step while a model writes. A merged kernel reads the same numbers once, a chain of small kernels reads them several times. [More](docs/tigweld/how-it-works.md#kernels-for-1-to-8-tokens)
+- **Several operations as one kernel, for 1 to 8 tokens.** That is the size of a step while a model writes. A merged kernel reads the same numbers once, a chain of small kernels reads them several times. In Nano a single kernel does all the work of the card between the experts of one layer and the router of the next one. [More](docs/tigweld/how-it-works.md#kernels-for-1-to-8-tokens)
 - **The output matrix is split.** A copy with 1 or 2 bits per value rules out the words that have almost no chance to win, and the card reads the exact rows of the few others from RAM. That frees about 240 MiB for experts. [More](docs/tigweld/how-it-works.md#the-output-matrix-is-split)
-- **Dense layers are split by neurons.** The card and the CPU compute the same layer of Glimmer at the same time, while the weights of the next ones arrive over PCIe. [More](docs/tigweld/how-it-works.md#dense-layers-are-split-by-neurons)
-- **Prompts stream.** The experts of the next layer arrive while the card computes this one. Together with batches of 4,096 tokens and new kernels for them, Qwen4 reads 32,820 tokens at 2,585 tok/s. llama.cpp reads them at 645 tok/s with its options for such a model, and at 398 with its default settings. [More](docs/tigweld/how-it-works.md#prompts)
+- **Dense layers are split by neurons.** The card and the CPU compute the same layer of Glimmer at the same time, while the weights of the next ones arrive over PCIe. The chat memory takes its room from these weights only as the chat grows, 52 MiB for each 14,563 tokens, and there is a plan for each of these steps. So a limit of a million tokens does not slow down a short chat. [More](docs/tigweld/how-it-works.md#dense-layers-are-split-by-neurons)
+- **Prompts stream.** The experts of the next layer arrive while the card computes this one. Together with batches of 4,096 tokens and new kernels for them, Qwen4 reads 32,800 tokens at 2,600 tok/s. llama.cpp reads them at 1,237 tok/s with the best settings that we found, and at 398 with its default settings. For Nano the dense matrices are also unpacked only once per batch: it reads them at 2,129 tok/s, llama.cpp at 250. [More](docs/tigweld/how-it-works.md#prompts)
 - **Lists in place of masks.** The attention of Nano picks 2,048 keys for each token, so it reads only those and not the whole chat. In a test of one layer with 256 new tokens and a chat of 131,072 tokens, search and attention took 3.7 ms in place of 21.4. [More](docs/tigweld/how-it-works.md#lists-in-place-of-masks)
 - **Drafts that are worth their time.** A guess only goes into the check if its chance to be right is worth the time that it costs. [More](docs/tigweld/how-it-works.md#drafts)
-- **The chat goes first.** Side requests of an agent, such as titles and summaries, stop when a message of the chat comes, keep their state and go on later. The start script of Nano turns this on, the one of Glimmer only for long jobs, the one of Qwen4 not at all. [More](docs/tigweld/how-it-works.md#server)
+- **The chat goes first.** Side requests of an agent, such as titles and summaries, stop when a message of the chat comes, keep their state and go on later. The start scripts of Nano and Glimmer turn this on, the one of Qwen4 does not. [More](docs/tigweld/how-it-works.md#server)
 
 [How it works](docs/tigweld/how-it-works.md) explains these and more, with the numbers, the [related work](docs/tigweld/how-it-works.md#related-work) and [what did not work](docs/tigweld/how-it-works.md#what-did-not-work).
 
@@ -78,7 +78,7 @@ Most changes are switches (`TIGWELD_...`), and nearly all of these are off by de
 
 ## What to expect elsewhere
 
-- **Another NVIDIA card:** the kernels are written for Turing (`-DCMAKE_CUDA_ARCHITECTURES=75`) and tested on this card only. Newer cards should build, the best sizes will be different.
+- **Another NVIDIA card:** the kernels are written for Turing (`-DCMAKE_CUDA_ARCHITECTURES=75`) and tested on this card only. The code should compile for newer NVIDIA cards (the files are checked for the RTX 30 series), but nobody has run it there, and the best sizes will be different.
 - **Another system:** only Linux on an x86-64 CPU with AVX2, GCC and CUDA is built and tested. Windows, macOS, ARM, clang and AMD cards will most likely not even compile. Use llama.cpp there.
 - **Another model:** most switches look for the exact shape of these three models and do nothing when they do not find it.
 - **More than one user:** the server is tuned for one chat at a time.

@@ -1388,13 +1388,11 @@ struct ggml_backend_sched {
     int graph_size;
     int prev_graph_size;
 
-    size_t nodes_capacity; // size of node_backend_ids, leaf_backend_ids and their prev_ copies
-
     int debug_realloc;
 
-    // inputs of the next split read from the backend of the current split before it computes, see ggml_backend_sched_prefetch_inputs
-    ggml_backend_event_t prefetch_events[GGML_SCHED_MAX_BACKENDS]; // created on first use, NULL if the backend has no events
-    bool                 prefetch_tried [GGML_SCHED_MAX_BACKENDS];
+    // recorded after copies that the host waits for, see ggml_backend_sched_copy_event
+    ggml_backend_event_t copy_events[GGML_SCHED_MAX_BACKENDS];
+    bool                 copy_event_tried[GGML_SCHED_MAX_BACKENDS];
 
     // backends that take host inputs with set_tensor_async, see ggml_backend_dev_caps
     bool fast_async_host_input[GGML_SCHED_MAX_BACKENDS];
@@ -2180,6 +2178,13 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
     sched->graph_size = graph_size;
 
     if (sched->graph.size < graph_size) {
+        // not sized for the largest possible graph: that is 60 entries per node, and each graph shape can have its own scheduler
+        int ** ids[] = { &sched->node_backend_ids, &sched->leaf_backend_ids, &sched->prev_node_backend_ids, &sched->prev_leaf_backend_ids };
+        for (int ** p : ids) {
+            *p = (int *) realloc(*p, graph_size * sizeof(int));
+            GGML_ASSERT(*p != NULL);
+            memset(*p + sched->graph.size, 0, (graph_size - sched->graph.size) * sizeof(int));
+        }
         sched->graph.size = graph_size;
         sched->graph.nodes = (ggml_tensor **) realloc(sched->graph.nodes, graph_size * sizeof(struct ggml_tensor *));
         sched->graph.leafs = (ggml_tensor **) realloc(sched->graph.leafs, graph_size * sizeof(struct ggml_tensor *));
@@ -2391,13 +2396,23 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
     return true;
 }
 
-// wait for the copies that read host memory only before the memory can be written again
-static bool ggml_backend_sched_late_sync(void) {
-    static const bool res = [] {
+// TIGWELD_LATE_SYNC=1: wait for the copies that read host memory only before the memory can be written again
+// TIGWELD_LATE_SYNC=2: and after a graph with one split wait for its copies only, for graphs that do not need the host while they run
+static int ggml_backend_sched_late_sync(void) {
+    static const int res = [] {
         const char * env = getenv("TIGWELD_LATE_SYNC");
-        return env != NULL && atoi(env) != 0;
+        return env != NULL ? atoi(env) : 0;
     }();
     return res;
+}
+
+// created on first use, NULL if the backend has no events
+static ggml_backend_event_t ggml_backend_sched_copy_event(ggml_backend_sched_t sched, int backend_id) {
+    if (!sched->copy_event_tried[backend_id]) {
+        sched->copy_event_tried[backend_id] = true;
+        sched->copy_events[backend_id]      = ggml_backend_event_new(sched->backends[backend_id]->device);
+    }
+    return sched->copy_events[backend_id];
 }
 
 // true if the copy of the input is queued on the backend of the split, the host does not wait for anything
@@ -2421,7 +2436,7 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
     if (split == &sched->splits[sched->prefetch_split]) {
         for (int i = 0; i < sched->n_prefetched; i++) {
             if (sched->prefetched[i] == input) {
-                ggml_backend_event_synchronize(sched->prefetch_events[sched->prefetch_backend_id]);
+                ggml_backend_event_synchronize(sched->copy_events[sched->prefetch_backend_id]);
                 // the event was recorded after the copies that read host memory
                 if (sched->host_read_backend_id == sched->prefetch_backend_id) {
                     sched->host_read_backend_id = -1;
@@ -2542,7 +2557,8 @@ static void ggml_backend_sched_want_results(ggml_backend_sched_t sched, int spli
 // the inputs of the next split that are computed on the backend of this split before it, and copied to host memory,
 // are copied before this split computes, so that the next split waits for these copies instead of this split. Without the event the caller waits for them
 // e.g. a CPU split runs while a GPU split computes, if it reads only the results of the earlier splits
-static void ggml_backend_sched_prefetch_inputs(ggml_backend_sched_t sched, int split_id, bool event = true) {
+// host_read: this split has queued copies that read host memory, the wait of the next split must cover them, too
+static void ggml_backend_sched_prefetch_inputs(ggml_backend_sched_t sched, int split_id, bool event = true, bool host_read = false) {
     if (split_id + 1 >= sched->n_splits) {
         sched->n_prefetched = 0;
         return;
@@ -2593,11 +2609,7 @@ static void ggml_backend_sched_prefetch_inputs(ggml_backend_sched_t sched, int s
             continue;
         }
 
-        if (event && !sched->prefetch_tried[backend_id]) {
-            sched->prefetch_tried[backend_id]  = true;
-            sched->prefetch_events[backend_id] = ggml_backend_event_new(backend->device);
-        }
-        if (event && sched->prefetch_events[backend_id] == NULL) {
+        if (event && ggml_backend_sched_copy_event(sched, backend_id) == NULL) {
             return;
         }
 
@@ -2607,10 +2619,10 @@ static void ggml_backend_sched_prefetch_inputs(ggml_backend_sched_t sched, int s
         sched->prefetched[sched->n_prefetched++] = input;
     }
 
-    if (event && sched->n_prefetched > n_before) {
+    if (event && (sched->n_prefetched > n_before || (host_read && sched->n_prefetched > 0))) {
         sched->prefetch_split      = next_id;
         sched->prefetch_backend_id = backend_id;
-        ggml_backend_event_record(sched->prefetch_events[backend_id], backend);
+        ggml_backend_event_record(sched->copy_events[backend_id], backend);
     }
 }
 
@@ -3151,6 +3163,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
     sched->host_read_backend_id = -1;
     sched->n_prefetched   = 0;
     sched->prefetch_split = 0;
+    ggml_backend_event_t copy_event = NULL;
 
     if (ggml_backend_sched_use_record(sched)) {
         return ggml_backend_sched_compute_record(sched);
@@ -3193,13 +3206,19 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                     ggml_backend_synchronize(sched->backends[sched->host_read_backend_id]);
                 }
                 sched->host_read_backend_id = split_backend_id;
+                if (sched->n_splits == 1 && ggml_backend_sched_late_sync() > 1) {
+                    copy_event = ggml_backend_sched_copy_event(sched, split_backend_id);
+                    if (copy_event != NULL) {
+                        ggml_backend_event_record(copy_event, split_backend);
+                    }
+                }
             } else {
                 ggml_backend_synchronize(split_backend);
             }
         }
         // after the copies above, which may read host memory reused by the copies of the next split
         // before the weights, whose copy callback may queue large uploads
-        ggml_backend_sched_prefetch_inputs(sched, split_id);
+        ggml_backend_sched_prefetch_inputs(sched, split_id, /*event =*/ true, host_read_pending);
         for (int input_id = 0; input_id < split->n_inputs; input_id++) {
             struct ggml_tensor * input = split->inputs[input_id].tensor;
             if (ggml_backend_sched_is_host_weight(input) && ggml_backend_sched_split_input_requires_copy(sched, &split->inputs[input_id])) {
@@ -3268,7 +3287,11 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
 
     // the user can write the host memory after this function returns
     if (sched->host_read_backend_id >= 0) {
-        ggml_backend_synchronize(sched->backends[sched->host_read_backend_id]);
+        if (copy_event != NULL) {
+            ggml_backend_event_synchronize(copy_event);
+        } else {
+            ggml_backend_synchronize(sched->backends[sched->host_read_backend_id]);
+        }
         sched->host_read_backend_id = -1;
     }
 
@@ -3311,15 +3334,6 @@ static void ggml_backend_sched_set_graph_size(ggml_backend_sched_t sched, size_t
     sched->hv_tensor_requires_copy = requires_copy;
 
     const size_t ggml_sched_max_splits = graph_size; // at most there is one split for each node in the graph
-    const size_t nodes_size = graph_size + ggml_sched_max_splits*GGML_SCHED_MAX_SPLIT_INPUTS*2;
-    int ** ids[] = { &sched->node_backend_ids, &sched->leaf_backend_ids, &sched->prev_node_backend_ids, &sched->prev_leaf_backend_ids };
-    for (int ** p : ids) {
-        *p = (int *) realloc(*p, nodes_size * sizeof(int));
-        GGML_ASSERT(*p != NULL);
-        memset(*p + sched->nodes_capacity, 0, (nodes_size - sched->nodes_capacity) * sizeof(int));
-    }
-    sched->nodes_capacity = nodes_size;
-
     free(sched->context_buffer);
     sched->context_buffer_size = ggml_sched_max_splits*GGML_SCHED_MAX_SPLIT_INPUTS*2*sizeof(struct ggml_tensor) + ggml_graph_overhead_custom(graph_size, false);
     sched->context_buffer = (char *) malloc(sched->context_buffer_size);
@@ -3411,7 +3425,7 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
         for (int c = 0; c < sched->n_copies; c++) {
             ggml_backend_event_free(sched->events[b][c]);
         }
-        ggml_backend_event_free(sched->prefetch_events[b]);
+        ggml_backend_event_free(sched->copy_events[b]);
     }
     ggml_gallocr_free(sched->galloc);
     ggml_free(sched->ctx);

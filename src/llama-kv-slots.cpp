@@ -348,10 +348,14 @@ size_t llama_kv_slots::size_grow(uint32_t n) const {
     return size_cells(std::min(GGML_PAD(n, 4096), n_size) - n_mem);
 }
 
+size_t llama_kv_slots::ram_min() {
+    static const size_t res = (getenv("TIGWELD_KV_RAM_MIN_MIB") != nullptr ? atoi(getenv("TIGWELD_KV_RAM_MIN_MIB")) : 512)*1024ull*1024ull;
+    return res;
+}
+
 size_t llama_kv_slots::ram_room() {
-    static const size_t ram_min = (getenv("TIGWELD_KV_RAM_MIN_MIB") != nullptr ? atoi(getenv("TIGWELD_KV_RAM_MIN_MIB")) : 512)*1024ull*1024ull;
     const size_t avail = llama_get_memory_available();
-    return avail == 0 ? SIZE_MAX : avail - std::min(avail, ram_min);
+    return avail == 0 ? SIZE_MAX : avail - std::min(avail, ram_min());
 }
 
 std::unique_ptr<llama_kv_slots::parked> llama_kv_slots::park(uint32_t n_keep) {

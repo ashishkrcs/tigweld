@@ -153,6 +153,8 @@ public:
 
     float scale_tok = 1.0f;
 
+    int path = -1; // the only input path of the graph, -1: the graph has all paths
+
     const int64_t n_embd = 0;
 };
 
@@ -1225,6 +1227,8 @@ struct llm_graph_context {
 
     ggml_tensor * layer_inp_dev;
     ggml_tensor * layer_inp_src;
+    ggml_tensor * layer_inp_idxs = nullptr;
+    std::set<size_t> layer_inp_done; // layers that build_layer_inp_dev has written
     ggml_tensor * h_nextn_dev;
     ggml_tensor * h_nextn_src;
     const llama_weight_scales * w_scales;
@@ -1682,7 +1686,8 @@ struct llm_graph_context {
     void build_sampling() const;
 
     // write enabled layer inputs into layer_inp_dev at their batch rows
-    void build_layer_inp_dev() const;
+    // a model can call it for layer il when nothing else needs its input for long, then this memory is free for the next layers
+    void build_layer_inp_dev(int il = -1);
 
     // write the unmasked h_nextn rows into h_nextn_dev at their batch rows
     void build_h_nextn_dev() const;

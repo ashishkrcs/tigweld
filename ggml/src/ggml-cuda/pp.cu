@@ -22,7 +22,7 @@
 
 // TIGWELD_PP_LOG=1: print at the end how often each part ran
 struct pp_counts {
-    int64_t n[10] = {};
+    int64_t n[12] = {};
 
     void add(const ggml_cuda_pp_part part) {
         ++n[__builtin_ctz(part)];
@@ -31,8 +31,8 @@ struct pp_counts {
     ~pp_counts() {
         const char * env = getenv("TIGWELD_PP_LOG");
         if (env != nullptr && atoi(env) != 0) {
-            fprintf(stderr, "pp: gdn %lld, hc %lld, mm %lld, conv %lld, norm %lld, qsa %lld, moe %lld and %lld whole ffn, attention %lld, float mm %lld\n", (long long) n[1], (long long) n[2], (long long) n[3],
-                (long long) n[4], (long long) n[5], (long long) n[6], (long long) n[7], (long long) n[0], (long long) n[8], (long long) n[9]);
+            fprintf(stderr, "pp: gdn %lld, hc %lld, mm %lld, conv %lld, norm %lld, qsa %lld, moe %lld and %lld whole ffn, attention %lld, float mm %lld, packed mm %lld, list attention %lld\n", (long long) n[1], (long long) n[2], (long long) n[3],
+                (long long) n[4], (long long) n[5], (long long) n[6], (long long) n[7], (long long) n[0], (long long) n[8], (long long) n[9], (long long) n[10], (long long) n[11]);
         }
     }
 };
@@ -42,7 +42,7 @@ static int pp_parts() {
     static const int parts = [] {
         const char * env = getenv("TIGWELD_PP");
         const int v = env != nullptr ? atoi(env) : 0;
-        return v == 1 ? 1022 : v;
+        return v == 1 ? 1022 + 2048 : v;
     }();
     return parts;
 }
@@ -53,6 +53,10 @@ bool ggml_cuda_pp_enabled(const ggml_cuda_pp_part part, const int64_t n_tokens) 
         return std::max(env != nullptr ? atoi(env) : 64, 33);
     }();
     return (pp_parts() & part) != 0 && n_tokens >= n_min && ggml_cuda_info().devices[ggml_cuda_get_device()].cc >= GGML_CUDA_CC_TURING;
+}
+
+void ggml_cuda_pp_count(const ggml_cuda_pp_part part) {
+    g_pp_counts.add(part);
 }
 
 //
@@ -106,6 +110,10 @@ static bool pp_mul_mat_dims(const ggml_tensor * src0, const ggml_tensor * src1, 
 }
 
 bool ggml_cuda_pp_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+    if (ggml_cuda_pp_mul_mat_packed(ctx, src0, src1, dst)) {
+        g_pp_counts.add(GGML_CUDA_PP_PACKED);
+        return true;
+    }
     pp_mm_dims d;
     if (!pp_mul_mat_dims(src0, src1, dst, d)) {
         return false;
@@ -1032,7 +1040,7 @@ static int pp_try_fuse_moe(ggml_backend_cuda_context & ctx, const ggml_cgraph * 
 static int pp_try_fuse_mm_group(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i) {
     ggml_tensor * first = cgraph->nodes[i];
     pp_mm_dims d;
-    if (!pp_mul_mat_dims(first->src[0], first->src[1], first, d)) {
+    if (!pp_mul_mat_dims(first->src[0], first->src[1], first, d) || ggml_cuda_pp_packed_supported(ctx, first)) {
         return 0;
     }
     std::vector<ggml_tensor *> group = { first };

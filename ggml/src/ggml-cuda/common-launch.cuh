@@ -2,6 +2,8 @@
 
 #include "common.cuh"
 
+#include <tuple>
+#include <type_traits>
 #include <utility>
 
 static __device__ __forceinline__ void ggml_cuda_pdl_sync() {
@@ -74,4 +76,16 @@ static __inline__ void ggml_cuda_kernel_launch(Kernel kernel, const ggml_cuda_ke
 
     kernel<<<launch_params.block_nums, launch_params.block_dims, launch_params.shmem, launch_params.stream>>>(std::forward<Args>(args)... );
     CUDA_CHECK(cudaGetLastError());
+}
+
+// For kernels whose blocks wait for each other: CUDA only promises that all blocks run at the same time after a cooperative launch.
+// After a normal launch the card can start some of the blocks and wait for their end before it starts the others, then they wait forever.
+// The blocks must fit on the device at the same time, see ggml_cuda_can_launch_together
+template<typename... Params, typename... Args>
+static __inline__ void ggml_cuda_kernel_launch_together(void (*kernel)(Params...), const ggml_cuda_kernel_launch_params & launch_params, Args&&... args) {
+    std::tuple<std::decay_t<Params>...> values(std::forward<Args>(args)...);
+    std::apply([&](auto &... value) {
+        void * ptrs[] = { (void *) &value... };
+        CUDA_CHECK(cudaLaunchCooperativeKernel((const void *) kernel, launch_params.block_nums, launch_params.block_dims, ptrs, launch_params.shmem, launch_params.stream));
+    }, values);
 }

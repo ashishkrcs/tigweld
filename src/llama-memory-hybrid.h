@@ -42,7 +42,9 @@ public:
     const layer_filter_cb & filter_attn = nullptr,
     const layer_filter_cb & filter_recr = nullptr,
                             /* rows of the K and V tensors, 0: one row per cell */
-                 uint32_t   n_rows_kv = 0);
+                 uint32_t   n_rows_kv = 0,
+                            /* see llama_kv_cache */
+    std::shared_ptr<llama_kv_pages> pages = nullptr);
 
     ~llama_memory_hybrid() = default;
 

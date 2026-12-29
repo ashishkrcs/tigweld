@@ -2213,8 +2213,8 @@ static mtmd_image_size muse_glimmer_grid_size(int img_w, int img_h, int patch_hw
         }
     }
     if (best_nph < 0) { // no candidate fit under the cap: round and clamp
-        best_nph = std::max(1, (int) std::lround(i_nph));
-        best_npw = std::max(1, (int) std::lround(i_npw));
+        best_nph = std::clamp((int) std::lround(i_nph), 1, max_tokens);
+        best_npw = std::clamp((int) std::lround(i_npw), 1, max_tokens/best_nph);
     }
     return mtmd_image_size{ best_npw * patch_hw, best_nph * patch_hw };
 }

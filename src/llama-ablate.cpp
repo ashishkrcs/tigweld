@@ -27,10 +27,17 @@ std::unique_ptr<llama_ablate> llama_ablate::create(const llama_model & model) {
     }
 
     std::unique_ptr<llama_ablate> res(new llama_ablate);
+    // FNV-1a
+    const auto add_id = [&res](const void * data, size_t size) {
+        for (size_t i = 0; i < size; ++i) {
+            res->id = (res->id ^ ((const uint8_t *) data)[i])*1099511628211ull;
+        }
+    };
 
     if (const char * env = getenv("TIGWELD_ABLATE_SCALE")) {
         res->scale = atof(env);
     }
+    add_id(&res->scale, sizeof(res->scale));
 
     res->ctx.reset(ggml_init({ 2*n_layer*ggml_tensor_overhead(), nullptr, true }));
     for (int i = 0; i < 2*n_layer; ++i) {
@@ -52,6 +59,8 @@ std::unique_ptr<llama_ablate> llama_ablate::create(const llama_model & model) {
         if (src == nullptr || src->type != GGML_TYPE_F32 || ggml_nelements(src) != n_embd) {
             throw std::runtime_error(format("%s: %s is missing or is not an F32 vector with %d values", path, name.c_str(), (int) n_embd));
         }
+
+        add_id(src->data, ggml_nbytes(src));
 
         std::vector<float> v((const float *) src->data, (const float *) src->data + n_embd);
         double sum = 0.0;

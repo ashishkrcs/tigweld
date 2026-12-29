@@ -7,7 +7,10 @@
 #include "match-utils.cuh"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
+#include <iterator>
+#include <utility>
 
 static constexpr int NEMO_EMBD    = 3072;
 static constexpr int NEMO_HEADS   = 24;
@@ -579,4 +582,167 @@ static inline bool nemo_latent_match(const ggml_cgraph * graph, const int i, nem
     m.out   = const_cast<ggml_tensor *>(out);
     m.eps   = ggml_get_op_params_f32(norm, 0);
     return run.closed();
+}
+
+//
+// the hand-over between two blocks, see nemo-hand.cuh
+//   front: up = latent_up*(norm(a + b)*gamma), a part of y in the step of the streams
+//   back:  the best experts of sigmoid(router*x) + bias with their weights, and latent_down*x. x is a result of the step
+//
+
+static constexpr int NEMO_EXPERTS = 512;
+
+struct nemo_hand_nodes {
+    int     end;
+    int64_t n_tokens;
+    bool    front;
+    bool    back;
+
+    nemo_latent_nodes   latent;
+    const ggml_tensor * latent_up;
+    ggml_tensor *       up;
+
+    nemo_mix_nodes      mix; // with a front y[1] is up, with a back out[0] is x
+
+    const ggml_tensor * router;
+    const ggml_tensor * bias;
+    const ggml_tensor * latent_down;
+    ggml_tensor *       probs;
+    ggml_tensor *       scores;
+    ggml_tensor *       sort;
+    ggml_tensor *       ids;      // the first columns of sort
+    ggml_tensor *       ids_cont; // can be null
+    ggml_tensor *       weights;
+    ggml_tensor *       down;
+    float clamp_val;
+    float scale;
+};
+
+// the nodes behind the step of the streams. Returns 0 or the line of the check that failed
+static inline int nemo_hand_match_back(const ggml_cgraph * graph, nemo_hand_nodes & m) {
+    constexpr int64_t E = NEMO_EMBD;
+    constexpr int64_t X = NEMO_EXPERTS;
+    const int64_t nt = m.n_tokens;
+
+    nemo_run run(graph, m.mix.end + 1);
+    const ggml_tensor * logits = run.next(GGML_OP_MUL_MAT);
+    const ggml_tensor * probs  = run.next(GGML_OP_UNARY);
+    const ggml_tensor * scores = run.next(GGML_OP_ADD);
+    const ggml_tensor * sort   = run.next(GGML_OP_ARGSORT);
+    const ggml_tensor * rows   = run.next(GGML_OP_GET_ROWS);
+    const ggml_tensor * sum    = run.next(GGML_OP_SUM_ROWS);
+    const ggml_tensor * clamp  = run.next(GGML_OP_CLAMP);
+    const ggml_tensor * div    = run.next(GGML_OP_DIV);
+    const ggml_tensor * scaled = run.next(GGML_OP_SCALE);
+    const ggml_tensor * down   = run.next(GGML_OP_MUL_MAT);
+    if (!run.ok) {
+        return __LINE__;
+    }
+    const ggml_tensor * x   = logits->src[1];
+    const ggml_tensor * ids = rows->src[1];
+    if (x == m.mix.out[1]) {
+        std::swap(m.mix.read [0], m.mix.read [1]);
+        std::swap(m.mix.gamma[0], m.mix.gamma[1]);
+        std::swap(m.mix.out  [0], m.mix.out  [1]);
+    }
+    if (x != m.mix.out[0] || down->src[1] != x || !nemo_rows(logits->src[0], E, X, GGML_TYPE_BF16) || !nemo_rows(logits, X, nt) || !nemo_rows(down->src[0], E, NEMO_LATENT, GGML_TYPE_Q8_0) || !nemo_rows(down, NEMO_LATENT, nt)) {
+        return __LINE__;
+    }
+    if (!nemo_is(probs, GGML_UNARY_OP_SIGMOID) || probs->src[0] != logits || !nemo_rows(probs, X, nt) || scores->src[0] != probs || !nemo_rows(scores->src[1], X, 1) || !nemo_rows(scores, X, nt) ||
+            sort->src[0] != scores || ggml_get_op_params_i32(sort, 0) != GGML_SORT_ORDER_DESC || !nemo_rows(sort, X, nt, GGML_TYPE_I32)) {
+        return __LINE__;
+    }
+    const int64_t n_used = ids->ne[0];
+    if (ids->op != GGML_OP_VIEW || ids->view_src != sort || ids->view_offs != 0 || ids->type != GGML_TYPE_I32 || n_used > 32 || ids->ne[1] != nt || ggml_nelements(ids) != n_used*nt || (nt > 1 && ids->nb[1] != sort->nb[1]) ||
+            !nemo_same(rows->src[0], probs) || rows->src[0]->ne[0] != 1 || rows->src[0]->ne[1] != X || ggml_nelements(rows) != n_used*nt) {
+        return __LINE__;
+    }
+    if (!nemo_same(sum->src[0], rows) || sum->src[0]->ne[0] != n_used || clamp->src[0] != sum || ggml_get_op_params_f32(clamp, 1) != INFINITY || !nemo_same(div->src[0], rows) || div->src[0]->ne[0] != n_used || div->src[1] != clamp ||
+            ggml_nelements(div) != n_used*nt || !nemo_same(scaled->src[0], div) || ggml_get_op_params_f32(scaled, 1) != 0.0f || !is_f32(scaled) || !ggml_is_contiguous(scaled) || ggml_nelements(scaled) != n_used*nt) {
+        return __LINE__;
+    }
+    m.end      = run.end;
+    m.ids_cont = nullptr;
+    {
+        nemo_run more = run;
+        const ggml_tensor * cont = more.next(GGML_OP_CONT);
+        if (more.ok && cont->src[0] == ids && cont->type == GGML_TYPE_I32 && ggml_is_contiguous(cont)) {
+            m.ids_cont = const_cast<ggml_tensor *>(cont);
+            m.end      = more.end;
+        }
+    }
+    m.router      = logits->src[0];
+    m.bias        = scores->src[1];
+    m.latent_down = down->src[0];
+    m.probs       = const_cast<ggml_tensor *>(probs);
+    m.scores      = const_cast<ggml_tensor *>(scores);
+    m.sort        = const_cast<ggml_tensor *>(sort);
+    m.ids         = const_cast<ggml_tensor *>(ids);
+    m.weights     = const_cast<ggml_tensor *>(scaled);
+    m.down        = const_cast<ggml_tensor *>(down);
+    m.clamp_val   = ggml_get_op_params_f32(clamp, 0);
+    m.scale       = ggml_get_op_params_f32(scaled, 0);
+    return 0;
+}
+
+static inline bool nemo_hand_match(const ggml_cgraph * graph, const int i, nemo_hand_nodes & m, int & line) {
+    line = 0;
+    const auto no = [&](const int at) {
+        line = at;
+        return false;
+    };
+
+    int at = i;
+    m.front = nemo_latent_match(graph, i, m.latent);
+    if (m.front) {
+        nemo_run run(graph, m.latent.end + 1);
+        const ggml_tensor * up = run.next(GGML_OP_MUL_MAT);
+        if (!run.ok || up->src[1] != m.latent.out || !nemo_rows(up->src[0], NEMO_LATENT, NEMO_EMBD, GGML_TYPE_Q8_0) || !nemo_rows(up, NEMO_EMBD, m.latent.out->ne[1])) {
+            return no(__LINE__);
+        }
+        m.latent_up = up->src[0];
+        m.up        = const_cast<ggml_tensor *>(up);
+        at = run.end + 1;
+        while (at < graph->n_nodes && nemo_is_view(graph->nodes[at])) {
+            ++at;
+        }
+    }
+    if (at == graph->n_nodes || !nemo_mix_match(graph, at, m.mix, line)) {
+        return m.front && no(__LINE__);
+    }
+    m.n_tokens = m.mix.out[0]->ne[1];
+    m.end      = m.mix.end;
+    if (m.front) {
+        if (m.mix.y[0] == m.up) {
+            std::swap(m.mix.y[0], m.mix.y[1]);
+        }
+        if (m.mix.y[1] != m.up) {
+            return no(__LINE__);
+        }
+    }
+    const int back = m.mix.n_reads == 2 ? nemo_hand_match_back(graph, m) : __LINE__;
+    m.back = back == 0;
+    if (!m.back && (!m.front || m.mix.n_reads != 1)) {
+        return no(back);
+    }
+
+    // no node outside reads anything but the results and their views
+    const ggml_tensor * results[] = { m.mix.next, m.mix.out[0], m.mix.n_reads == 2 ? m.mix.out[1] : nullptr, m.back ? m.weights : nullptr, m.back ? m.down : nullptr, m.back ? m.ids_cont : nullptr };
+    nemo_run run(graph, i);
+    do {
+        run.any();
+    } while (run.ok && run.end < m.end);
+    for (int k = 0; k < run.n; ++k) {
+        const ggml_tensor * t    = graph->nodes[run.idxs[k]];
+        const ggml_tensor * base = nemo_is_view(t) ? t->view_src : t;
+        if (m.back && base == m.sort && t != base) {
+            if (t->view_offs != 0 || t->ne[0] > m.ids->ne[0]) {
+                return no(__LINE__); // the kernel writes only the first ids of each row
+            }
+            run.output(run.idxs[k]);
+        } else if (base != nullptr && std::find(std::begin(results), std::end(results), base) != std::end(results)) {
+            run.output(run.idxs[k]);
+        }
+    }
+    return run.closed() || no(__LINE__);
 }

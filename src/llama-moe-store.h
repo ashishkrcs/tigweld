@@ -15,6 +15,7 @@ struct llama_model;
 // TIGWELD_MOE_STORE_MIB=<n>:       memory for the experts of all layers, the store is off without it
 // TIGWELD_MOE_STORE_KEEP_MIB=<n>:  memory of the system that stays available, the store gives memory back when there is less, 0 (off) by default
 // TIGWELD_MOE_STORE_CHUNK_MIB=<n>: it gets and gives back memory in chunks of this size, 256 by default
+// TIGWELD_MOE_STORE_MOVE=1:        the experts of a chunk have the same size. A chunk can go to the experts of another size when these are used more, all chunks get one size near CHUNK_MIB
 // TIGWELD_MOE_STORE_THREADS=<n>:   threads that read, 8 by default
 // TIGWELD_MOE_STORE_PART_KIB=<n>:  size of a read, 320 by default
 // TIGWELD_MOE_STORE_HALF_LIFE=<n>: tokens after which a use counts half, 1024 by default
@@ -22,6 +23,8 @@ struct llama_model;
 //                                       it is their turn, those whose next turn is far away leave, 0 (off) by default
 // TIGWELD_MOE_STORE_AHEAD_MIN=<n>: tokens of a large ubatch, 512 by default
 // TIGWELD_MOE_STORE_AHEAD_CHANCE=<x>: an expert comes early if the chance that the ubatch uses it is more than this, 0.2 by default
+// TIGWELD_MOE_STORE_LAST=1:        the last large ubatch of a prompt does not take the memory of the experts that the answer needs, see llama_set_tokens_after()
+// TIGWELD_MOE_STORE_REFILL=<n>:    after the large ubatches of a prompt the n most used experts that are missing come back, 0 (off) by default
 // TIGWELD_MOE_STORE_HEAT=<file>:   how often the experts were used: read at the start, to fill the memory, and written at the end
 // TIGWELD_MOE_STORE_TWICE=<n>:     experts that can be in the memory of the device and in host memory, 256 by default
 // TIGWELD_MOE_STORE_DOWN_FIRST=1:  reads the down matrix before the up matrix, it has to be converted after the read
@@ -58,6 +61,9 @@ struct llama_moe_store {
     // the selected experts of n_tokens tokens. After the first call for a layer its ops do not count their experts any more
     void count(int32_t il, const int32_t * ids, size_t n_ids, int64_t n_tokens);
 
+    // the tokens of the prompt that come after the next ubatch, -1 if that is not known
+    void set_tokens_after(int32_t n);
+
     // for TIGWELD_MOE_STORE_TRACE
     void trace(int32_t type, const int32_t * tokens, size_t n) const;
 
@@ -67,6 +73,11 @@ struct llama_moe_store {
     bool waits_for_device() const;
     void graph_begin();
     bool graph_end(bool done);
+
+    // host memory for another owner, only with TIGWELD_MOE_STORE_KEEP_MIB. The store gives memory back until the system has more than size + reserve bytes, or until it has nothing more to give
+    // the device must be done with all graphs, and no graph may start before the end of the call
+    void give_back(size_t size, size_t reserve);
+    size_t spare() const; // bytes that it can give back in any case
 
     // of the ops with up to 8 tokens: the experts that were not in memory, and the time (us) from the start of these ops to the last of them
     void get_late(int64_t & n, int64_t & t) const;

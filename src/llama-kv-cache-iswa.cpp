@@ -6,6 +6,23 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cstdlib>
+#include <cstring>
+#include <stdexcept>
+
+// TIGWELD_KV_SWA=q8_0: finer K and V in the layers with a window. They have few cells, so this costs little memory
+static ggml_type get_type_swa(ggml_type type) {
+    const char * env = getenv("TIGWELD_KV_SWA");
+    if (env == nullptr) {
+        return type;
+    }
+    for (const ggml_type t : { GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0 }) {
+        if (strcmp(env, ggml_type_name(t)) == 0) {
+            return t;
+        }
+    }
+    throw std::runtime_error(format("TIGWELD_KV_SWA: type %s is not supported", env));
+}
 
 //
 // llama_kv_cache_iswa
@@ -99,8 +116,14 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
 
     LLAMA_LOG_INFO("%s: creating     SWA KV cache, size = %u cells\n", __func__, size_swa);
 
+    const ggml_type type_k_swa = get_type_swa(type_k);
+    const ggml_type type_v_swa = get_type_swa(type_v);
+    if (v_trans && ggml_is_quantized(type_v_swa)) {
+        throw std::runtime_error("TIGWELD_KV_SWA: a quantized type needs flash attention");
+    }
+
     kv_swa = std::make_unique<llama_kv_cache>(
-            model, no_alloc, hparams, type_k, type_v,
+            model, no_alloc, hparams, type_k_swa, type_v_swa,
             v_trans, offload, unified, size_swa, n_seq_max,
             hparams.n_swa, hparams.swa_type, mem_other_swa, filter_swa, reuse, share);
 }
