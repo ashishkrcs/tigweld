@@ -6,6 +6,7 @@ A fork of [llama.cpp](https://github.com/ggml-org/llama.cpp) that runs three lar
 |---|---|---|---|
 | Kind | mixture of experts | mixture of experts | dense |
 | Weights | 16.6 GB, and a word table of 41 GB | 34.1 GB | 11.0 GB |
+| Quant | GSQ-RCO Q3_K, the word table in BF16 | GSQ-RCO IQ2_S | GSQ-RCO IQ2_XS |
 | Context | 1,048,576 tokens | 1,048,576 tokens | 1,048,576 tokens |
 | Writes, with 4K / **32K** / 128K tokens in the chat | 165 / **188** / 183 tok/s | 90 / **93** / 90 tok/s | 59 / **58** / 43 tok/s |
 | Reads 4K / **32K** / 128K tokens | 2,042 / **2,600** / 2,479 tok/s | 1,560 / **2,129** / 2,045 tok/s | 842 / **830** / 690 tok/s |
