@@ -1,4 +1,4 @@
-tigweld is a fork of llama.cpp for one PC. The text below is the guide of llama.cpp. Changes that help other PCs and models too belong there. The file CODEOWNERS that it names is not in this fork.
+tigweld is a fork of llama.cpp for one PC. The text below is the guide of llama.cpp. Changes that help other PCs and models too belong there. The file CODEOWNERS that it names is only in llama.cpp.
 
 A pull request for this fork needs tigew/tigweld as its base. In a fork that you made from this repository, GitHub offers it by itself. In a fork that you made from llama.cpp, for a branch in this repository, and in a clone made with `gh repo clone`, ggml-org/llama.cpp comes first, so please change it. With `gh`, run `gh repo set-default tigew/tigweld` once in your clone, also before `gh issue create`.
 
@@ -48,7 +48,7 @@ If you use AI tools, see [AGENTS.md](AGENTS.md).
 - Expect requests for modifications to ensure the code meets llama.cpp's standards for quality and long-term maintainability
 - Maintainers will rely on your insights and approval when making a final decision to approve and merge a PR
 - If your PR becomes stale, rebase it on top of latest `master` to get maintainers attention
-- Consider adding yourself to [CODEOWNERS](CODEOWNERS) to indicate your availability for fixing related issues and reviewing related PRs
+- Consider adding yourself to [CODEOWNERS](https://github.com/ggml-org/llama.cpp/blob/master/CODEOWNERS) to indicate your availability for fixing related issues and reviewing related PRs
 
 # Pull requests (for maintainers)
 
@@ -167,13 +167,13 @@ Maintainers reserve the right to decline review or close pull requests for any r
 
 # Code maintenance
 
-- Existing code should have designated collaborators and/or maintainers specified in the [CODEOWNERS](CODEOWNERS) file responsible for:
+- Existing code should have designated collaborators and/or maintainers specified in the [CODEOWNERS](https://github.com/ggml-org/llama.cpp/blob/master/CODEOWNERS) file responsible for:
   - Reviewing and merging related PRs
   - Fixing related bugs
   - Providing developer guidance/support
 
 - When adding or modifying a large piece of code:
-  - If you are a collaborator, make sure to add yourself to [CODEOWNERS](CODEOWNERS) to indicate your availability for reviewing related PRs
+  - If you are a collaborator, make sure to add yourself to [CODEOWNERS](https://github.com/ggml-org/llama.cpp/blob/master/CODEOWNERS) to indicate your availability for reviewing related PRs
   - If you are a contributor, find an existing collaborator who is willing to review and maintain your code long-term
   - Provide the necessary CI workflow (and hardware) to test your changes (see [ci/README.md](https://github.com/ggml-org/llama.cpp/tree/master/ci))
 

@@ -7,9 +7,9 @@ A dense model with 52 layers, 1M tokens of context and pictures on a card with 8
 | model file | `Muse-Glimmer-1.5-30B-GSQ-RCO-IQ2_XS.gguf`, 10.99 GB. Most weights have 1.6 to 3.4 bits, the word table (2.7 GB of the file) has 16 |
 | draft model | `DFlash2-Muse-Glimmer-1.5-30B-LowVRAM-L3.gguf`, 0.90 GB |
 | image encoder | `mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf`, 2.06 GB. It stays on the SSD, the card gets it part by part while it reads a picture |
-| context | 1,048,576 tokens, or 400,128 with 4 GB less RAM (`CTX=400128`). The start script takes 400,128 by itself without its side files, or if less than 6,884 MiB of the card are free. K/V in Q4_0, in the 39 layers with a window of 2,048 tokens in Q8_0 |
+| context | 1,048,576 tokens, or 400,128 with 4 GB less RAM (`CTX=400128`). The start script takes 400,128 by itself if less than 6,884 MiB of the card are free. K/V in Q4_0, in the 39 layers with a window of 2,048 tokens in Q8_0 |
 | memory | 6.9 GiB on the card, and 168 MiB more that the desktop can take back at any time. In RAM: 13.0 GiB in a chat of 24,825 tokens and 16.5 GiB in one of 995,553, and up to 4 GiB of saved chats |
-| start script | [run-glimmer.sh](../../scripts/tigweld/run-glimmer.sh). The speeds below are with its two [side files](../../scripts/tigweld/README.md#side-files), which are not in this repository. Without them the model runs slower, and 1M tokens do not fit |
+| start script | [run-glimmer.sh](../../scripts/tigweld/run-glimmer.sh). It uses two small [side files](../../scripts/tigweld/README.md#side-files) of this repository. Without them the model runs slower, and 1M tokens do not fit |
 
 ## Speed
 

@@ -2,20 +2,20 @@
 # Muse Glimmer 1.5 30B with 1M tokens of context on an RTX 2070 (8 GB), a Ryzen 9 3900X, 32 GB of RAM and an NVMe SSD
 # The sizes in MiB fit this card and these files only. What each switch does: docs/tigweld/switches.md
 #
-#   MODELS=<folder with the gguf files> [BIN=<folder of llama-server>] [FILES=<folder with the side files>] ./run-glimmer.sh [more arguments for llama-server]
-#   CTX=400128 for a shorter context, it needs 4 GB less RAM. Without the side files, or with little free card memory, the script takes it by itself
+#   MODELS=<folder with the gguf files> [BIN=<folder of llama-server>] ./run-glimmer.sh [more arguments for llama-server]
+#   CTX=400128 for a shorter context, it needs 4 GB less RAM. With little free card memory the script takes it by itself
 #   CPU_MIB=<MiB of the feed-forward weights that have no fixed place on the card>
 #   CHATS=<folder> keeps chats on the SSD, IMAGES=0 without the image encoder
-#   PLAN=<file> for the plans of the split. The first start with new sizes searches one (10 seconds) and adds it to this file
+#   PLAN=<file> for the plans of the split (glimmer-plan.txt in MODELS if it is not set). The first start with new sizes searches one (10 seconds) and adds it to this file
 #
-# side files, see scripts/tigweld/README.md. Without one of them the switches that need it stay off:
+# side files, see scripts/tigweld/README.md. They are in the folder files next to this script (FILES=<other folder>). Without one of them the switches that need it stay off:
 #   glimmer-words.i32   word list for the drafts and for the split output matrix
 #   glimmer-dirs.f32    directions for the split output matrix. These two only work together
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 MODELS="${MODELS:?folder with the gguf files}"
 BIN="${BIN:-$HERE/../../build/bin}"
-FILES="${FILES:-$MODELS}"
+FILES="${FILES:-$HERE/files}"
 MODEL="${MODEL:-$MODELS/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ2_XS.gguf}"
 DRAFT="${DRAFT:-$MODELS/DFlash2-Muse-Glimmer-1.5-30B-LowVRAM-L3.gguf}"
 MMPROJ="${MMPROJ:-$MODELS/mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf}"
@@ -57,7 +57,7 @@ fi
 # the feed-forward weights are split between the card and the CPU: some stay in RAM, some go over PCIe in each step, some use free chat memory, and 168 MiB are in memory that the desktop can take back at any time
 export TIGWELD_FFN_CPU_MIB="${CPU_MIB:-$mib}" TIGWELD_FFN_LEND=1 TIGWELD_FFN_RING=1 TIGWELD_FFN_POOL=1 TIGWELD_FFN_AHEAD=8 TIGWELD_FFN_TAIL_MIB=108 TIGWELD_FFN_INP_LAYERS=5 TIGWELD_FFN_LOAN_MIB=168
 # who does what comes from a simulated step with these numbers of this PC: how often a step has 3 to 8 tokens, and the times of the attention
-export TIGWELD_FFN_ROWS=3:3,4:50,5:26,6:6,7:4,8:11 TIGWELD_FFN_TIMES=200000,1.32,8000000 TIGWELD_FFN_CPU_SPEED=100 TIGWELD_FFN_PLAN="${PLAN:-$FILES/glimmer-plan.txt}"
+export TIGWELD_FFN_ROWS=3:3,4:50,5:26,6:6,7:4,8:11 TIGWELD_FFN_TIMES=200000,1.32,8000000 TIGWELD_FFN_CPU_SPEED=100 TIGWELD_FFN_PLAN="${PLAN:-$MODELS/glimmer-plan.txt}"
 # the CPU has a part of the draft model too, after its part of the large model
 export TIGWELD_DRAFT_FFN_CPU=2560 TIGWELD_SPEC_SHARE_TP=1
 

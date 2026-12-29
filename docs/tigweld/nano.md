@@ -52,6 +52,8 @@ One chat that grows to a million tokens, December 28, 2026. Each row adds public
 
 All 56 questions were answered right (they were about 29 of the 40 hidden facts), and none of the 50 turns was a copy of an older one. At the end the chat had 1,026,155 tokens. Reading the five parts of text took 13.2 minutes, and the saved chat has 6.7 GB.
 
+On December 29 the build of the speed table above went on with this chat, to 1,041,102 tokens. It read 9,345 new tokens at 665 tok/s, wrote 56 to 74 tok/s, and all 16 questions were answered right. In between it put the chat away for two short questions of other chats, one of them with a picture: saving it took 32 seconds, loading it again 15 (on a SATA SSD).
+
 Other texts, with a build of December 27 (7766b5688). One run each, the long table two and with 20.0 GiB of RAM for experts:
 
 | prompt | tokens | reads | writes |
