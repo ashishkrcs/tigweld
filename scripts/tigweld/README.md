@@ -30,13 +30,13 @@ All of them go directly into the folder `MODELS`, the word table of Qwen4 can al
 Some switches need a side file that we made for one model. The draft file of Nano has 1.1 GB, the others have less than 100 MB. Where they are:
 
 - **In the folder [files](files):** all of Glimmer, `qwen4-words.i32`, `qwen4-next.gguf`, `nano-words.i32` and `nano-router-bf16.gguf`. The scripts take them from there.
-- **Not public yet:** `NemoChonk-Nano-draft-IQ2_S.gguf`. It is too large for this repository. The script looks for it in `MODELS`, without it Nano has no drafts.
+- **To download (1.1 GB):** `NemoChonk-Nano-draft-IQ2_S.gguf` from [tigew/NemoChonk-Nano-draft-IQ2_S-GGUF](https://huggingface.co/tigew/NemoChonk-Nano-draft-IQ2_S-GGUF), into the folder `MODELS`. Without it Nano has no drafts.
 - **To make yourself:** `qwen4-dirs.f32` and `nano-dirs.f32`, see [below](#directions-from-your-own-chats). Ours are not here, because the one of Nano comes from our own chats.
 - **Made by the server:** `nano.heat`. It comes from your chats, so do not give it to others.
 
 If `FILES` is set, the scripts look only in that folder, otherwise in `MODELS` and then in [files](files) (Glimmer: only in [files](files)). They leave the switches out when a file is not there. Then the model is slower and can need more card memory. The tools that counted the words and fitted `qwen4-next.gguf` are not in this repository.
 
-`nano-router-bf16.gguf` is a part of the model of Mistral, under its license: [LICENSE-nano.md](files/LICENSE-nano.md).
+`nano-router-bf16.gguf` and the draft file are parts of the model of Mistral, under its license: [LICENSE-nano.md](files/LICENSE-nano.md).
 
 We measured the first answer after the start with a build of December 27, behind a prompt of 4,100 to 4,300 tokens (one run each). With all files and with none of them: Qwen4 139 and 107 tok/s, Nano 70 and 58. We have not run them with only the directions missing. Then the output matrix is on the card. If Nano runs out of card memory at the start, a smaller `CELLS` makes room, for example `CELLS=262144`. Glimmer, with a build of December 29: 64 and 46 tok/s, and without the files its context has 400,128 tokens in place of 1M. This is what the files hold:
 
