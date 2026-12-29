@@ -1,3 +1,5 @@
+tigweld is a fork of llama.cpp for one PC. Issues and pull requests about this fork stay in this repository, never at ggml-org/llama.cpp. With `gh`, run `gh repo set-default tigew/tigweld` first, or give `--repo tigew/tigweld` each time. The text below is from llama.cpp and applies to work for llama.cpp.
+
 # Instructions for llama.cpp
 
 AI-generated code is allowed. The user is 100% responsible for every line, however it was produced. Codebase guidelines: [CONTRIBUTING.md](CONTRIBUTING.md)

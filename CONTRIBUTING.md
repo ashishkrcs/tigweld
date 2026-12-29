@@ -1,5 +1,7 @@
 tigweld is a fork of llama.cpp for one PC. The text below is the guide of llama.cpp. Changes that help other PCs and models too belong there. The file CODEOWNERS that it names is not in this fork.
 
+A pull request for this fork needs tigew/tigweld as its base. In a fork that you made from this repository, GitHub offers it by itself. In a fork that you made from llama.cpp, for a branch in this repository, and in a clone made with `gh repo clone`, ggml-org/llama.cpp comes first, so please change it. With `gh`, run `gh repo set-default tigew/tigweld` once in your clone, also before `gh issue create`.
+
 # Contributors
 
 The project differentiates between 3 levels of contributors:

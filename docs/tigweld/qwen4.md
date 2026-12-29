@@ -33,7 +33,7 @@ llama.cpp f81a5a7, the base of this fork, on the same PC on December 29, with `-
 | drafts, `-ub 2048 -b 2048 -lm none` | 32,821 | 990 | 51.3 | 55.1 |
 | no drafts, `-ub 4096 -b 4096 -lm none`, 64 tokens written | 32,821 | 1,237 | 41.3 | 24.2 |
 
-So the first one is the best for writing (55 tok/s as a mean) and the last one for reading. A share that is not measured costs a lot: on December 27, with `-c 140000`, drafts and only `--moe-cache-fit`, it read 626 to 654 tok/s and wrote 27.4 to 34.7 tok/s with 4,148 and 32,820 tokens (six runs), and with 131,126 tokens 595 and 29.3. With its default settings (only `-c 140000`, no drafts) it read 384 to 418 tok/s and wrote 30.2 to 31.6 tok/s, at 31.7 to 33.1 ms per step (five runs with 4,148 and 32,820 tokens).
+So the first one is the best for writing (55 tok/s as a mean) and the last one for reading. A share that is not measured costs a lot: on December 27, with `-c 140000`, drafts and only `--moe-cache-fit`, it read 626 to 654 tok/s and wrote 27.4 to 34.7 tok/s with 4,148 and 32,820 tokens (six runs), and with 131,126 tokens 595 and 29.3. With its default settings (only `-c 140000`, no drafts) it read 384, 414 and 418 tok/s with 4,150 tokens, and 398 and 399 with 32,820. It wrote 30.2 to 31.6 tok/s, at 31.7 to 33.1 ms per step.
 
 In use, an earlier build of this fork (d35d96cd2, December 24, 2026) wrote 196.4 and 195.6 tok/s, at 15.1 ms per step. This is from two replays of a part of a coding session: 13 requests in chats of 34K to 100K tokens, with the same answers each time. With the reading of the new tokens in between, about 880 per request, it is 187 to 188 tok/s. The first prompt of 29K tokens is not counted.
 
