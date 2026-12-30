@@ -506,7 +506,7 @@ bool ggml_cuda_mul_mat_vec_q_wide_supported(
     if (ggml_cuda_mul_mat_vec_q_lane_supported(type, x, ncols_x, nrows, ncols)) {
         return true;
     }
-    if (enabled == 0 || ncols > wide_cols_max(type) || ggml_cuda_info().devices[ggml_cuda_get_device()].cc != GGML_CUDA_CC_TURING) {
+    if (enabled == 0 || ncols > wide_cols_max(type) || !ggml_cuda_few_kernels(ggml_cuda_info().devices[ggml_cuda_get_device()].cc)) {
         return false;
     }
     // few rows do not pay for the grid

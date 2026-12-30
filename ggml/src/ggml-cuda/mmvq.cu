@@ -1913,7 +1913,7 @@ static bool mul_mat_vec_q_few_try(
         const char * env = getenv("TIGWELD_MMVQ_FEW");
         return env != nullptr && atoi(env) != 0;
     }();
-    if (!enabled || ggml_cuda_info().devices[ggml_cuda_get_device()].cc != GGML_CUDA_CC_TURING) {
+    if (!enabled || !ggml_cuda_few_kernels(ggml_cuda_info().devices[ggml_cuda_get_device()].cc)) {
         return false;
     }
     // the kernel reads ints, a row with an odd number of Q6_K blocks can start in the middle of one

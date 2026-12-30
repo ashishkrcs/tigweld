@@ -5,6 +5,7 @@
 #include "ggml-cpu.h"
 #include "ggml-impl.h"
 #include "moe-relu-x86.h"
+#include "win-compat.h"
 
 #include <algorithm>
 #include <atomic>
@@ -41,13 +42,13 @@ struct buffer {
 
     void reserve(size_t n) {
         if (n > size) {
-            free(data);
+            ggml_cpu_aligned_delete(data);
             size = n + n/4;
-            data = (T *) aligned_alloc(64, GGML_PAD(size*sizeof(T), 64));
+            data = (T *) ggml_cpu_aligned_new(64, GGML_PAD(size*sizeof(T), 64));
             GGML_ASSERT(data != nullptr);
         }
     }
-    ~buffer() { free(data); }
+    ~buffer() { ggml_cpu_aligned_delete(data); }
 };
 
 // Sums of multiples of 2^-32 below 2^21 are exact in 64 bits, so their order does not matter: each thread has a sum of its own, and the threads add them as they come.

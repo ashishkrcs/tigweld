@@ -2,6 +2,8 @@
 
 #include "common.cuh"
 
+#include <cstdlib>
+
 #ifdef __CUDA_ARCH_LIST__
 constexpr bool ggml_cuda_has_arch_impl(int) {
     return false;
@@ -116,4 +118,14 @@ static constexpr bool blackwell_mma_available(const int cc) {
 
 static bool fp8_mma_hardware_available(const int cc) {
     return GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_ADA_LOVELACE && cc < GGML_CUDA_CC_RUBIN;
+}
+
+// The kernels for a few tokens are made for Turing and measured there only.
+// TIGWELD_ANY_CARD=1 allows them on newer NVIDIA cards too: the matmuls for BF16, F32, Q8_0, Q6_K and low-bit matrices, and the tiles
+static inline bool ggml_cuda_few_kernels(const int cc) {
+    static const bool any = [] {
+        const char * env = getenv("TIGWELD_ANY_CARD");
+        return env != nullptr && atoi(env) != 0;
+    }();
+    return cc == GGML_CUDA_CC_TURING || (any && GGML_CUDA_CC_IS_NVIDIA(cc) && cc > GGML_CUDA_CC_TURING);
 }

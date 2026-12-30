@@ -7,6 +7,7 @@
 #include "few-rows.h"
 #include "vec.h"
 #include "moe-host-x86.h"
+#include "win-compat.h"
 
 #include <algorithm>
 #include <atomic>
@@ -736,12 +737,12 @@ struct input_rows {
     ffn_x *                 y = nullptr;
     size_t                  n_y = 0;
 
-    ~input_rows() { free(y); }
+    ~input_rows() { ggml_cpu_aligned_delete(y); }
 
     void resize(size_t n) {
         if (n > n_y) {
-            free(y);
-            y = (ffn_x *) aligned_alloc(64, GGML_PAD(n*sizeof(ffn_x), 64));
+            ggml_cpu_aligned_delete(y);
+            y = (ffn_x *) ggml_cpu_aligned_new(64, GGML_PAD(n*sizeof(ffn_x), 64));
             GGML_ASSERT(y);
             n_y = n;
             k.resize(n);

@@ -6,6 +6,12 @@
 
 #include "mmvq-moe.cuh"
 
+#if defined(_MSC_VER)
+#define MOE64_INLINE_LAMBDA // cl.exe does not know the attribute
+#else
+#define MOE64_INLINE_LAMBDA __attribute__((always_inline))
+#endif
+
 static __device__ __forceinline__ int moe64_dp4a(const uint32_t x, const int y, const int s) {
     int r;
     asm("dp4a.u32.s32 %0, %1, %2, %3;" : "=r"(r) : "r"(x), "r"(y), "r"(s));
@@ -426,7 +432,7 @@ static __global__ void mul_mat_vec_q_moe64(const mmvq_moe_args a) {
             p_end[x] = left > 0 ? place(x, 1, 0) : p[x] + (size_t) (n_here - 1)*rpu*stride_row;
         }
 
-        const auto rows = [&](auto np) __attribute__((always_inline)) {
+        const auto rows = [&](auto np) MOE64_INLINE_LAMBDA {
             constexpr int n_used = decltype(np)::value*nv;                  // sums
             constexpr int n_all  = decltype(np)::value == 3 ? 4*nv : n_used;
             constexpr int n_rest = n_all > lanes ? n_all/lanes : 1;          // sums that a lane has at the end

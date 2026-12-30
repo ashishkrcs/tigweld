@@ -392,7 +392,7 @@ const tile_lines * ggml_cuda_tiles_lines(const ggml_type type) {
 }
 
 bool ggml_cuda_tiles_init(const ggml_type type, const int64_t ncols, const int64_t nrows) {
-    if (ggml_cuda_info().devices[ggml_cuda_get_device()].cc != GGML_CUDA_CC_TURING || ncols % TILE_COLS != 0 || nrows % (2*TILE_ROWS) != 0 ||
+    if (!ggml_cuda_few_kernels(ggml_cuda_info().devices[ggml_cuda_get_device()].cc) || ncols % TILE_COLS != 0 || nrows % (2*TILE_ROWS) != 0 ||
             !tiles_dispatch(type, [](auto) {}) || ggml_row_size(type, ncols)*nrows >= UINT32_MAX) {
         return false;
     }

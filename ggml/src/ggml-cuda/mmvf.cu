@@ -592,7 +592,7 @@ static bool mul_mat_vec_f_few_try(
         return env != nullptr && atoi(env) != 0;
     }();
     const auto & dev = ggml_cuda_info().devices[ggml_cuda_get_device()];
-    if (!enabled || dev.cc != GGML_CUDA_CC_TURING || (ncols != 2048 && ncols != 256)) {
+    if (!enabled || !ggml_cuda_few_kernels(dev.cc) || (ncols != 2048 && ncols != 256)) {
         return false;
     }
     // the widths for which mul_mat_vec_f has 8 warps with 4 pairs of values per thread, or 4 warps with 1 pair

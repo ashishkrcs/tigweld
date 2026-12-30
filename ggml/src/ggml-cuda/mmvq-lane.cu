@@ -57,7 +57,7 @@ static bool lane_possible(
         const char * env = getenv("TIGWELD_MMVQ_WIDE");
         return env != nullptr && atoi(env) >= 2;
     }();
-    if (!enabled || !lane_type_supported(type) || ggml_cuda_info().devices[ggml_cuda_get_device()].cc != GGML_CUDA_CC_TURING) {
+    if (!enabled || !lane_type_supported(type) || !ggml_cuda_few_kernels(ggml_cuda_info().devices[ggml_cuda_get_device()].cc)) {
         return false;
     }
     return ncols <= 3 && ncols_x >= 1536 && ncols_x <= LANE_COLS && ncols_x % 512 == 0 && nrows >= 1024 && (uintptr_t) x % 16 == 0 &&

@@ -4,6 +4,7 @@
 
 #include "few-rows.h"
 #include "moe-host-x86.h"
+#include "win-compat.h"
 
 #include <cstdlib>
 #include <memory>
@@ -210,12 +211,12 @@ void few_rows_t(int64_t nb, const char * w, size_t stride_w, int64_t r0, int64_t
 
 template <typename T>
 T * few_buffer(size_t n) {
-    struct free_buf { void operator()(void * p) const { free(p); } };
+    struct free_buf { void operator()(void * p) const { ggml_cpu_aligned_delete(p); } };
     static thread_local std::unique_ptr<void, free_buf> buf;
     static thread_local size_t size = 0;
     const size_t need = GGML_PAD(n*sizeof(T), 64);
     if (need > size) {
-        buf.reset(aligned_alloc(64, need));
+        buf.reset(ggml_cpu_aligned_new(64, need));
         GGML_ASSERT(buf);
         size = need;
     }

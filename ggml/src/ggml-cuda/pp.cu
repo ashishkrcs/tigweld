@@ -25,7 +25,11 @@ struct pp_counts {
     int64_t n[12] = {};
 
     void add(const ggml_cuda_pp_part part) {
-        ++n[__builtin_ctz(part)];
+        int bit = 0;
+        while (((unsigned) part >> bit & 1) == 0) {
+            ++bit;
+        }
+        ++n[bit];
     }
 
     ~pp_counts() {
