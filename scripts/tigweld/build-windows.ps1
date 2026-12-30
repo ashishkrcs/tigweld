@@ -26,6 +26,6 @@ cmake -S $root -B "$root\build" -G Ninja -DCMAKE_BUILD_TYPE=Release `
     -DGGML_CUDA=ON "-DCMAKE_CUDA_ARCHITECTURES=$Arch" -DGGML_NATIVE=OFF -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_BMI2=ON `
     -DGGML_OPENMP=OFF -DLLAMA_OPENSSL=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TESTS=ON
 if ($LASTEXITCODE -ne 0) { throw 'cmake failed' }
-cmake --build "$root\build" -j $Jobs --target llama-server llama-bench test-backend-ops test-cpu-ffn test-cuda-tiles test-cuda-weight-ring test-cuda-pages
+cmake --build "$root\build" -j $Jobs --target llama-server llama-bench test-backend-ops test-cpu-ffn test-cuda-tiles test-cuda-weight-ring test-cuda-pages -- -k 0
 if ($LASTEXITCODE -ne 0) { throw 'the build failed' }
 Write-Host "ready: $root\build\bin"

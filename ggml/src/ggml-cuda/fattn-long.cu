@@ -127,7 +127,7 @@ static __global__ void flash_attn_long(
                 *((uint16_t *) (row + o_0)) = i8(v.x) | (i8(v.y) << 8);
                 *((uint16_t *) (row + o_1)) = i8(v.z) | (i8(v.w) << 8);
                 // the scales of K are used with a factor of 2^-112, its values with a factor of 16. Base 2 for the softmax.
-                const float col_scale = amax*scale*(float(M_LOG2E)*5.192296858534828e33f/(127.0f*16.0f));
+                const float col_scale = amax*scale*(1.4426950408889634f*5.192296858534828e33f/(127.0f*16.0f));
                 qs[c][0] = x == t/4     ? col_scale : qs[c][0];
                 qs[c][1] = x == t/4 + 8 ? col_scale : qs[c][1];
             }
