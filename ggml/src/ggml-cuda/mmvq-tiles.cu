@@ -466,6 +466,32 @@ static void tiles_launch(
         (const char *) x, (const block_q8_1 *) y, dst, wk, (uint32_t) row_size, (uint32_t) stride_col_y, (uint32_t) stride_col_dst);
 }
 
+// functions and not lambdas in lambdas: there MSVC does not take the type as a constant
+template <ggml_type type, int ncols>
+static void tiles_launch_type(
+        const ggml_tensor * src0, const block_q8_1 * y, float * dst, const int64_t stride_col_y, const int64_t stride_col_dst, cudaStream_t stream) {
+    // more warps with fewer registers are only better for the types with the most instructions
+    constexpr bool many = (type == GGML_TYPE_IQ2_XXS || type == GGML_TYPE_IQ2_XS || type == GGML_TYPE_IQ2_S) && ncols <= 4;
+    tiles_launch<type, ncols, many ? 1 : 2, many ? 16 : 8>(
+        src0->data, y, dst, src0->ne[0], src0->ne[1], src0->nb[1], stride_col_y, stride_col_dst, stream);
+}
+
+template <ggml_type type>
+static void tiles_launch_cols(
+        const int ncols, const ggml_tensor * src0, const block_q8_1 * y, float * dst, const int64_t stride_col_y, const int64_t stride_col_dst, cudaStream_t stream) {
+    switch (ncols) {
+        case 1: tiles_launch_type<type, 1>(src0, y, dst, stride_col_y, stride_col_dst, stream); break;
+        case 2: tiles_launch_type<type, 2>(src0, y, dst, stride_col_y, stride_col_dst, stream); break;
+        case 3: tiles_launch_type<type, 3>(src0, y, dst, stride_col_y, stride_col_dst, stream); break;
+        case 4: tiles_launch_type<type, 4>(src0, y, dst, stride_col_y, stride_col_dst, stream); break;
+        case 5: tiles_launch_type<type, 5>(src0, y, dst, stride_col_y, stride_col_dst, stream); break;
+        case 6: tiles_launch_type<type, 6>(src0, y, dst, stride_col_y, stride_col_dst, stream); break;
+        case 7: tiles_launch_type<type, 7>(src0, y, dst, stride_col_y, stride_col_dst, stream); break;
+        case 8: tiles_launch_type<type, 8>(src0, y, dst, stride_col_y, stride_col_dst, stream); break;
+        default: GGML_ABORT("fatal error");
+    }
+}
+
 void ggml_cuda_mul_mat_vec_tiles(
         const ggml_tensor * src0, const void * y, float * dst, const int64_t ncols, const int64_t stride_col_y, const int64_t stride_col_dst, cudaStream_t stream) {
     GGML_ASSERT(ggml_cuda_is_tiled(src0) && src0->view_src == nullptr);
@@ -476,25 +502,8 @@ void ggml_cuda_mul_mat_vec_tiles(
         const auto yj = (const block_q8_1 *) y + j*stride_col_y;
         const auto dj = dst + j*stride_col_dst;
 
-        tiles_dispatch(src0->type, [&](auto type) {
-            constexpr ggml_type tt = decltype(type)::value;
-            const auto launch = [&](auto nc) {
-                // more warps with fewer registers are only better for the types with the most instructions
-                constexpr bool many = (tt == GGML_TYPE_IQ2_XXS || tt == GGML_TYPE_IQ2_XS || tt == GGML_TYPE_IQ2_S) && decltype(nc)::value <= 4;
-                tiles_launch<tt, decltype(nc)::value, many ? 1 : 2, many ? 16 : 8>(
-                    src0->data, yj, dj, src0->ne[0], src0->ne[1], src0->nb[1], stride_col_y, stride_col_dst, stream);
-            };
-            switch (n) {
-                case 1: launch(std::integral_constant<int, 1>{}); break;
-                case 2: launch(std::integral_constant<int, 2>{}); break;
-                case 3: launch(std::integral_constant<int, 3>{}); break;
-                case 4: launch(std::integral_constant<int, 4>{}); break;
-                case 5: launch(std::integral_constant<int, 5>{}); break;
-                case 6: launch(std::integral_constant<int, 6>{}); break;
-                case 7: launch(std::integral_constant<int, 7>{}); break;
-                case 8: launch(std::integral_constant<int, 8>{}); break;
-                default: GGML_ABORT("fatal error");
-            }
+        tiles_dispatch(src0->type, [&](auto t) {
+            tiles_launch_cols<decltype(t)::value>(n, src0, yj, dj, stride_col_y, stride_col_dst, stream);
         });
     }
 }

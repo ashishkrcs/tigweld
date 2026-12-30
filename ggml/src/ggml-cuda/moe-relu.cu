@@ -54,8 +54,8 @@ void ggml_cuda_moe_relu_launch(const ggml_cuda_moe_relu_params & p, void * scrat
     a.order_down  = moe_relu_order(p.type_down);
 
     // the decoded weights of a block stay in registers if there are several tokens
-    constexpr int nwarps_one  = 12;
-    constexpr int nwarps_many = 8;
+    static constexpr int nwarps_one  = 12; // static: MSVC needs it for the lambdas below
+    static constexpr int nwarps_many = 8;
     const int nblocks = ggml_cuda_info().devices[ggml_cuda_get_device()].nsm;
     const ggml_cuda_kernel_launch_params one (dim3(nblocks, 1, 1), dim3(WARP_SIZE, nwarps_one,  1), 0, stream);
     const ggml_cuda_kernel_launch_params many(dim3(nblocks, 1, 1), dim3(WARP_SIZE, nwarps_many, 1), 0, stream);

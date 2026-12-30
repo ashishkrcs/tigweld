@@ -848,10 +848,32 @@ size_t ggml_cuda_tiles_wide_parts(const int device) {
     return ggml_cuda_info().devices[device].nsm*WIDE_SUMS*sizeof(float);
 }
 
+// n groups of columns from the group first on. A function and not a lambda in a lambda: there MSVC does not take the type as a constant
+template <ggml_type type, int NR, int U>
+static void wide_launch(
+        const ggml_tensor * src0, ggml_tensor * dst, const char * y, wide_work & wk, const int ncols, const int nsm, const int first, const int n, cudaStream_t stream) {
+    constexpr int NC = WIDE_WARPS/NR;
+    const auto kernel = mul_mat_q_tiles<type, NR, U>;
+    const int  smem   = wide_type<type>::size + (4096*(4*U/NR) + 256)*NR;
+    wk.nrows  = (int) (src0->ne[1]/(NR*WIDE_ROWS));
+    wk.ntasks = wk.nrows*(n/NC);
+    wk.ncols  = ncols - first*WIDE_COLS;
+    const int nshared = wk.ntasks % nsm;
+    wk.nwhole = 8*nshared < 7*nsm ? wk.ntasks - nshared : wk.ntasks;
+    float * out = (float *) dst->data + first*WIDE_COLS*wk.stride_dst;
+    CUDA_SET_SHARED_MEMORY_LIMIT(kernel, smem);
+    ggml_cuda_kernel_launch(kernel, ggml_cuda_kernel_launch_params(dim3(nsm), dim3(32, WIDE_WARPS, 1), smem, stream),
+        (const char *) src0->data, y + first*wk.stride_y, out, wk);
+    if (wk.nwhole < wk.ntasks) {
+        constexpr int warps = 8;
+        ggml_cuda_kernel_launch(tiles_wide_add, ggml_cuda_kernel_launch_params(dim3((wk.ntasks - wk.nwhole)*(WIDE_SUMS/4/(32*warps))), dim3(32, warps, 1), 0, stream),
+            out, wk, NR*WIDE_ROWS, nsm);
+    }
+}
+
 void ggml_cuda_mul_mat_tiles_wide(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     GGML_ASSERT(ggml_cuda_tiles_wide(src0, src1, dst));
     const int64_t nval    = src0->ne[0];
-    const int64_t nrows   = src0->ne[1];
     const int     ncols   = (int) src1->ne[1];
     const int     ngroups = (ncols + WIDE_COLS - 1)/WIDE_COLS;
     const int     nsm     = ggml_cuda_info().devices[ctx.device].nsm;
@@ -880,41 +902,21 @@ void ggml_cuda_mul_mat_tiles_wide(ggml_backend_cuda_context & ctx, const ggml_te
         wk.lines      = ggml_cuda_tiles_lines(type);
         wk.parts      = parts.get();
 
-        const auto launch = [&](auto nr, auto u, const int first, const int n) {
-            constexpr int NR = decltype(nr)::v, U = decltype(u)::v, NC = WIDE_WARPS/NR;
-            const auto kernel = mul_mat_q_tiles<type, NR, U>;
-            const int  smem   = wide_type<type>::size + (4096*(4*U/NR) + 256)*NR;
-            wk.nrows  = (int) (nrows/(NR*WIDE_ROWS));
-            wk.ntasks = wk.nrows*(n/NC);
-            wk.ncols  = ncols - first*WIDE_COLS;
-            const int nshared = wk.ntasks % nsm;
-            wk.nwhole = 8*nshared < 7*nsm ? wk.ntasks - nshared : wk.ntasks;
-            float * out = (float *) dst->data + first*WIDE_COLS*wk.stride_dst;
-            CUDA_SET_SHARED_MEMORY_LIMIT(kernel, smem);
-            ggml_cuda_kernel_launch(kernel, ggml_cuda_kernel_launch_params(dim3(nsm), dim3(32, WIDE_WARPS, 1), smem, stream),
-                (const char *) src0->data, (const char *) y.get() + first*stride, out, wk);
-            if (wk.nwhole < wk.ntasks) {
-                constexpr int warps = 8;
-                ggml_cuda_kernel_launch(tiles_wide_add, ggml_cuda_kernel_launch_params(dim3((wk.ntasks - wk.nwhole)*(WIDE_SUMS/4/(32*warps))), dim3(32, warps, 1), 0, stream),
-                    out, wk, NR*WIDE_ROWS, nsm);
-            }
-        };
         int first = 0;
-        const auto take = [&](auto nr, auto u, const int n) {
-            launch(nr, u, first, n);
-            first += n;
-        };
         if (ngroups >= 8) {
-            take(wide_tag<1>{}, wide_tag<1>{}, ngroups/8*8);
+            wide_launch<type, 1, 1>(src0, dst, y.get(), wk, ncols, nsm, first, ngroups/8*8, stream);
+            first += ngroups/8*8;
         }
         if (ngroups & 4) {
-            take(wide_tag<2>{}, wide_tag<1>{}, 4);
+            wide_launch<type, 2, 1>(src0, dst, y.get(), wk, ncols, nsm, first, 4, stream);
+            first += 4;
         }
         if (ngroups & 2) {
-            take(wide_tag<4>{}, wide_tag<1>{}, 2);
+            wide_launch<type, 4, 1>(src0, dst, y.get(), wk, ncols, nsm, first, 2, stream);
+            first += 2;
         }
         if (ngroups & 1) {
-            take(wide_tag<8>{}, wide_tag<2>{}, 1);
+            wide_launch<type, 8, 2>(src0, dst, y.get(), wk, ncols, nsm, first, 1, stream);
         }
     });
 }
