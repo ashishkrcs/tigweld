@@ -4255,7 +4255,7 @@ static void ggml_cuda_free_nodes_first(ggml_cgraph * cgraph) {
 // The matmuls of a large batch take their buffers from the compute buffer: the pool would keep this memory for the small batches too, and there the compute buffer can hold weights.
 // Only for graphs with tiles. This must be the last user of extra, the scratch of ggml_cuda_q8_share_add_scratch is for small batches
 static void ggml_cuda_tiles_add_scratch(const int device, ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
-    constexpr int64_t min_cols = 33; // see ggml_cuda_tiles_direct
+    static constexpr int64_t min_cols = 33; // see ggml_cuda_tiles_direct. Static: MSVC wants a capture in the lambda otherwise
     const auto many_cols = [](const ggml_tensor * node) {
         return node->op == GGML_OP_MUL_MAT && ggml_is_quantized(node->src[0]->type) && node->src[1]->type == GGML_TYPE_F32 && node->src[1]->ne[1] >= min_cols;
     };

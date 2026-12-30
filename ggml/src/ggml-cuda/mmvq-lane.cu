@@ -69,6 +69,43 @@ bool ggml_cuda_mul_mat_vec_q_lane_supported(
     return lane_possible(type, x, ncols_x, nrows, ncols) && lane_is_best(type, ncols_x, nrows, ncols);
 }
 
+struct lane_args {
+    const char       * x;
+    const block_q8_1 * y;
+    float            * dst;
+    const int32_t    * list;
+    int                nrows;
+    int                nchunks;
+    int                nlanes;
+    uint32_t           row_size;
+    uint32_t           stride_col_y;
+    uint32_t           stride_col_dst;
+};
+
+// functions and not lambdas in lambdas: MSVC does not find the kernel there
+template <ggml_type type, int ncols, int nwarps, bool listed>
+static void lane_run(const ggml_cuda_kernel_launch_params & params, const lane_args & a) {
+    ggml_cuda_kernel_launch(mul_mat_vec_q_lane<type, ncols, ncols == 1 ? 256 : 128, nwarps, 1, listed>, params,
+        a.x, a.y, a.dst, a.list, a.nrows, a.nchunks, a.nlanes, a.row_size, a.stride_col_y, a.stride_col_dst);
+}
+
+template <ggml_type type, int ncols>
+static void lane_launch(const ggml_cuda_kernel_launch_params & params, const lane_args & a, const int nwarps) {
+    if constexpr (type == GGML_TYPE_IQ4_XS && ncols == 1) {
+        if (a.list != nullptr) {
+            nwarps == 8 ? lane_run<type, ncols, 8, true>(params, a) : lane_run<type, ncols, 12, true>(params, a);
+            return;
+        }
+    }
+    if constexpr (ncols == 1) {
+        if (nwarps == 8) {
+            lane_run<type, ncols, 8, false>(params, a);
+            return;
+        }
+    }
+    lane_run<type, ncols, 12, false>(params, a);
+}
+
 bool ggml_cuda_mul_mat_vec_q_lane_try(
         const ggml_type type, const void * x, const void * y, float * dst, const int64_t ncols_x, const int64_t nrows, const int64_t ncols,
         const size_t row_size, const int64_t stride_col_y, const int64_t stride_col_dst, cudaStream_t stream, const int32_t * list) {
@@ -83,32 +120,15 @@ bool ggml_cuda_mul_mat_vec_q_lane_try(
     const int nblocks = ggml_cuda_info().devices[ggml_cuda_get_device()].nsm;
     const ggml_cuda_kernel_launch_params params = ggml_cuda_kernel_launch_params(dim3(nblocks, 1, 1), dim3(WARP_SIZE, nwarps, 1), 0, stream);
 
-    const auto launch = [&](auto t, auto nc) {
-        constexpr int n = decltype(nc)::value;
-        const auto run = [&](auto listed, auto nw) {
-            ggml_cuda_kernel_launch(mul_mat_vec_q_lane<decltype(t)::value, n, n == 1 ? 256 : 128, decltype(nw)::value, 1, decltype(listed)::value>, params,
-                (const char *) x, (const block_q8_1 *) y, dst, list, (int) nrows, nchunks, nlanes, (uint32_t) row_size, (uint32_t) stride_col_y, (uint32_t) stride_col_dst);
-        };
-        if constexpr (decltype(t)::value == GGML_TYPE_IQ4_XS && n == 1) {
-            if (list != nullptr) {
-                nwarps == 8 ? run(std::true_type{}, std::integral_constant<int, 8>{}) : run(std::true_type{}, std::integral_constant<int, 12>{});
-                return true;
-            }
-        }
-        if constexpr (n == 1) {
-            if (nwarps == 8) {
-                run(std::false_type{}, std::integral_constant<int, 8>{});
-                return true;
-            }
-        }
-        run(std::false_type{}, std::integral_constant<int, 12>{});
-        return true;
+    const lane_args args = {
+        (const char *) x, (const block_q8_1 *) y, dst, list, (int) nrows, nchunks, nlanes, (uint32_t) row_size, (uint32_t) stride_col_y, (uint32_t) stride_col_dst
     };
+
     const auto launch_nc = [&](auto t) {
         switch (ncols) {
-            case 1:  return launch(t, std::integral_constant<int, 1>{});
-            case 2:  return launch(t, std::integral_constant<int, 2>{});
-            case 3:  return launch(t, std::integral_constant<int, 3>{});
+            case 1:  lane_launch<decltype(t)::value, 1>(params, args, nwarps); return true;
+            case 2:  lane_launch<decltype(t)::value, 2>(params, args, nwarps); return true;
+            case 3:  lane_launch<decltype(t)::value, 3>(params, args, nwarps); return true;
             default: return false;
         }
     };
