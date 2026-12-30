@@ -31,6 +31,14 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#elif defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
 #endif
 
 // the whole file in memory, its pages are read when they are used. nullptr: not possible
@@ -48,6 +56,31 @@ static std::shared_ptr<void> map_file(const std::string & fname, size_t & size) 
     }
     size = st.st_size;
     return std::shared_ptr<void>(addr, [size](void * p) { munmap(p, size); });
+#elif defined(_WIN32)
+    const int n = MultiByteToWideChar(CP_UTF8, 0, fname.c_str(), -1, nullptr, 0);
+    if (n <= 0) {
+        return nullptr;
+    }
+    std::wstring wname(n, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, fname.c_str(), -1, &wname[0], n);
+    HANDLE file = CreateFileW(wname.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        return nullptr;
+    }
+    LARGE_INTEGER st = {};
+    HANDLE mapping = GetFileSizeEx(file, &st) && st.QuadPart > 0 ? CreateFileMappingW(file, nullptr, PAGE_READONLY, 0, 0, nullptr) : nullptr;
+    CloseHandle(file);
+    if (mapping == nullptr) {
+        return nullptr;
+    }
+    // the view keeps the mapping alive
+    void * addr = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0);
+    CloseHandle(mapping);
+    if (addr == nullptr) {
+        return nullptr;
+    }
+    size = (size_t) st.QuadPart;
+    return std::shared_ptr<void>(addr, [](void * p) { UnmapViewOfFile(p); });
 #else
     GGML_UNUSED(fname);
     GGML_UNUSED(size);

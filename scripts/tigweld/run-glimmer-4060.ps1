@@ -1,24 +1,34 @@
-# Muse Glimmer 1.5 30B on an RTX 4060 Laptop (8 GB) with 16 GB of RAM, on Windows. Text only
+# Muse Glimmer 1.5 30B on an RTX 4060 Laptop (8 GB) with 16 GB of RAM, on Windows
 #
-#   .\run-glimmer-4060.ps1                      first start: without the kernels made for the RTX 20 series
-#   .\run-glimmer-4060.ps1 -Kernels wide        then few, then tiles: each level has the ones before it too
+#   .\run-glimmer-4060.ps1                      text, with the fastest settings found on this laptop
+#   .\run-glimmer-4060.ps1 -Vision              with images. The encoder stays on the SSD, the card gets it part by part
+#   .\run-glimmer-4060.ps1 -Hermes              for an agent: more checkpoints, and saved chats in RAM. Also with -Vision
+#   -ImageTokens  size of each image in tokens, up to 4096. Without it the model decides, up to 1024
+#   -Kernels  none, wide, few or tiles: each level has the ones before it too
 #   -CpuMiB   MiB of the feed-forward weights without a fixed place on the card. Less is faster, too little ends in "out of memory"
 #   -Ctx      context, a multiple of 4096
 #   -Threads  threads of the CPU part. -PCores fixes them to one thread per P-core (13th generation Core i9 HX: 8 of them)
 #   -NoDraft  without the draft model
 #   -Trace    prints the times of a step while it writes
 #   -Curve    ms of a step with 1 to 8 tokens, for the length of the drafts
+#   -CacheMiB most RAM for saved chats with -Hermes. The server keeps 1 GiB free for other programs
 #   -Extra    more arguments for llama-server
 param(
     [string]   $Models  = "$env:USERPROFILE\models\glimmer",
     [string]   $Bin     = "$PSScriptRoot\..\..\build\bin",
     [ValidateSet('none', 'wide', 'few', 'tiles')]
-    [string]   $Kernels = 'none',
-    [int]      $CpuMiB  = 2560,
+    [string]   $Kernels = 'tiles',
+    [int]      $CpuMiB  = 1536,
     [int]      $Ctx     = 65536,
     [int]      $Threads = 8,
     [switch]   $PCores,
     [switch]   $NoDraft,
+    [switch]   $Vision,
+    [ValidateRange(0, 4096)]
+    [int]      $ImageTokens = 0,
+    [switch]   $Hermes,
+    [ValidateRange(256, 8192)]
+    [int]      $CacheMiB = 2048,
     [switch]   $Trace,
     [string]   $Curve   = '46.0,46.3,46.6,46.8,47.8,50.6,54.0,58.0',
     [int]      $Port    = 8080,
@@ -31,8 +41,10 @@ $model  = Join-Path $Models 'Muse-Glimmer-1.5-30B-GSQ-RCO-IQ2_XS.gguf'
 $draft  = Join-Path $Models 'DFlash2-Muse-Glimmer-1.5-30B-LowVRAM-L3.gguf'
 $words  = Join-Path $PSScriptRoot 'files\glimmer-words.i32'
 $dirs   = Join-Path $PSScriptRoot 'files\glimmer-dirs.f32'
+$mmproj = Join-Path $Models 'mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf'
 $need   = @($server, $model, $words, $dirs)
 if (-not $NoDraft) { $need += $draft }
+if ($Vision) { $need += $mmproj }
 foreach ($f in $need) {
     if (-not (Test-Path -LiteralPath $f)) { throw "missing file: $f" }
 }
@@ -63,6 +75,8 @@ $level = @('none', 'wide', 'few', 'tiles').IndexOf($Kernels)
 if ($level -ge 1) { $s.TIGWELD_ANY_CARD = 1; $s.TIGWELD_MMVQ_WIDE = 1 }
 if ($level -ge 2) { $s.TIGWELD_MMVQ_FEW = 1; $s.TIGWELD_MMVF_FEW = 1 }
 if ($level -ge 3) { $s.TIGWELD_TILES = 2; $s.TIGWELD_FFN_TIMES = '200000,1.32,8000000' }
+if ($Vision) { $s.TIGWELD_MMPROJ_HOST = 2 }
+if ($Hermes) { $s.TIGWELD_CKPT_SYSTEM = 4096; $s.TIGWELD_SKIP_COMPACTED = 1; $s.TIGWELD_KEEP_SPLITS = 1; $s.TIGWELD_RAM_KEEP_MIB = 1024 }
 if ($Trace) { $s.TIGWELD_SPEC_TRACE = 1 }
 $s.TIGWELD_FFN_PLAN = Join-Path $Models 'glimmer-plan-4060.txt'
 foreach ($k in $s.Keys) {
@@ -78,9 +92,13 @@ if (-not $NoDraft) {
 }
 if ($PCores) { $a += @('--cpu-mask', '0x5555', '--cpu-strict', '1'); $a[$a.IndexOf('-t') + 1] = 8 }
 $a += @('--temp', '1.0', '--top-p', '0.95', '--top-k', '64', '--min-p', '0', '--jinja', '--reasoning-format', 'deepseek',
-    '-cram', '0', '--ctx-checkpoints', '4', '--alias', 'muse-glimmer-1.5', '--host', '127.0.0.1', '--port', $Port)
+    '-cram', $(if ($Hermes) { $CacheMiB } else { 0 }), '--ctx-checkpoints', $(if ($Hermes) { 8 } else { 4 }), '--alias', 'muse-glimmer-1.5', '--host', '127.0.0.1', '--port', $Port)
+if ($Vision) {
+    $a += @('--mmproj', $mmproj)
+    if ($ImageTokens -gt 0) { $a += @('--image-min-tokens', $ImageTokens, '--image-max-tokens', $ImageTokens) }
+}
 
 $free = [math]::Round((Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory / 1MB, 1)
-Write-Host "kernels: $Kernels, split: $CpuMiB MiB, context: $Ctx, free RAM: $free GiB"
+Write-Host "kernels: $Kernels, split: $CpuMiB MiB, context: $Ctx, images: $Vision, Hermes: $Hermes, free RAM: $free GiB"
 if ($free -lt 6) { Write-Warning 'less than 6 GiB of RAM are free, close other programs if the start is slow or fails' }
 & $server @a @Extra
